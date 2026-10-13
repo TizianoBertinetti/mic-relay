@@ -1,0 +1,819 @@
+"""Ventana principal de Mic Relay: índice lateral + páginas, con el estilo de Streamer Hub."""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+
+from PySide6.QtCore import QObject, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QPainter, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QSizePolicy,
+    QSlider,
+    QSpinBox,
+    QStackedWidget,
+    QStatusBar,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+import mic_core
+import video_core
+from mic_core import Engine, OutputDevice
+from settings import Settings, set_windows_startup
+from video_core import VideoEngine
+
+from . import ui_kit as ui
+from .ui_theme import JP, app_icon, theme
+
+VBCABLE_URL = "https://vb-audio.com/Cable/"
+OBS_URL = "https://obsproject.com/download"
+
+LIGHT = {"stopped": "idle", "listening": "warn", "connected": "ok"}
+LOG_MARK = {"ok": ui.MARK_OK, "warn": ui.MARK_WARN, "error": ui.MARK_ERROR, "idle": "-"}
+
+
+class Bridge(QObject):
+    """Pasa los eventos de los motores (otros hilos) al hilo de la interfaz."""
+
+    event = Signal(str, dict)
+
+
+class MeterBar(QWidget):
+    """Vúmetro de segmentos, como el de un equipo de audio. Colores desde el tema."""
+
+    SEGMENTS = 32
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(28)
+        self.setMinimumWidth(240)
+        self._level = 0.0
+        theme.changed.connect(self.update)
+
+    def set_level(self, level: float):
+        self._level = max(0.0, min(1.0, level))
+        self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        r = QRectF(self.rect())
+        p.fillRect(r, theme.color("field"))
+        p.setPen(theme.color("line_strong"))
+        p.drawRect(r.adjusted(0.5, 0.5, -0.5, -0.5))
+        inner = r.adjusted(4, 4, -4, -4)
+        gap = 2.0
+        w = (inner.width() - gap * (self.SEGMENTS - 1)) / self.SEGMENTS
+        lit = int(round(self._level * self.SEGMENTS))
+        for i in range(self.SEGMENTS):
+            x = inner.x() + i * (w + gap)
+            frac = i / (self.SEGMENTS - 1)
+            if i < lit:
+                color = theme.state_color("error" if frac > 0.92 else "warn" if frac > 0.78 else "ok", "dot")
+            else:
+                color = theme.color("line")
+            p.fillRect(QRectF(x, inner.y(), w, inner.height()), color)
+
+
+class PreviewLabel(QLabel):
+    """Vista previa 16:9 de la cámara."""
+
+    NO_SIGNAL = "Sin señal del teléfono"
+
+    def __init__(self, parent=None):
+        super().__init__(self.NO_SIGNAL, parent)
+        self.setObjectName("previewFrame")
+        self.setAlignment(Qt.AlignCenter)
+        self.setMinimumWidth(320)
+        self.setFixedHeight(270)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._pixmap: QPixmap | None = None
+
+    def sizeHint(self) -> QSize:
+        return QSize(640, 360)
+
+    def set_pixmap(self, pix: QPixmap | None):
+        self._pixmap = pix
+        if pix is None:
+            self.clear()
+            self.setText(self.NO_SIGNAL)
+        else:
+            self._rescale()
+
+    def resizeEvent(self, event):
+        self.setFixedHeight(max(180, self.width() * 9 // 16))
+        self._rescale()
+        super().resizeEvent(event)
+
+    def _rescale(self):
+        if self._pixmap is not None:
+            self.setPixmap(self._pixmap.scaled(self.size(), Qt.KeepAspectRatio, Qt.FastTransformation))
+
+
+def _nav_separator() -> QWidget:
+    holder = QWidget()
+    hl = QHBoxLayout(holder)
+    hl.setContentsMargins(18, 0, 18, 0)
+    line = QFrame()
+    line.setObjectName("navSeparator")
+    hl.addWidget(line)
+    return holder
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, settings: Settings, start_hidden: bool = False):
+        super().__init__()
+        self.settings = settings
+        self.setWindowTitle("Mic Relay")
+        self.setMinimumSize(920, 600)
+        self.resize(1080, 680)
+        self._quitting = False
+        self._level = 0.0
+        self._devices: list[OutputDevice] = []
+        self._mic_peer = ""
+        self._cam_peer = ""
+        self._mic_error = ""
+        self._cam_error = ""
+        self._preview_id = -1
+
+        self.bridge = Bridge()
+        self.bridge.event.connect(self._on_event)
+        self.engine = Engine(lambda kind, **data: self.bridge.event.emit(kind, data))
+        self.engine.gain = settings.gain_pct / 100
+        self.engine.muted = settings.muted
+        self.engine.latency_ms = settings.latency_ms
+        self.video = VideoEngine(lambda kind, **data: self.bridge.event.emit("v" + kind, data))
+        self._apply_video_settings()
+
+        self.nav_items: dict[str, ui.NavItem] = {}
+        self.pages: dict[str, ui.ToolPage] = {}
+        self._sections = [
+            ("link", "00", "Conexión", "Recibí el micrófono y la cámara del celular en la PC.",
+             [("Receptor", self._build_link()), ("Cómo conectar", self._build_howto())], None),
+            ("audio", "01", "Audio", "Salida de audio, latencia y prueba del cable virtual.",
+             None, self._build_audio()),
+            ("camera", "02", "Cámara", "Vista previa y salidas de la cámara del celular: webcam virtual y OBS.",
+             None, self._build_camera()),
+            ("log", "03", "Registro", "Lo que va pasando con las conexiones.", None, self._build_log()),
+            ("settings", "04", "Ajustes", "Apariencia, puertos e inicio de la aplicación.",
+             None, self._build_settings()),
+        ]
+        self.stack = QStackedWidget()
+        self.stack.setObjectName("mainArea")
+        for key, number, title, desc, tabs, single in self._sections:
+            page = (ui.ToolPage(number, title, JP[key], desc, tabs=tabs) if tabs
+                    else ui.ToolPage(number, title, JP[key], desc, page=single))
+            self.pages[key] = page
+            self.stack.addWidget(page)
+
+        self.header_badge = ui.StatusBadge("Detenido", "idle")
+        self.pages["link"].header.add_right(self.header_badge)
+
+        central = QWidget()
+        root = QHBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        root.addWidget(self._build_sidebar())
+        root.addWidget(self.stack, 1)
+        self.setCentralWidget(central)
+        self._build_status_bar()
+        self._build_tray()
+
+        self._meter_timer = QTimer(self)
+        self._meter_timer.timeout.connect(self._tick)
+        self._meter_timer.start(33)
+
+        self.refresh_devices()
+        self.refresh_ips()
+        self._refresh_vcam_badge()
+        self.video.set_http(settings.obs_link_enabled, settings.obs_link_port)
+        if settings.vcam_enabled:
+            self.video.set_vcam(True)
+        self.go("link")
+        if settings.auto_listen:
+            QTimer.singleShot(0, self.start_receiver)
+
+    # ------------------------------------------------------------------ estructura
+    def _build_sidebar(self) -> QFrame:
+        side = QFrame()
+        side.setObjectName("sidebar")
+        side.setFixedWidth(232)
+        lay = QVBoxLayout(side)
+        lay.setContentsMargins(0, 20, 0, 14)
+        lay.setSpacing(0)
+
+        brand = QHBoxLayout()
+        brand.setContentsMargins(18, 0, 14, 0)
+        brand.setSpacing(11)
+        brand.addWidget(ui.SealMark(38), 0, Qt.AlignVCenter)
+        names = QVBoxLayout()
+        names.setSpacing(1)
+        title = QLabel("Mic Relay")
+        title.setObjectName("brandTitle")
+        sub = QLabel("Micrófono y cámara")
+        sub.setObjectName("brandSub")
+        names.addWidget(title)
+        names.addWidget(sub)
+        brand.addLayout(names, 1)
+        lay.addLayout(brand)
+        lay.addSpacing(24)
+
+        group = QButtonGroup(self)
+        group.setExclusive(True)
+        for key, number, title, *_ in self._sections:
+            if key == "settings":
+                lay.addSpacing(10)
+                lay.addWidget(_nav_separator())
+                lay.addSpacing(10)
+            item = ui.NavItem(number, title, JP[key])
+            item.clicked.connect(lambda _=False, k=key: self.go(k))
+            group.addButton(item)
+            self.nav_items[key] = item
+            lay.addWidget(item)
+        lay.addStretch(1)
+
+        lay.addWidget(_nav_separator())
+        info = QVBoxLayout()
+        info.setContentsMargins(18, 12, 14, 4)
+        info.setSpacing(0)
+        self.lbl_side_phone = QLabel("Sin teléfono")
+        self.lbl_side_phone.setObjectName("profileName")
+        self.lbl_side_addr = QLabel("")
+        self.lbl_side_addr.setObjectName("profileHandle")
+        self.lbl_side_addr.setWordWrap(True)
+        info.addWidget(self.lbl_side_phone)
+        info.addWidget(self.lbl_side_addr)
+        lay.addLayout(info)
+        return side
+
+    def _build_status_bar(self):
+        bar = QStatusBar()
+        bar.setSizeGripEnabled(False)
+        holder = QWidget()
+        hl = QHBoxLayout(holder)
+        hl.setContentsMargins(12, 0, 0, 0)
+        hl.setSpacing(18)
+        self.sb_receiver = ui.StatusBadge("Detenido", "idle", plain=True, label="Receptor")
+        self.sb_cable = ui.StatusBadge("", "idle", plain=True, label="Cable virtual")
+        self.sb_vcam = ui.StatusBadge("", "idle", plain=True, label="Cámara virtual")
+        hl.addWidget(self.sb_receiver)
+        hl.addWidget(self.sb_cable)
+        hl.addWidget(self.sb_vcam)
+        bar.addWidget(holder)
+        self.sb_message = QLabel("")
+        self.sb_message.setContentsMargins(0, 0, 14, 0)
+        bar.addPermanentWidget(self.sb_message)
+        self.setStatusBar(bar)
+        self._msg_timer = QTimer(self)
+        self._msg_timer.setSingleShot(True)
+        self._msg_timer.timeout.connect(lambda: self.sb_message.setText(""))
+
+    def _build_tray(self):
+        self.tray: QSystemTrayIcon | None = None
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        self.tray = QSystemTrayIcon(app_icon(), self)
+        self.tray.setToolTip("Mic Relay")
+        menu = QMenu()
+        show = QAction("Mostrar ventana", menu)
+        show.triggered.connect(self.show_window)
+        self.tray_toggle = QAction("Iniciar receptor", menu)
+        self.tray_toggle.triggered.connect(self.toggle_receiver)
+        quit_ = QAction("Salir", menu)
+        quit_.triggered.connect(self.quit_app)
+        menu.addAction(show)
+        menu.addAction(self.tray_toggle)
+        menu.addSeparator()
+        menu.addAction(quit_)
+        self._tray_menu = menu
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(
+            lambda reason: self.show_window() if reason == QSystemTrayIcon.Trigger else None)
+        self.tray.show()
+
+    # ------------------------------------------------------------------ páginas
+    def _build_link(self) -> QWidget:
+        body, lay = ui.page_body()
+
+        self.btn_toggle = ui.button("Iniciar receptor", variant="primary", on_click=self.toggle_receiver)
+        self.btn_toggle.setMinimumWidth(170)
+        self.lbl_phone = ui.status_text("idle", "El receptor está detenido.")
+        receiver = ui.Panel("Receptor")
+        receiver.add(ui.inline(self.btn_toggle, stretch_end=True))
+        receiver.add(self.lbl_phone)
+
+        self.ip_box = QVBoxLayout()
+        self.ip_box.setSpacing(6)
+        self.lbl_port = ui.label("", "fieldLabel")
+        refresh = ui.button("Actualizar", variant="ghost", size="small", on_click=self.refresh_ips)
+        address = ui.Panel("Dirección para la app", actions=[refresh])
+        address.add(self.ip_box)
+        address.add(self.lbl_port)
+        address.add(ui.note("En la app del celular escribí la IP. Las dos tienen que estar en la misma red WiFi."))
+
+        self.meter = MeterBar()
+        self.chk_mute = QCheckBox("Silenciar el micrófono")
+        self.chk_mute.setChecked(self.settings.muted)
+        self.chk_mute.toggled.connect(self._mute_changed)
+        self.slider_gain = QSlider(Qt.Horizontal)
+        self.slider_gain.setRange(0, 300)
+        self.slider_gain.setValue(self.settings.gain_pct)
+        self.slider_gain.valueChanged.connect(self._gain_changed)
+        self.lbl_gain = ui.label(f"{self.settings.gain_pct} %", "fieldLabel")
+        self.lbl_gain.setMinimumWidth(46)
+        form = ui.FormGrid()
+        form.add_row("Entrada", self.meter)
+        form.add_row("Volumen", ui.inline(self.slider_gain, self.lbl_gain, spacing=10, stretch_end=False))
+        form.add_full(self.chk_mute)
+        level = ui.Panel("Nivel del micrófono")
+        level.add(form)
+        level.add(ui.note("Hablá cerca del celular: las barras tienen que moverse sin llegar al rojo."))
+
+        lay.addLayout(ui.columns([receiver, address], [level], stretches=[1, 1]))
+        lay.addStretch(1)
+        return body
+
+    def _build_howto(self) -> QWidget:
+        body, lay = ui.page_body()
+        sheet = ui.DocSheet()
+        sheet.heading("En la PC")
+        sheet.steps([
+            "Para el micrófono, instalá **VB-Cable** (gratis, una sola vez) y reiniciá la PC. Crea la salida `CABLE Input` y el micrófono `CABLE Output`.",
+            "Para la cámara como webcam, instalá **OBS Studio**: trae la «OBS Virtual Camera». Activala en la sección **Cámara**.",
+            "Dejá Mic Relay abierto con el receptor **iniciado**. Si Windows pregunta por el Firewall, permití **redes privadas**.",
+            "En Discord, juegos, etc. elegí **CABLE Output** como micrófono y **OBS Virtual Camera** como cámara. En OBS podés usar el enlace de la sección Cámara.",
+        ])
+        sheet.heading("En el celular")
+        sheet.steps([
+            "Abrí la app Mic Relay y escribí la IP de la pestaña **Receptor**.",
+            "Tocá **Iniciar micrófono** y/o **Iniciar cámara**: cada uno funciona por separado. Aparece una notificación fija mientras transmite.",
+            "Para sesiones largas, tocá «Evitar que Android corte la transmisión» y permití la excepción de batería.",
+        ])
+        sheet.note("Si se corta el WiFi, la app reconecta sola apenas vuelve la señal. No hay límite de tiempo.")
+        lay.addWidget(sheet)
+        lay.addStretch(1)
+        return body
+
+    def _build_audio(self) -> QWidget:
+        body, lay = ui.page_body()
+
+        self.combo_device = QComboBox()
+        self.combo_device.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_device.setMinimumContentsLength(24)
+        self.combo_device.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.combo_device.activated.connect(self._device_changed)
+        refresh = ui.button("Actualizar lista", variant="ghost", size="small", on_click=self.refresh_devices)
+        self.cable_badge = ui.StatusBadge("", "idle")
+        self.btn_tone = ui.button("Probar tono", on_click=self.play_tone,
+                                  tooltip="Reproduce un tono suave por la salida elegida")
+        form = ui.FormGrid()
+        form.add_row("Salida", self.combo_device)
+        form.add_row("Cable virtual", ui.inline(self.cable_badge, self.btn_tone))
+        output = ui.Panel("Salida de audio", actions=[refresh])
+        output.add(form)
+        output.add(ui.note("Elegí «CABLE Input»: lo que llegue ahí sale como micrófono en «CABLE Output». "
+                           "«Automático» lo busca solo."))
+
+        self.spin_latency = QSpinBox()
+        self.spin_latency.setRange(20, 500)
+        self.spin_latency.setSingleStep(10)
+        self.spin_latency.setSuffix(" ms")
+        self.spin_latency.setValue(self.settings.latency_ms)
+        self.spin_latency.valueChanged.connect(self._latency_changed)
+        form2 = ui.FormGrid()
+        form2.add_row("Búfer", self.spin_latency,
+                      hint="Menos ms = menos demora, pero puede entrecortarse si el WiFi es inestable. "
+                           "Se aplica en la próxima conexión.")
+        latency = ui.Panel("Latencia")
+        latency.add(form2)
+
+        install = ui.button("Abrir página de VB-Cable", on_click=lambda: QDesktopServices.openUrl(QUrl(VBCABLE_URL)))
+        help_panel = ui.Panel("¿No tenés cable virtual?")
+        help_panel.add(ui.label("Windows necesita un driver de audio virtual para mostrar un micrófono nuevo. "
+                                "VB-Cable es gratuito y se instala una sola vez.", wrap=True))
+        help_panel.add(ui.inline(install))
+
+        lay.addLayout(ui.columns([output, latency], [help_panel], stretches=[3, 2]))
+        lay.addStretch(1)
+        return body
+
+    def _build_camera(self) -> QWidget:
+        body, lay = ui.page_body()
+
+        self.preview = PreviewLabel()
+        self.lbl_cam_info = ui.label("Sin señal", "fieldLabel")
+        preview = ui.Panel("Vista previa")
+        preview.add(self.preview)
+        preview.add(self.lbl_cam_info)
+
+        self.seg_rotation = ui.Segmented(
+            [("0", "0°"), ("90", "90°"), ("180", "180°"), ("270", "270°")], str(self.settings.cam_rotation))
+        self.seg_rotation.changed.connect(self._cam_rotation_changed)
+        self.chk_mirror = QCheckBox("Espejar la imagen")
+        self.chk_mirror.setChecked(self.settings.cam_mirror)
+        self.chk_mirror.toggled.connect(self._cam_mirror_changed)
+        self.seg_out = ui.Segmented([("720", "720p"), ("1080", "1080p")], str(self.settings.cam_out_height))
+        self.seg_out.changed.connect(self._cam_out_changed)
+        form = ui.FormGrid()
+        form.add_row("Girar", self.seg_rotation, hint="Se suma al giro automático según cómo sostengas el celular.")
+        form.add_row("Salida", self.seg_out, hint="Tamaño de la webcam virtual. Se aplica al reactivarla.")
+        form.add_full(self.chk_mirror)
+        image = ui.Panel("Imagen")
+        image.add(form)
+
+        self.chk_vcam = QCheckBox("Enviar a la cámara virtual (OBS Virtual Camera)")
+        self.chk_vcam.setChecked(self.settings.vcam_enabled)
+        self.chk_vcam.toggled.connect(self._vcam_toggled)
+        self.vcam_badge = ui.StatusBadge("", "idle")
+        self.link_field = ui.CopyField(f"http://127.0.0.1:{self.settings.obs_link_port}/")
+        self.chk_link = QCheckBox("Habilitar enlace para OBS")
+        self.chk_link.setChecked(self.settings.obs_link_enabled)
+        self.chk_link.toggled.connect(self._link_toggled)
+        get_obs = ui.button("Descargar OBS Studio", variant="ghost", size="small",
+                            on_click=lambda: QDesktopServices.openUrl(QUrl(OBS_URL)))
+        outputs = ui.Panel("Salidas", actions=[get_obs])
+        outputs.add(self.chk_vcam)
+        outputs.add(ui.inline(self.vcam_badge))
+        outputs.add(ui.note("Discord, Meet, Zoom y juegos la ven como «OBS Virtual Camera». "
+                            "Si OBS está abierto con su propia cámara virtual, cerrala antes."))
+        outputs.add(ui.hrule())
+        outputs.add(self.chk_link)
+        outputs.add(self.link_field)
+        outputs.add(ui.note("En OBS: Fuentes → + → Navegador → pegá el enlace (ancho 1280, alto 720)."))
+
+        lay.addLayout(ui.columns([preview], [image, outputs], stretches=[3, 2]))
+        lay.addStretch(1)
+        return body
+
+    def _build_log(self) -> QWidget:
+        body, lay = ui.page_body(scroll=False)
+        self.log = ui.log_list()
+        clear = ui.button("Limpiar", variant="ghost", size="small", on_click=lambda: self.log.clear())
+        panel = ui.Panel("Eventos", actions=[clear], grow=True)
+        panel.add(self.log, 1)
+        lay.addWidget(panel, 1)
+        return body
+
+    def _build_settings(self) -> QWidget:
+        body, lay = ui.page_body()
+
+        self.seg_theme = ui.Segmented([("light", "Claro"), ("dark", "Oscuro")], self.settings.theme)
+        self.seg_theme.changed.connect(self._theme_changed)
+        form = ui.FormGrid()
+        form.add_row("Tema", self.seg_theme)
+        appearance = ui.Panel("Apariencia")
+        appearance.add(form)
+
+        self.spin_port = QSpinBox()
+        self.spin_port.setRange(1024, 65535)
+        self.spin_port.setValue(self.settings.port)
+        self.spin_port.editingFinished.connect(self._port_changed)
+        self.spin_cam_port = QSpinBox()
+        self.spin_cam_port.setRange(1024, 65535)
+        self.spin_cam_port.setValue(self.settings.cam_port)
+        self.spin_cam_port.editingFinished.connect(self._port_changed)
+        self.chk_auto = QCheckBox("Empezar a escuchar al abrir la aplicación")
+        self.chk_auto.setChecked(self.settings.auto_listen)
+        self.chk_auto.toggled.connect(lambda v: self._set("auto_listen", v))
+        self.chk_tray = QCheckBox("Al cerrar la ventana, seguir funcionando en la bandeja")
+        self.chk_tray.setChecked(self.settings.close_to_tray)
+        self.chk_tray.toggled.connect(lambda v: self._set("close_to_tray", v))
+        self.chk_startup = QCheckBox("Iniciar con Windows (minimizada en la bandeja)")
+        self.chk_startup.setChecked(self.settings.windows_startup)
+        self.chk_startup.toggled.connect(self._startup_changed)
+        form2 = ui.FormGrid()
+        form2.add_row("Puerto del micrófono", self.spin_port, hint="El mismo que en la app del celular. Por defecto 5005.")
+        form2.add_row("Puerto de la cámara", self.spin_cam_port, hint="Por defecto 5006.")
+        form2.add_full(self.chk_auto)
+        form2.add_full(self.chk_tray)
+        form2.add_full(self.chk_startup)
+        startup = ui.Panel("Receptor e inicio")
+        startup.add(form2)
+
+        lay.addLayout(ui.columns([appearance], [startup], stretches=[1, 2]))
+        lay.addStretch(1)
+        return body
+
+    # ------------------------------------------------------------------ navegación y mensajes
+    def go(self, key: str):
+        self.stack.setCurrentWidget(self.pages[key])
+        self.nav_items[key].setChecked(True)
+
+    def message(self, level: str, text: str):
+        self.sb_message.setText(ui.log_text(("○ " if level == "ok" else "× " if level == "error" else "") + text))
+        self._msg_timer.start(4000)
+
+    def add_log(self, level: str, text: str):
+        ui.append_log(self.log, f"{time.strftime('%H:%M:%S')}  {LOG_MARK.get(level, "-")} {text}")
+
+    # ------------------------------------------------------------------ receptor
+    @property
+    def running(self) -> bool:
+        return self.engine.state != "stopped" or self.video.state != "stopped"
+
+    def toggle_receiver(self):
+        if self.running:
+            self.engine.stop()
+            self.video.stop()
+        else:
+            self.start_receiver()
+
+    def start_receiver(self):
+        self._mic_error = self._cam_error = ""
+        device = mic_core.resolve_device(self.settings.device, self._devices)
+        if device is None:
+            self._mic_error = ("La salida de audio elegida no está disponible." if self.settings.device
+                               else "No encontré CABLE Input (VB-Cable).")
+            self.add_log("error", self._mic_error)
+        else:
+            try:
+                self.engine.start(self.settings.port, device)
+            except OSError as exc:
+                self._mic_error = self._port_error("micrófono", self.settings.port, exc)
+                self.add_log("error", self._mic_error)
+        try:
+            self.video.start(self.settings.cam_port)
+        except OSError as exc:
+            self._cam_error = self._port_error("cámara", self.settings.cam_port, exc)
+            self.add_log("error", self._cam_error)
+        if self._mic_error and self._cam_error:
+            self.message("error", "No se pudo iniciar el receptor")
+        elif self._mic_error:
+            self.message("warn", "El micrófono no se pudo iniciar; la cámara sí")
+        self._refresh_state()
+
+    @staticmethod
+    def _port_error(what: str, port: int, exc: OSError) -> str:
+        busy = getattr(exc, "winerror", None) in (10013, 10048) or getattr(exc, "errno", None) == 98
+        return (f"El puerto {port} ({what}) está ocupado por otro programa. Cambialo en Ajustes."
+                if busy else f"No se pudo abrir el puerto {port} ({what}): {exc}")
+
+    def restart_if_running(self):
+        if self.running:
+            self.engine.stop()
+            self.video.stop()
+            self.start_receiver()
+
+    def _on_event(self, kind: str, data: dict):
+        if kind in ("log", "vlog"):
+            self.add_log(data["level"], data["text"])
+        elif kind == "state":
+            self._mic_peer = data.get("detail", "") if data["state"] == "connected" else ""
+            self._refresh_state()
+        elif kind == "vstate":
+            self._cam_peer = data.get("detail", "") if data["state"] == "connected" else ""
+            self._refresh_state()
+        elif kind == "vcam":
+            self._refresh_vcam_badge(data.get("error", ""))
+        elif kind == "tone_done":
+            self.btn_tone.setEnabled(True)
+            if data.get("error"):
+                self.message("error", f"No se pudo reproducir: {data['error']}")
+
+    def _refresh_state(self):
+        mic, cam = self.engine.state, self.video.state
+        states = (mic, cam)
+        state = "connected" if "connected" in states else "listening" if "listening" in states else "stopped"
+        text = {"stopped": "Detenido", "listening": "Esperando al teléfono", "connected": "Teléfono conectado"}[state]
+        light = LIGHT[state]
+        self.header_badge.set_state(light, text)
+        self.sb_receiver.set_state(light, text)
+
+        running = state != "stopped"
+        self.btn_toggle.setText("Detener receptor" if running else "Iniciar receptor")
+        self.btn_toggle.setProperty("variant", "danger" if running else "primary")
+        ui.repolish(self.btn_toggle)
+
+        def line(name: str, st: str, peer: str, error: str) -> str:
+            if st == "connected":
+                return f"○ {name}: recibiendo de {peer}."
+            if st == "listening":
+                return f"△ {name}: esperando al teléfono…"
+            return f"× {name}: {error}" if error else f"{name}: detenido."
+
+        if running or self._mic_error or self._cam_error:
+            lines = [line("Micrófono", mic, self._mic_peer, self._mic_error),
+                     line("Cámara", cam, self._cam_peer, self._cam_error)]
+            sev = "ok" if state == "connected" else "warn" if running else "error"
+            ui.set_status_text(self.lbl_phone, sev, "\n".join(lines))
+        else:
+            ui.set_status_text(self.lbl_phone, "idle", "El receptor está detenido.")
+
+        peers = [p for p in (self._mic_peer, self._cam_peer) if p]
+        self.lbl_side_phone.setText("Teléfono conectado" if peers else "Sin teléfono")
+        self.lbl_side_addr.setText(peers[0] if peers else
+                                   (f"Escuchando · puertos {self.settings.port} y {self.settings.cam_port}" if running else ""))
+        if self.tray is not None:
+            self.tray_toggle.setText("Detener receptor" if running else "Iniciar receptor")
+            self.tray.setToolTip(f"Mic Relay — {text}")
+
+    def _tick(self):
+        peak = self.engine.take_level()
+        db = 20 * math.log10(peak) if peak > 1e-5 else -90.0
+        target = max(0.0, min(1.0, (db + 60) / 60))
+        self._level = max(target, self._level - 0.05)
+        self.meter.set_level(self._level)
+
+        # vista previa de la cámara: solo si se está mirando y hay fotograma nuevo
+        if self.stack.currentWidget() is self.pages["camera"] and self.video.frame_id != self._preview_id:
+            self._preview_id = self.video.frame_id
+            frame = self.video.latest()
+            self.preview.set_pixmap(QPixmap.fromImage(frame) if frame is not None else None)
+            if frame is None:
+                self.lbl_cam_info.setText("Sin señal")
+            else:
+                sw, sh = self.video.source_size
+                self.lbl_cam_info.setText(f"Entrada {sw}×{sh} · {self.video.fps:.0f} fps")
+
+    # ------------------------------------------------------------------ audio
+    def refresh_devices(self):
+        if self.engine.state == "stopped":
+            try:  # recargar la lista de PortAudio (por si se instaló VB-Cable con la app abierta)
+                import sounddevice as sd
+                sd._terminate()
+                sd._initialize()
+            except Exception:  # noqa: BLE001
+                pass
+        self._devices = mic_core.list_outputs()
+        cable = mic_core.find_cable(self._devices)
+        self.combo_device.clear()
+        self.combo_device.addItem(f"Automático ({cable.name})" if cable else "Automático (sin CABLE Input)", "")
+        for d in self._devices:
+            self.combo_device.addItem(d.label, d.key)
+        idx = self.combo_device.findData(self.settings.device)
+        if idx < 0 and self.settings.device:
+            self.combo_device.addItem(f"{self.settings.device.split('|')[0]} (no disponible)", self.settings.device)
+            idx = self.combo_device.count() - 1
+        self.combo_device.setCurrentIndex(max(idx, 0))
+        if cable:
+            self.cable_badge.set_state("ok", "VB-Cable detectado")
+            self.sb_cable.set_state("ok", "VB-Cable detectado")
+        else:
+            self.cable_badge.set_state("warn", "VB-Cable no detectado")
+            self.sb_cable.set_state("warn", "VB-Cable no detectado")
+
+    def _device_changed(self, _index: int):
+        self._set("device", self.combo_device.currentData() or "")
+        self.restart_if_running()
+
+    def _latency_changed(self, value: int):
+        self.engine.latency_ms = value
+        self._set("latency_ms", value)
+
+    def play_tone(self):
+        device = mic_core.resolve_device(self.settings.device, self._devices)
+        if device is None:
+            self.message("error", "No hay salida elegida")
+            return
+        self.btn_tone.setEnabled(False)
+
+        def worker():
+            try:
+                mic_core.play_test_tone(device)
+                self.bridge.event.emit("tone_done", {})
+            except Exception as exc:  # noqa: BLE001
+                self.bridge.event.emit("tone_done", {"error": str(exc)})
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.message("ok", f"Tono enviado a {device.name}")
+
+    # ------------------------------------------------------------------ cámara
+    def _apply_video_settings(self):
+        s = self.settings
+        self.video.rotation = s.cam_rotation
+        self.video.mirror = s.cam_mirror
+        self.video.set_out_height(s.cam_out_height)
+
+    def _cam_rotation_changed(self, key: str):
+        self._set("cam_rotation", int(key))
+        self.video.rotation = int(key)
+
+    def _cam_mirror_changed(self, value: bool):
+        self._set("cam_mirror", value)
+        self.video.mirror = value
+
+    def _cam_out_changed(self, key: str):
+        self._set("cam_out_height", int(key))
+        reopen = self.chk_vcam.isChecked()
+        if reopen:  # la cámara virtual toma el tamaño al abrirse
+            self.video.set_vcam(False)
+        self._apply_video_settings()
+        if reopen:
+            self.video.set_vcam(True)
+
+    def _vcam_toggled(self, enabled: bool):
+        self._set("vcam_enabled", enabled)
+        self.video.set_vcam(enabled)
+        if not enabled:
+            self._refresh_vcam_badge()
+
+    def _link_toggled(self, enabled: bool):
+        self._set("obs_link_enabled", enabled)
+        self.video.set_http(enabled, self.settings.obs_link_port)
+
+    def _refresh_vcam_badge(self, error: str = ""):
+        available, reason = video_core.vcam_available()
+        if self.video.vcam_running:
+            self.vcam_badge.set_state("ok", "Cámara virtual activa")
+            self.sb_vcam.set_state("ok", "Cámara virtual activa")
+        elif error:
+            self.vcam_badge.set_state("error", error[:70])
+            self.sb_vcam.set_state("error", error)
+        elif available:
+            self.vcam_badge.set_state("idle", "Disponible, desactivada")
+            self.sb_vcam.set_state("idle", "Disponible, desactivada")
+        else:
+            self.vcam_badge.set_state("warn", reason[:70])
+            self.sb_vcam.set_state("warn", reason)
+
+    # ------------------------------------------------------------------ red
+    def refresh_ips(self):
+        while self.ip_box.count():
+            item = self.ip_box.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        ips = mic_core.local_ips()
+        if not ips:
+            self.ip_box.addWidget(ui.status_text("warn", "△ No encontré una IP de red. ¿Estás conectado al WiFi?"))
+        for ip in ips:
+            self.ip_box.addWidget(ui.CopyField(ip))
+        self._update_port_label()
+
+    def _update_port_label(self):
+        self.lbl_port.setText(f"Puertos: micrófono {self.settings.port} · cámara {self.settings.cam_port}")
+
+    # ------------------------------------------------------------------ ajustes
+    def _set(self, name: str, value):
+        setattr(self.settings, name, value)
+        self.settings.save()
+
+    def _mute_changed(self, muted: bool):
+        self.engine.muted = muted
+        self._set("muted", muted)
+
+    def _gain_changed(self, value: int):
+        self.engine.gain = value / 100
+        self.lbl_gain.setText(f"{value} %")
+        self._set("gain_pct", value)
+
+    def _theme_changed(self, mode: str):
+        theme.apply(mode)
+        self._set("theme", mode)
+
+    def _port_changed(self):
+        changed = False
+        for name, spin in (("port", self.spin_port), ("cam_port", self.spin_cam_port)):
+            if spin.value() != getattr(self.settings, name):
+                self._set(name, spin.value())
+                changed = True
+        if changed:
+            self._update_port_label()
+            self.restart_if_running()
+
+    def _startup_changed(self, enabled: bool):
+        try:
+            set_windows_startup(enabled)
+        except OSError as exc:
+            self.message("error", f"No se pudo cambiar el inicio con Windows: {exc}")
+            self.chk_startup.blockSignals(True)
+            self.chk_startup.setChecked(not enabled)
+            self.chk_startup.blockSignals(False)
+            return
+        self._set("windows_startup", enabled)
+
+    # ------------------------------------------------------------------ ventana
+    def show_window(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def quit_app(self):
+        self._quitting = True
+        self.close()
+
+    def closeEvent(self, event):
+        if self.settings.close_to_tray and self.tray is not None and not self._quitting:
+            event.ignore()
+            self.hide()
+            self.tray.showMessage("Mic Relay", "Sigue funcionando en la bandeja del sistema.",
+                                  QSystemTrayIcon.Information, 2500)
+            return
+        self.engine.stop()
+        self.video.stop()
+        self.video.set_vcam(False)
+        self.video.set_http(False)
+        if self.tray is not None:
+            self.tray.hide()
+        super().closeEvent(event)
+        QApplication.quit()
