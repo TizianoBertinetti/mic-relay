@@ -44,6 +44,9 @@ class Settings:
     speaker_enabled: bool = True
     speaker_source: str = ""   # nombre de la salida a capturar; vacío = la predeterminada de Windows
     speaker_port: int = 5008
+    # descubrimiento: la PC se anuncia en la red para que el celular la encuentre
+    discovery_enabled: bool = True
+    control_port: int = 5009
     # efectos de voz del micrófono
     voice_enabled: bool = True
     voice_preset: str = "flat"

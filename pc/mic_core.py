@@ -117,6 +117,17 @@ def local_ips() -> list[str]:
     return sorted(ip for ip in ips if not ip.startswith(("127.", "169.254.")))
 
 
+def primary_ip() -> str:
+    """La IP por la que sale el tráfico a la red local (la que conviene darle al teléfono)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            return s.getsockname()[0]
+    except OSError:
+        ips = local_ips()
+        return ips[0] if ips else ""
+
+
 def play_test_tone(device: OutputDevice, seconds: float = 1.5) -> None:
     """Tono de 440 Hz suave por la salida elegida (bloquea; llamar desde un hilo)."""
     info = sd.query_devices(device.index)

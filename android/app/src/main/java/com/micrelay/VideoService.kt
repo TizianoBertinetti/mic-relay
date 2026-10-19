@@ -93,6 +93,7 @@ class VideoService : LifecycleService() {
     }
 
     @Volatile private var running = false
+    private var foregrounded = false
     @Volatile private var sink: Sink? = null
     private val sendLock = Any()
     private var worker: Thread? = null
@@ -128,6 +129,7 @@ class VideoService : LifecycleService() {
     private var encSurface: Surface? = null
     private var encThread: Thread? = null
     @Volatile private var encRunning = false
+    @Volatile private var encId = 0
     @Volatile private var configBytes: ByteArray? = null
     private var targetBitrate = 0
     private var currentBitrate = 0
@@ -148,7 +150,15 @@ class VideoService : LifecycleService() {
             stopSelf()
             return START_NOT_STICKY
         }
-        enterForeground()
+        if (!foregrounded) {
+            try {
+                enterForeground()
+                foregrounded = true
+            } catch (e: Exception) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+        }
         stopStreaming()
         front = intent?.getBooleanExtra(EXTRA_FRONT, false) ?: false
         targetHeight = intent?.getIntExtra(EXTRA_HEIGHT, 720) ?: 720
@@ -277,7 +287,9 @@ class VideoService : LifecycleService() {
         outW = res.width
         outH = res.height
         request.setTransformationInfoListener(analysisExecutor) { info -> rotation = info.rotationDegrees }
-        request.provideSurface(surface, analysisExecutor) { stopEncoder() }
+        val myId = encId
+        // Cuando CameraX suelta esta superficie, detener solo este codificador (no uno más nuevo)
+        request.provideSurface(surface, analysisExecutor) { if (encId == myId) stopEncoder() }
     }
 
     /** ~10 Mbps a 1080p30, proporcional a píxeles y fps. */
@@ -309,6 +321,7 @@ class VideoService : LifecycleService() {
             encoder = c
             encSurface = surface
             encRunning = true
+            encId++
             adaptStartNs = 0L
             goodSeconds = 0
             encThread = Thread({ drainLoop(c) }, "cam-enc").also { it.start() }

@@ -50,6 +50,7 @@ class SpeakerService : Service() {
     }
 
     @Volatile private var running = false
+    private var foregrounded = false
     private var worker: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -68,7 +69,15 @@ class SpeakerService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        enterForeground()
+        if (!foregrounded) {
+            try {
+                enterForeground()
+                foregrounded = true
+            } catch (e: Exception) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+        }
         stopPlayback()
         acquireLocks()
         running = true

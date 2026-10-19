@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import socket
 import threading
 import time
 
@@ -28,6 +29,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import control_core
+import discovery
 import mic_core
 import spk_core
 import video_core
@@ -37,6 +40,8 @@ from spk_core import SpeakerEngine
 from video_core import VideoEngine
 
 from . import ui_kit as ui
+from .qr_widget import QrWidget, pairing_uri
+from .control_page import ControlPage
 from .voice_page import VoicePage
 from .ui_theme import JP, app_icon, theme
 
@@ -164,6 +169,7 @@ class MainWindow(QMainWindow):
         self._apply_video_settings()
         self.speaker = SpeakerEngine(lambda kind, **data: self.bridge.event.emit("s" + kind, data))
         self.speaker.source = settings.speaker_source
+        self.control = control_core.ControlServer(lambda kind, **data: self.bridge.event.emit("c" + kind, data))
 
         self.nav_items: dict[str, ui.NavItem] = {}
         self.pages: dict[str, ui.ToolPage] = {}
@@ -178,8 +184,10 @@ class MainWindow(QMainWindow):
              None, self._build_camera()),
             ("speaker", "04", "Parlante", "Usá el teléfono como parlante de la PC: el audio de la PC suena también en el celular.",
              None, self._build_speaker()),
-            ("log", "05", "Registro", "Lo que va pasando con las conexiones.", None, self._build_log()),
-            ("settings", "06", "Ajustes", "Apariencia, puertos e inicio de la aplicación.",
+            ("control", "05", "Control", "Manejá la cámara, el micrófono y el parlante del teléfono desde la PC.",
+             None, self._build_control()),
+            ("log", "06", "Registro", "Lo que va pasando con las conexiones.", None, self._build_log()),
+            ("settings", "07", "Ajustes", "Apariencia, puertos e inicio de la aplicación.",
              None, self._build_settings()),
         ]
         self.stack = QStackedWidget()
@@ -213,6 +221,13 @@ class MainWindow(QMainWindow):
         self.video.set_http(settings.obs_link_enabled, settings.obs_link_port)
         if settings.vcam_enabled:
             self.video.set_vcam(True)
+        self.beacon = discovery.Beacon(self._beacon_info)
+        if settings.discovery_enabled:
+            self.beacon.start()
+        try:
+            self.control.start(settings.control_port)
+        except OSError as exc:
+            self.add_log("error", f"Control: no se pudo abrir el puerto {settings.control_port} ({exc})")
         self.go("link")
         if settings.auto_listen:
             QTimer.singleShot(0, self.start_receiver)
@@ -333,6 +348,9 @@ class MainWindow(QMainWindow):
         address = ui.Panel("Dirección para la app", actions=[refresh])
         address.add(self.ip_box)
         address.add(self.lbl_port)
+        self.qr = QrWidget()
+        address.add(ui.inline(self.qr))
+        address.add(ui.note("O abrí la app y tocá «Escanear QR de la PC» (también sirve la cámara normal del teléfono)."))
         address.add(ui.note("En la app del celular escribí la IP. Las dos tienen que estar en la misma red WiFi."))
 
         self.meter = MeterBar()
@@ -479,6 +497,19 @@ class MainWindow(QMainWindow):
         lay.addStretch(1)
         return body
 
+    def _beacon_info(self) -> dict:
+        s = self.settings
+        return {"name": socket.gethostname(), "mic": s.port, "cam": s.cam_port,
+                "spk": s.speaker_port, "ctl": s.control_port}
+
+    def _discovery_toggled(self, enabled: bool):
+        self._set("discovery_enabled", enabled)
+        self.beacon.start() if enabled else self.beacon.stop()
+
+    def _build_control(self) -> QWidget:
+        self.control_page = ControlPage(self)
+        return self.control_page.widget
+
     def _build_voice(self) -> QWidget:
         self.voice_page = VoicePage(self)
         return self.voice_page.widget
@@ -574,7 +605,11 @@ class MainWindow(QMainWindow):
         form2.add_row("Puerto del micrófono", self.spin_port, hint="El mismo que en la app del celular. Por defecto 5005.")
         form2.add_row("Puerto de la cámara", self.spin_cam_port, hint="Por defecto 5006.")
         form2.add_row("Puerto del parlante", self.spin_spk_port, hint="Por defecto 5008.")
+        self.chk_discovery = QCheckBox("Permitir que el celular encuentre esta PC en la red")
+        self.chk_discovery.setChecked(self.settings.discovery_enabled)
+        self.chk_discovery.toggled.connect(self._discovery_toggled)
         form2.add_full(self.chk_auto)
+        form2.add_full(self.chk_discovery)
         form2.add_full(self.chk_tray)
         form2.add_full(self.chk_startup)
         startup = ui.Panel("Receptor e inicio")
@@ -684,6 +719,16 @@ class MainWindow(QMainWindow):
         elif kind == "vstate":
             self._cam_peer = data.get("detail", "") if data["state"] == "connected" else ""
             self._refresh_state()
+        elif kind == "clog":
+            self.add_log(data["level"], data["text"])
+        elif kind == "cstate":
+            self.control_page.on_connection(data["state"])
+        elif kind == "chello":
+            self.control_page.on_hello(data["data"])
+        elif kind == "cphone_state":
+            self.control_page.on_phone_state(data["data"])
+        elif kind == "cresult":
+            self.control_page.on_result(data["ok"], data["msg"])
         elif kind == "rec":
             self.voice_page.on_record_done()
         elif kind == "sstate":
@@ -906,6 +951,8 @@ class MainWindow(QMainWindow):
         self._update_port_label()
 
     def _update_port_label(self):
+        s = self.settings
+        self.qr.set_text(pairing_uri(mic_core.primary_ip(), socket.gethostname(), s.port, s.cam_port, s.speaker_port, s.control_port))
         self.lbl_port.setText(f"Puertos: micrófono {self.settings.port} · cámara {self.settings.cam_port}")
 
     # ------------------------------------------------------------------ ajustes
@@ -967,6 +1014,8 @@ class MainWindow(QMainWindow):
         self.engine.stop()
         self.video.stop()
         self.speaker.stop()
+        self.control.stop()
+        self.beacon.stop()
         self.video.set_vcam(False)
         self.video.set_http(False)
         if self.tray is not None:

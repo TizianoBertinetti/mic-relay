@@ -33,6 +33,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,7 +68,25 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        Pairing.parse(intent?.data)?.let { Pairing.requests.value = it }
         setContent { MicTheme { MainScreen() } }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        Pairing.parse(intent.data)?.let { Pairing.requests.value = it }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        AppState.visible = true
+        Discovery.start(applicationContext)
+    }
+
+    override fun onPause() {
+        AppState.visible = false
+        Discovery.stop()
+        super.onPause()
     }
 }
 
@@ -97,6 +116,15 @@ private fun MainScreen() {
     var spkPort by rememberSaveable { mutableStateOf(prefs.getString("spk_port", "5008") ?: "5008") }
     var codec by rememberSaveable { mutableStateOf(prefs.getString("codec", "h264") ?: "h264") }
 
+    val found by Discovery.found.collectAsState()
+    val ctlState by ControlService.state.collectAsState()
+    var ctlPort by rememberSaveable { mutableStateOf(prefs.getString("ctl_port", "5009") ?: "5009") }
+    var remoteEnabled by rememberSaveable { mutableStateOf(prefs.getBoolean("remote", false)) }
+    var userProfiles by remember { mutableStateOf(Profiles.loadUser(prefs)) }
+    var profileName by rememberSaveable { mutableStateOf("") }
+    var selectedProfile by rememberSaveable { mutableStateOf("") }
+    val allProfiles = Profiles.BUILTIN + userProfiles
+
     val micState by StreamService.state.collectAsState()
     val camState by VideoService.state.collectAsState()
     val spkState by SpeakerService.state.collectAsState()
@@ -125,7 +153,75 @@ private fun MainScreen() {
     fun save() {
         prefs.edit()
             .putString("host", host.trim()).putString("port", micPort).putString("cam_port", camPort)
-            .putBoolean("front", front).putInt("height", shownHeight).putInt("fps", shownFps).putString("codec", codec).putString("spk_port", spkPort).putString("audio_mode", audioMode).putString("mic_key", shownMic).apply()
+            .putBoolean("front", front).putInt("height", shownHeight).putInt("fps", shownFps).putString("codec", codec).putString("spk_port", spkPort).putString("ctl_port", ctlPort).putBoolean("remote", remoteEnabled).putString("audio_mode", audioMode).putString("mic_key", shownMic).apply()
+    }
+
+    fun applyPc(pc: FoundPc) {
+        host = pc.host
+        micPort = pc.mic.toString()
+        camPort = pc.cam.toString()
+        spkPort = pc.spk.toString()
+        ctlPort = pc.ctl.toString()
+    }
+
+    fun applyProfile(p: Profile) {
+        selectedProfile = p.name
+        audioMode = p.audioMode
+        micKey = p.micKey
+        front = p.front
+        height = p.height
+        fps = p.fps
+        codec = p.codec
+    }
+
+    // Lo que la PC cambie por control remoto se refleja acá
+    val prefsListener = remember {
+        android.content.SharedPreferences.OnSharedPreferenceChangeListener { p, key ->
+            when (key) {
+                "front" -> front = p.getBoolean("front", false)
+                "height" -> height = p.getInt("height", 720)
+                "fps" -> fps = p.getInt("fps", 30)
+                "codec" -> codec = p.getString("codec", "h264") ?: "h264"
+                "audio_mode" -> audioMode = p.getString("audio_mode", "pcm") ?: "pcm"
+                "mic_key" -> micKey = p.getString("mic_key", "") ?: ""
+            }
+        }
+    }
+    DisposableEffect(Unit) {
+        prefs.registerOnSharedPreferenceChangeListener(prefsListener)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(prefsListener) }
+    }
+
+    // Control remoto: mientras esté activado y haya PC, se mantiene la conexión de control
+    LaunchedEffect(remoteEnabled, host, ctlPort) {
+        val port = ctlPort.toIntOrNull()
+        if (remoteEnabled && host.isNotBlank() && port != null && port in 1..65535) {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, ControlService::class.java)
+                    .setAction(ControlService.ACTION_START)
+                    .putExtra(ControlService.EXTRA_HOST, host.trim())
+                    .putExtra(ControlService.EXTRA_PORT, port),
+            )
+        } else if (ControlService.state.value.phase != Phase.IDLE) {
+            context.startService(Intent(context, ControlService::class.java).setAction(ControlService.ACTION_STOP))
+        }
+    }
+
+    // QR escaneado o enlace micrelay://pair abierto: completa la IP y los puertos
+    val pairing by Pairing.requests.collectAsState()
+    var pairMessage by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(pairing) {
+        pairing?.let {
+            applyPc(it)
+            pairMessage = "Emparejado con ${it.name} (${it.host})"
+            Pairing.requests.value = null
+        }
+    }
+
+    // Si hay una sola PC a la vista y todavía no hay IP, se completa sola
+    LaunchedEffect(found) {
+        if (host.isBlank() && found.size == 1) applyPc(found[0])
     }
 
     fun startMic() {
@@ -234,7 +330,74 @@ private fun MainScreen() {
                     mono = true,
                 )
             }
-            Note("Abrí Mic Relay en la PC: la IP está en Conexión, en «Dirección para la app». Las dos tienen que estar en el mismo WiFi.")
+            found.forEach { pc ->
+                KeyButton(
+                    text = "${pc.name} · ${pc.host}",
+                    style = if (pc.host == host.trim()) KeyStyle.Primary else KeyStyle.Ghost,
+                    enabled = !micActive && !camActive && !spkActive,
+                    onClick = { applyPc(pc) },
+                )
+            }
+            KeyButton(
+                text = "Escanear QR de la PC",
+                style = KeyStyle.Ghost,
+                enabled = !micActive && !camActive && !spkActive,
+                onClick = { Pairing.scan(context) { pairMessage = it } },
+            )
+            pairMessage?.let { Note(it) }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Control desde la PC", color = c.ink, modifier = Modifier.weight(1f))
+                StatusBadge(ctlState.phase, if (ctlState.phase == Phase.STREAMING) "Conectado" else phaseLabel(ctlState.phase).replace("Transmitiendo", "Conectado"))
+            }
+            KeyButton(
+                text = if (remoteEnabled) "Desactivar control desde la PC" else "Activar control desde la PC",
+                style = if (remoteEnabled) KeyStyle.Danger else KeyStyle.Ghost,
+                enabled = hostOk,
+                onClick = { remoteEnabled = !remoteEnabled; save() },
+            )
+            Note("Deja que la PC inicie, detenga y cambie la cámara, el micrófono y el parlante. Para iniciar desde cero, la app tiene que estar abierta.")
+            Note(
+                if (found.isEmpty()) "Buscando PCs con Mic Relay abierto en este WiFi… Si no aparece, escribí la IP a mano."
+                else "PCs con Mic Relay abierto en este WiFi. Tocá una para usarla."
+            )
+        }
+
+        Panel("Perfiles") {
+            OptionGrid(
+                allProfiles.map { it.name to it.name },
+                selected = selectedProfile,
+                onSelect = { name -> allProfiles.firstOrNull { it.name == name }?.let(::applyProfile) },
+                enabled = !micActive && !camActive,
+                perRow = 2,
+            )
+            Note("Un perfil guarda el modo de audio, el micrófono y los ajustes de cámara. Tocalo para aplicarlo.")
+            FormRow("Nombre") {
+                MicField(profileName, { profileName = it.take(30) }, placeholder = "Mi perfil")
+            }
+            KeyButton(
+                text = "Guardar ajustes actuales como perfil",
+                style = KeyStyle.Ghost,
+                enabled = profileName.isNotBlank() && allProfiles.none { it.builtin && it.name == profileName.trim() },
+                onClick = {
+                    val name = profileName.trim()
+                    val p = Profile(name, audioMode, shownMic, front, shownHeight, shownFps, codec)
+                    userProfiles = userProfiles.filter { it.name != name } + p
+                    Profiles.saveUser(prefs, userProfiles)
+                    selectedProfile = name
+                    profileName = ""
+                },
+            )
+            if (userProfiles.any { it.name == selectedProfile }) {
+                KeyButton(
+                    text = "Eliminar «$selectedProfile»",
+                    style = KeyStyle.Danger,
+                    onClick = {
+                        userProfiles = userProfiles.filter { it.name != selectedProfile }
+                        Profiles.saveUser(prefs, userProfiles)
+                        selectedProfile = ""
+                    },
+                )
+            }
         }
 
         Panel("Micrófono", trailing = { StatusBadge(micState.phase, phaseLabel(micState.phase)) }) {

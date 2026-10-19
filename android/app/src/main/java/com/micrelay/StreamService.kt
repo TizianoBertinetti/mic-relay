@@ -70,6 +70,7 @@ class StreamService : Service() {
     }
 
     @Volatile private var running = false
+    private var foregrounded = false
     private var mode = MODE_PCM_TCP
     private var micKey = MicDevices.AUTO
     private var worker: Thread? = null
@@ -90,7 +91,15 @@ class StreamService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        enterForeground()
+        if (!foregrounded) {
+            try {
+                enterForeground()
+                foregrounded = true
+            } catch (e: Exception) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+        }
         stopStreaming()
         mode = intent?.getIntExtra(EXTRA_MODE, MODE_PCM_TCP) ?: MODE_PCM_TCP
         micKey = intent?.getStringExtra(EXTRA_MIC) ?: MicDevices.AUTO
