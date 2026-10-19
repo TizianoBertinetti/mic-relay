@@ -25,6 +25,8 @@ import av
 import numpy as np
 import sounddevice as sd
 
+from voice_fx import VoiceChain
+
 MAGIC_V1 = b"MIC1"
 MAGIC_V2 = b"MIC2"
 HEADER = struct.Struct(">4sIBB")
@@ -224,6 +226,7 @@ class _Playback:
 
     def __init__(self, engine: "Engine", device: OutputDevice, rate: int) -> None:
         self.engine = engine
+        self.rate = rate
         self.buf = JitterBuffer(rate, engine.latency_ms, adaptive=engine.adaptive)
         channels = min(2, int(sd.query_devices(device.index)["max_output_channels"]))
 
@@ -245,8 +248,14 @@ class _Playback:
         engine._playback = self
 
     def push(self, pcm: bytes) -> None:
-        if pcm:
-            self.buf.push(pcm)
+        if not pcm:
+            return
+        eng = self.engine
+        fx = eng.chain.process(pcm, self.rate)  # efectos de voz (ecualizador, ruido, compresor...)
+        if eng.rec_active:
+            eng._record(pcm, fx, self.rate)
+        if fx:
+            self.buf.push(fx)
 
     def close(self) -> None:
         if self.engine._playback is self:
@@ -292,6 +301,12 @@ class Engine:
         self._peak_lock = threading.Lock()
         self._playback: _Playback | None = None
         self.device: OutputDevice | None = None
+        self.chain = VoiceChain()
+        self.rec_active = False
+        self._rec_raw: list[bytes] = []
+        self._rec_fx: list[bytes] = []
+        self._rec_until = 0.0
+        self.rec_rate = OPUS_RATE
         self.state = "stopped"
         # diagnóstico
         self.mode_name = ""
@@ -309,6 +324,26 @@ class Engine:
     def underruns(self) -> int:
         pb = self._playback
         return pb.buf.underruns if pb else 0
+
+    # --- Grabación de prueba (para oír el micrófono con y sin efectos) ---
+    def start_record(self, seconds: float = 5.0) -> None:
+        self._rec_raw, self._rec_fx = [], []
+        self._rec_until = time.monotonic() + seconds
+        self.rec_active = True
+
+    def _record(self, raw: bytes, fx: bytes, rate: int) -> None:
+        self.rec_rate = rate
+        self._rec_raw.append(raw)
+        self._rec_fx.append(fx)
+        if time.monotonic() >= self._rec_until:
+            self.rec_active = False
+            self._emit('rec', done=True)
+
+    def recording(self) -> tuple[bytes, bytes, int] | None:
+        """(sin efectos, con efectos, frecuencia) de la última grabación, o None si no hay."""
+        if self.rec_active or not self._rec_raw:
+            return None
+        return b''.join(self._rec_raw), b''.join(self._rec_fx), self.rec_rate
 
     # --- Control ---
     def start(self, port: int, device: OutputDevice | None) -> None:

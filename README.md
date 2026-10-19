@@ -26,9 +26,11 @@ Mismo estilo que Streamer Hub (papel washi / sello bermellón, tema claro y oscu
 |---|---|
 | 00 Conexión | Iniciar/detener el receptor, IP y puerto para copiar a la app, vúmetro, volumen y silenciar |
 | 01 Audio | Elegir la salida (por defecto `CABLE Input`), probar tono, latencia |
-| 02 Cámara | Vista previa, girar/espejar, salida a webcam virtual (OBS Virtual Camera) y enlace para una fuente Navegador de OBS |
-| 03 Registro | Conexiones y desconexiones del teléfono |
-| 04 Ajustes | Tema, puertos (micrófono 5005, cámara 5006), escuchar al abrir, seguir en la bandeja, iniciar con Windows |
+| 02 Voz | Efectos del micrófono estilo Sonar: preajustes (Flat, Clarity, Broadcast, Deep Voice, Walkie Talkie…), ecualizador de 5 bandas con curva, reducción de ruido, puerta, compresor, favoritos, preajustes propios y prueba de grabación con/sin efectos |
+| 03 Cámara | Vista previa, girar/espejar, salida a webcam virtual (OBS Virtual Camera) y enlace para una fuente Navegador de OBS |
+| 04 Parlante | El audio de la PC suena también en el teléfono (captura loopback de WASAPI, puerto 5008) |
+| 05 Registro | Conexiones y desconexiones del teléfono |
+| 06 Ajustes | Tema, puertos (micrófono 5005, cámara 5006, parlante 5008), escuchar al abrir, seguir en la bandeja, iniciar con Windows |
 
 La configuración se guarda en `%APPDATA%\MicRelay\config.json`. Con "Iniciar con Windows" la app queda en la
 bandeja y el receptor arranca solo: el celular se conecta cuando lo abrís.

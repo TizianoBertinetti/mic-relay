@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 try:
@@ -44,6 +44,12 @@ class Settings:
     speaker_enabled: bool = True
     speaker_source: str = ""   # nombre de la salida a capturar; vacío = la predeterminada de Windows
     speaker_port: int = 5008
+    # efectos de voz del micrófono
+    voice_enabled: bool = True
+    voice_preset: str = "flat"
+    voice_favorites: list = field(default_factory=list)
+    voice_user: list = field(default_factory=list)      # preajustes propios (dicts)
+    voice_custom: dict = field(default_factory=dict)    # el preajuste Custom
 
     @classmethod
     def load(cls) -> "Settings":

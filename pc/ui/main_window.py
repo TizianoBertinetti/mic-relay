@@ -37,6 +37,7 @@ from spk_core import SpeakerEngine
 from video_core import VideoEngine
 
 from . import ui_kit as ui
+from .voice_page import VoicePage
 from .ui_theme import JP, app_icon, theme
 
 VBCABLE_URL = "https://vb-audio.com/Cable/"
@@ -171,12 +172,14 @@ class MainWindow(QMainWindow):
              [("Receptor", self._build_link()), ("Cómo conectar", self._build_howto())], None),
             ("audio", "01", "Audio", "Salida de audio, latencia y prueba del cable virtual.",
              None, self._build_audio()),
-            ("camera", "02", "Cámara", "Vista previa y salidas de la cámara del celular: webcam virtual y OBS.",
+            ("voice", "02", "Voz", "Efectos del micrófono: ecualizador, reducción de ruido, compresor y preajustes.",
+             None, self._build_voice()),
+            ("camera", "03", "Cámara", "Vista previa y salidas de la cámara del celular: webcam virtual y OBS.",
              None, self._build_camera()),
-            ("speaker", "03", "Parlante", "Usá el teléfono como parlante de la PC: el audio de la PC suena también en el celular.",
+            ("speaker", "04", "Parlante", "Usá el teléfono como parlante de la PC: el audio de la PC suena también en el celular.",
              None, self._build_speaker()),
-            ("log", "04", "Registro", "Lo que va pasando con las conexiones.", None, self._build_log()),
-            ("settings", "05", "Ajustes", "Apariencia, puertos e inicio de la aplicación.",
+            ("log", "05", "Registro", "Lo que va pasando con las conexiones.", None, self._build_log()),
+            ("settings", "06", "Ajustes", "Apariencia, puertos e inicio de la aplicación.",
              None, self._build_settings()),
         ]
         self.stack = QStackedWidget()
@@ -476,6 +479,10 @@ class MainWindow(QMainWindow):
         lay.addStretch(1)
         return body
 
+    def _build_voice(self) -> QWidget:
+        self.voice_page = VoicePage(self)
+        return self.voice_page.widget
+
     def _build_speaker(self) -> QWidget:
         body, lay = ui.page_body()
         ok, reason = spk_core.available()
@@ -677,6 +684,8 @@ class MainWindow(QMainWindow):
         elif kind == "vstate":
             self._cam_peer = data.get("detail", "") if data["state"] == "connected" else ""
             self._refresh_state()
+        elif kind == "rec":
+            self.voice_page.on_record_done()
         elif kind == "sstate":
             self._spk_peer = data.get("detail", "") if data["state"] == "connected" else ""
             self._refresh_state()
