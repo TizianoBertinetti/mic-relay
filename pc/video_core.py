@@ -55,6 +55,7 @@ class VideoEngine:
         self.rotation = 0          # giro extra, en grados (0/90/180/270)
         self.mirror = False
         self.out_size = (1280, 720)
+        self.out_fps = OUT_FPS
         self.state = "stopped"     # stopped | listening | connected
         self.source_size = (0, 0)
         self.fps = 0.0
@@ -136,7 +137,7 @@ class VideoEngine:
         import pyvirtualcam
         w, h = self.out_size
         try:
-            with pyvirtualcam.Camera(width=w, height=h, fps=OUT_FPS, fmt=pyvirtualcam.PixelFormat.RGB) as cam:
+            with pyvirtualcam.Camera(width=w, height=h, fps=self.out_fps, fmt=pyvirtualcam.PixelFormat.RGB) as cam:
                 self.vcam_running = True
                 self._emit("vcam", running=True, error="")
                 self._log("ok", f"Cámara virtual activa: {cam.device}")
@@ -203,7 +204,7 @@ class VideoEngine:
                         jpeg = engine._encode_jpeg(engine.latest() or engine._idle)
                         self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpeg))
                         self.wfile.write(jpeg + b"\r\n")
-                        time.sleep(1 / OUT_FPS)
+                        time.sleep(1 / engine.out_fps)
                 except (BrokenPipeError, ConnectionError, OSError):
                     pass
 

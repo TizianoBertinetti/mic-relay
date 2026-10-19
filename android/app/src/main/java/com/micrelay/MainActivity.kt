@@ -52,6 +52,7 @@ import com.micrelay.ui.Mic
 import com.micrelay.ui.MicField
 import com.micrelay.ui.MicTheme
 import com.micrelay.ui.Note
+import com.micrelay.ui.OptionGrid
 import com.micrelay.ui.Panel
 import com.micrelay.ui.Seal
 import com.micrelay.ui.Segmented
@@ -75,11 +76,18 @@ private fun MainScreen() {
     var camPort by rememberSaveable { mutableStateOf(prefs.getString("cam_port", "5006") ?: "5006") }
     var front by rememberSaveable { mutableStateOf(prefs.getBoolean("front", false)) }
     var height by rememberSaveable { mutableStateOf(prefs.getInt("height", 720)) }
+    var fps by rememberSaveable { mutableStateOf(prefs.getInt("fps", 30)) }
 
     val micState by StreamService.state.collectAsState()
     val camState by VideoService.state.collectAsState()
     val micActive = micState.phase != Phase.IDLE
     val camActive = camState.phase != Phase.IDLE
+
+    // Lo que ofrece la cámara elegida: resoluciones 16:9 y fps (según la resolución).
+    val caps = remember(front) { CameraCaps.query(context, front) }
+    val shownHeight = caps.sizeFor(height)?.height ?: height
+    val fpsOptions = caps.fpsOptionsFor(shownHeight)
+    val shownFps = fpsOptions.lastOrNull { it <= fps } ?: fpsOptions.first()
 
     val micPortNumber = micPort.toIntOrNull()
     val camPortNumber = camPort.toIntOrNull()
@@ -90,7 +98,7 @@ private fun MainScreen() {
     fun save() {
         prefs.edit()
             .putString("host", host.trim()).putString("port", micPort).putString("cam_port", camPort)
-            .putBoolean("front", front).putInt("height", height).apply()
+            .putBoolean("front", front).putInt("height", shownHeight).putInt("fps", shownFps).apply()
     }
 
     fun startMic() {
@@ -113,7 +121,8 @@ private fun MainScreen() {
                 .putExtra(VideoService.EXTRA_HOST, host.trim())
                 .putExtra(VideoService.EXTRA_PORT, camPortNumber)
                 .putExtra(VideoService.EXTRA_FRONT, front)
-                .putExtra(VideoService.EXTRA_HEIGHT, height),
+                .putExtra(VideoService.EXTRA_HEIGHT, shownHeight)
+                .putExtra(VideoService.EXTRA_FPS, shownFps),
         )
     }
 
@@ -207,14 +216,23 @@ private fun MainScreen() {
                     enabled = !camActive,
                 )
             }
-            FormRow("Calidad") {
-                Segmented(
-                    listOf("480" to "480p", "720" to "720p", "1080" to "1080p"),
-                    selected = height.toString(),
+            FormRow("Resolución") {
+                OptionGrid(
+                    caps.sizes.map { it.height.toString() to "${it.height}p" },
+                    selected = shownHeight.toString(),
                     onSelect = { height = it.toInt() },
                     enabled = !camActive,
                 )
             }
+            FormRow("Cuadros/s") {
+                OptionGrid(
+                    fpsOptions.map { it.toString() to "$it fps" },
+                    selected = shownFps.toString(),
+                    onSelect = { fps = it.toInt() },
+                    enabled = !camActive,
+                )
+            }
+            Note("Solo se ofrece lo que esta cámara soporta. Más resolución y fps usan más WiFi y más batería.")
             FormRow("Puerto") {
                 MicField(camPort, { camPort = it.filter(Char::isDigit).take(5) }, enabled = !camActive,
                     keyboardType = KeyboardType.Number, mono = true)

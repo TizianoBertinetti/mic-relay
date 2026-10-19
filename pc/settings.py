@@ -35,6 +35,7 @@ class Settings:
     cam_rotation: int = 0       # giro extra en grados (0/90/180/270)
     cam_mirror: bool = False
     cam_out_height: int = 720   # 720 o 1080 (la salida es 16:9)
+    cam_out_fps: int = 30       # 30 o 60
     vcam_enabled: bool = False  # enviar a la cámara virtual (OBS Virtual Camera)
     obs_link_enabled: bool = True
     obs_link_port: int = 5007

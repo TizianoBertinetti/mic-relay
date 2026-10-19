@@ -9,11 +9,14 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.ImageFormat
 import android.graphics.Rect
+import android.hardware.camera2.CaptureRequest
 import android.graphics.YuvImage
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
 import android.util.Size
+import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -51,11 +54,11 @@ class VideoService : LifecycleService() {
         const val EXTRA_PORT = "port"
         const val EXTRA_FRONT = "front"
         const val EXTRA_HEIGHT = "height"
+        const val EXTRA_FPS = "fps"
 
         private const val CHANNEL_ID = "cam_stream"
         private const val NOTIFICATION_ID = 2
         private const val MAX_BACKOFF_MS = 5_000L
-        private const val TARGET_FPS = 30
         private const val JPEG_QUALITY = 75
 
         private val _state = MutableStateFlow(StreamState())
@@ -74,8 +77,12 @@ class VideoService : LifecycleService() {
     private var cameraProvider: ProcessCameraProvider? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private var lastFrameNs = 0L
+    private var nextDueNs = 0L
     private var front = false
+    private var targetFps = 30
+    private var target = ""
+    private var statFrames = 0
+    private var statStartNs = 0L
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
@@ -94,6 +101,7 @@ class VideoService : LifecycleService() {
         stopStreaming()
         front = intent?.getBooleanExtra(EXTRA_FRONT, false) ?: false
         val height = intent?.getIntExtra(EXTRA_HEIGHT, 720) ?: 720
+        targetFps = intent?.getIntExtra(EXTRA_FPS, 30) ?: 30
         startStreaming(host.trim(), port, height)
         return START_NOT_STICKY
     }
@@ -151,19 +159,25 @@ class VideoService : LifecycleService() {
         _state.value = StreamState(Phase.IDLE)
     }
 
+    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
     private fun bindCamera(height: Int) {
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
             if (!running) return@addListener
             val provider = future.get()
             cameraProvider = provider
-            val width = height * 16 / 9
-            val analysis = ImageAnalysis.Builder()
+            val size = CameraCaps.query(this, front).sizeFor(height)
+            val requested = Size(size?.width ?: (height * 16 / 9), size?.height ?: height)
+            val builder = ImageAnalysis.Builder()
+            CameraCaps.fpsRange(this, front, targetFps)?.let {
+                Camera2Interop.Extender(builder).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+            }
+            val analysis = builder
                 .setResolutionSelector(
                     ResolutionSelector.Builder()
                         .setAspectRatioStrategy(AspectRatioStrategy(AspectRatio.RATIO_16_9, AspectRatioStrategy.FALLBACK_RULE_AUTO))
                         .setResolutionStrategy(
-                            ResolutionStrategy(Size(width, height), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                            ResolutionStrategy(requested, ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
                         )
                         .build()
                 )
@@ -184,8 +198,12 @@ class VideoService : LifecycleService() {
         image.use {
             val target = sink ?: return
             val now = System.nanoTime()
-            if (now - lastFrameNs < 1_000_000_000L / TARGET_FPS - 2_000_000L) return
-            lastFrameNs = now
+            // Reloj de cuadros con tolerancia: tolera el jitter de la cámara sin tirar cuadros de más
+            val interval = 1_000_000_000L / targetFps
+            if (nextDueNs == 0L) nextDueNs = now
+            if (now + interval / 4 < nextDueNs) return
+            nextDueNs += interval
+            if (nextDueNs < now) nextDueNs = now + interval  // se atrasó: resincroniza
             val jpeg = encodeJpeg(image)
             val header = ByteBuffer.allocate(7)
                 .putInt(jpeg.size)
@@ -196,6 +214,7 @@ class VideoService : LifecycleService() {
                 target.out.write(header)
                 target.out.write(jpeg)
                 target.out.flush()
+                reportStats(image.width, image.height, now)
             } catch (e: IOException) {
                 target.alive = false
                 runCatching { target.socket.close() }
@@ -203,30 +222,60 @@ class VideoService : LifecycleService() {
         }
     }
 
+    /** Cada segundo publica resolución y fps reales (los que salen de verdad, no los pedidos). */
+    private fun reportStats(w: Int, h: Int, nowNs: Long) {
+        if (statStartNs == 0L) statStartNs = nowNs
+        statFrames++
+        if (nowNs - statStartNs >= 1_000_000_000L) {
+            val fps = (statFrames * 1e9 / (nowNs - statStartNs)).toInt()
+            _state.value = StreamState(Phase.STREAMING, "$target · ${w}×${h} · $fps fps")
+            statFrames = 0
+            statStartNs = nowNs
+        }
+    }
+
+    private var nv21 = ByteArray(0)
+    private val jpegOut = ByteArrayOutputStream(512 * 1024)
+
+    /** YUV_420_888 -> NV21 -> JPEG. Camino rápido: en casi todos los teléfonos el plano V ya viene como VUVU... */
     private fun encodeJpeg(image: ImageProxy): ByteArray {
         val w = image.width
         val h = image.height
-        val nv21 = ByteArray(w * h * 3 / 2)
+        val size = w * h * 3 / 2
+        if (nv21.size != size) nv21 = ByteArray(size)
         val (y, u, v) = image.planes
-        var pos = 0
+
+        // Luminancia
         val yBuf = y.buffer
-        for (row in 0 until h) {
-            yBuf.position(row * y.rowStride)
-            yBuf.get(nv21, pos, w)
-            pos += w
-        }
-        val uBuf = u.buffer
-        val vBuf = v.buffer
-        for (row in 0 until h / 2) {
-            for (col in 0 until w / 2) {
-                val idx = row * v.rowStride + col * v.pixelStride
-                nv21[pos++] = vBuf.get(idx)
-                nv21[pos++] = uBuf.get(row * u.rowStride + col * u.pixelStride)
+        if (y.rowStride == w) {
+            yBuf.get(nv21, 0, w * h)
+        } else {
+            for (row in 0 until h) {
+                yBuf.position(row * y.rowStride)
+                yBuf.get(nv21, row * w, w)
             }
         }
-        val out = ByteArrayOutputStream(w * h / 4)
-        YuvImage(nv21, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), JPEG_QUALITY, out)
-        return out.toByteArray()
+
+        // Crominancia
+        val uBuf = u.buffer
+        val vBuf = v.buffer
+        if (v.pixelStride == 2 && u.pixelStride == 2 && v.rowStride == w && vBuf.remaining() >= w * h / 2 - 1) {
+            val chroma = w * h / 2
+            vBuf.get(nv21, w * h, minOf(chroma, vBuf.remaining()))
+            nv21[size - 1] = uBuf.get(uBuf.limit() - 1)  // al plano V le falta el último byte de U
+        } else {
+            var pos = w * h
+            for (row in 0 until h / 2) {
+                for (col in 0 until w / 2) {
+                    nv21[pos++] = vBuf.get(row * v.rowStride + col * v.pixelStride)
+                    nv21[pos++] = uBuf.get(row * u.rowStride + col * u.pixelStride)
+                }
+            }
+        }
+
+        jpegOut.reset()
+        YuvImage(nv21, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), JPEG_QUALITY, jpegOut)
+        return jpegOut.toByteArray()
     }
 
     private fun connectLoop(host: String, port: Int) {
@@ -248,7 +297,10 @@ class VideoService : LifecycleService() {
                 val s = Sink(socket, out)
                 sink = s
                 connected = true
-                _state.value = StreamState(Phase.STREAMING, "$host:$port")
+                target = "$host:$port"
+                statFrames = 0
+                statStartNs = 0L
+                _state.value = StreamState(Phase.STREAMING, target)
                 while (running && s.alive) Thread.sleep(200)
                 if (running) _state.value = StreamState(Phase.RETRYING, "Se perdió la conexión")
             } catch (e: IOException) {

@@ -172,6 +172,21 @@ fun Segmented(
     }
 }
 
+/** Opciones excluyentes en varias filas (cuando hay más de 4 no entran en una). */
+@Composable
+fun OptionGrid(
+    options: List<Pair<String, String>>,
+    selected: String,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    perRow: Int = 3,
+) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        options.chunked(perRow).forEach { row -> Segmented(row, selected, onSelect, enabled = enabled) }
+    }
+}
+
 /** Fila etiqueta / campo. */
 @Composable
 fun FormRow(label: String, content: @Composable () -> Unit) {

@@ -425,9 +425,12 @@ class MainWindow(QMainWindow):
         self.chk_mirror.toggled.connect(self._cam_mirror_changed)
         self.seg_out = ui.Segmented([("720", "720p"), ("1080", "1080p")], str(self.settings.cam_out_height))
         self.seg_out.changed.connect(self._cam_out_changed)
+        self.seg_fps = ui.Segmented([("30", "30 fps"), ("60", "60 fps")], str(self.settings.cam_out_fps))
+        self.seg_fps.changed.connect(self._cam_fps_changed)
         form = ui.FormGrid()
         form.add_row("Girar", self.seg_rotation, hint="Se suma al giro automático según cómo sostengas el celular.")
         form.add_row("Salida", self.seg_out, hint="Tamaño de la webcam virtual. Se aplica al reactivarla.")
+        form.add_row("Cuadros/s", self.seg_fps, hint="Poné 60 si el celular manda 60 fps; con 30 se descarta la mitad.")
         form.add_full(self.chk_mirror)
         image = ui.Panel("Imagen")
         image.add(form)
@@ -694,6 +697,7 @@ class MainWindow(QMainWindow):
         self.video.rotation = s.cam_rotation
         self.video.mirror = s.cam_mirror
         self.video.set_out_height(s.cam_out_height)
+        self.video.out_fps = s.cam_out_fps
 
     def _cam_rotation_changed(self, key: str):
         self._set("cam_rotation", int(key))
@@ -707,6 +711,15 @@ class MainWindow(QMainWindow):
         self._set("cam_out_height", int(key))
         reopen = self.chk_vcam.isChecked()
         if reopen:  # la cámara virtual toma el tamaño al abrirse
+            self.video.set_vcam(False)
+        self._apply_video_settings()
+        if reopen:
+            self.video.set_vcam(True)
+
+    def _cam_fps_changed(self, key: str):
+        self._set("cam_out_fps", int(key))
+        reopen = self.chk_vcam.isChecked()
+        if reopen:  # la cámara virtual toma los fps al abrirse
             self.video.set_vcam(False)
         self._apply_video_settings()
         if reopen:
