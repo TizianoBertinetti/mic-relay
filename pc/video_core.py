@@ -1,7 +1,12 @@
 """Motor de video de Mic Relay (sin interfaz): recibe la cámara del teléfono y la reparte.
 
-Protocolo (TCP): "CAM1" y luego, por fotograma: ">IHB" = longitud del JPEG, grados de rotación
-(horario, para verla derecha), flags (bit0 = cámara frontal) y los bytes del JPEG.
+Protocolo "CAM2" (TCP): "CAM2" + codec(u8: 0 = JPEG, 1 = H.264) y luego, por paquete, ">IHB" =
+longitud, grados de rotación (horarios, para verla derecha) y flags (bit0 = frontal,
+bit1 = cuadro clave, bit2 = configuración SPS/PPS) seguidos de los datos.
+También acepta "CAM1" (versión vieja: solo JPEG).
+
+Tubería: un hilo lee y decodifica (H.264 hay que decodificar todos los cuadros), y otro hilo
+convierte/gira/encaja SOLO el último cuadro disponible: si la PC se atrasa, los viejos se descartan.
 
 Salidas:
 - Vista previa: la interfaz pide `latest()`.
@@ -18,18 +23,23 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import av
 import numpy as np
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QTransform
+from PySide6.QtGui import QColor, QFont, QImage, QPainter
 
 from mic_core import DEAD_PEER_TIMEOUT_S, Emit, _read_exact
 
-CAM_MAGIC = b"CAM1"
+MAGIC_V1 = b"CAM1"
+MAGIC_V2 = b"CAM2"
+CODEC_JPEG, CODEC_H264 = 0, 1
+FLAG_FRONT, FLAG_KEY, FLAG_CONFIG = 1, 2, 4
 FRAME_HEADER = struct.Struct(">IHB")
-MAX_FRAME_BYTES = 8 * 1024 * 1024
+MAX_FRAME_BYTES = 16 * 1024 * 1024
 DEFAULT_CAM_PORT = 5006
 DEFAULT_HTTP_PORT = 5007
 OUT_FPS = 30
+CODEC_NAMES = {CODEC_JPEG: "JPEG", CODEC_H264: "H.264"}
 
 
 def vcam_available() -> tuple[bool, str]:
@@ -47,6 +57,26 @@ def vcam_available() -> tuple[bool, str]:
     return True, "Disponible"
 
 
+class _Slot:
+    """Casilla de "último cuadro": poner reemplaza lo que hubiera sin procesar."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._item = None
+
+    def put(self, item) -> None:
+        with self._cond:
+            self._item = item
+            self._cond.notify()
+
+    def take(self, timeout: float):
+        with self._cond:
+            if self._item is None:
+                self._cond.wait(timeout)
+            item, self._item = self._item, None
+            return item
+
+
 class VideoEngine:
     """Servidor TCP de video + salidas. Los ajustes se pueden cambiar en vivo."""
 
@@ -59,15 +89,23 @@ class VideoEngine:
         self.state = "stopped"     # stopped | listening | connected
         self.source_size = (0, 0)
         self.fps = 0.0
+        self.mbps = 0.0
+        self.codec_name = ""
         self.frame_id = 0
-        self._frame: QImage | None = None
+        self._arr: np.ndarray | None = None     # último cuadro listo, (alto, ancho, 3) RGB
+        self._qimg: QImage | None = None
+        self._qimg_id = -1
         self._frame_lock = threading.Lock()
         self._idle = self._make_idle_frame()
+        self._idle_arr = self._to_array(self._idle)
         self._server: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
         self._session: _VideoSession | None = None
         self._stop = threading.Event()
         self._times: list[float] = []
+        self._bytes = 0
+        self._bytes_t0 = time.monotonic()
+        self._jpeg_ctx = None
         # salidas
         self._vcam_thread: threading.Thread | None = None
         self._vcam_stop = threading.Event()
@@ -116,7 +154,18 @@ class VideoEngine:
     def latest(self) -> QImage | None:
         """Último fotograma ya enderezado y encajado en `out_size` (None si no hay señal)."""
         with self._frame_lock:
-            return self._frame
+            arr, fid = self._arr, self.frame_id
+        if arr is None:
+            return None
+        if self._qimg_id != fid or self._qimg is None:
+            h, w = arr.shape[:2]
+            self._qimg = QImage(arr.data, w, h, w * 3, QImage.Format_RGB888).copy()
+            self._qimg_id = fid
+        return self._qimg
+
+    def latest_array(self) -> np.ndarray | None:
+        with self._frame_lock:
+            return self._arr
 
     # --- Cámara virtual ---
     def set_vcam(self, enabled: bool) -> None:
@@ -142,7 +191,10 @@ class VideoEngine:
                 self._emit("vcam", running=True, error="")
                 self._log("ok", f"Cámara virtual activa: {cam.device}")
                 while not self._vcam_stop.is_set():
-                    cam.send(self._rgb_array(self.latest() or self._idle))
+                    arr = self.latest_array()
+                    if arr is None or arr.shape[:2] != (h, w):
+                        arr = self._idle_arr if self._idle_arr.shape[:2] == (h, w) else np.zeros((h, w, 3), np.uint8)
+                    cam.send(arr)
                     cam.sleep_until_next_frame()
         except Exception as exc:  # noqa: BLE001 - pyvirtualcam lanza RuntimeError y otros
             self._emit("vcam", running=False, error=str(exc))
@@ -151,13 +203,6 @@ class VideoEngine:
             self.vcam_running = False
             self._vcam_thread = None
             self._emit("vcam", running=False, error="")
-
-    def _rgb_array(self, img: QImage) -> np.ndarray:
-        if img.format() != QImage.Format_RGB888 or img.width() != self.out_size[0] or img.height() != self.out_size[1]:
-            img = self._fit(img)
-        ptr = img.constBits()
-        raw = np.frombuffer(ptr, dtype=np.uint8, count=img.bytesPerLine() * img.height())
-        return raw.reshape(img.height(), img.bytesPerLine())[:, : img.width() * 3].reshape(img.height(), img.width(), 3)
 
     # --- Enlace MJPEG para OBS ---
     def set_http(self, enabled: bool, port: int | None = None) -> None:
@@ -198,7 +243,7 @@ class VideoEngine:
                 try:
                     while not engine._http_stop.is_set():
                         if engine.frame_id == last and engine.latest() is not None:
-                            time.sleep(0.01)
+                            time.sleep(0.005)
                             continue
                         last = engine.frame_id
                         jpeg = engine._encode_jpeg(engine.latest() or engine._idle)
@@ -232,6 +277,7 @@ class VideoEngine:
         """Tamaño de salida 16:9 (cámara virtual, vista previa y enlace). Se aplica a los próximos fotogramas."""
         self.out_size = (height * 16 // 9, height)
         self._idle = self._make_idle_frame()
+        self._idle_arr = self._to_array(self._idle)
 
     def _make_idle_frame(self) -> QImage:
         w, h = self.out_size
@@ -246,41 +292,68 @@ class VideoEngine:
         p.end()
         return img
 
+    @staticmethod
+    def _to_array(img: QImage) -> np.ndarray:
+        img = img.convertToFormat(QImage.Format_RGB888)
+        w, h, bpl = img.width(), img.height(), img.bytesPerLine()
+        raw = np.frombuffer(img.constBits(), dtype=np.uint8, count=bpl * h)
+        return np.ascontiguousarray(raw.reshape(h, bpl)[:, : w * 3].reshape(h, w, 3))
+
     def _clear_frame(self) -> None:
         with self._frame_lock:
-            self._frame = None
+            self._arr = None
             self.frame_id += 1
         self.fps = 0.0
+        self.mbps = 0.0
         self.source_size = (0, 0)
 
-    def _fit(self, img: QImage) -> QImage:
-        """Encaja la imagen en out_size con barras negras (sin deformar)."""
-        w, h = self.out_size
-        out = QImage(w, h, QImage.Format_RGB888)
-        out.fill(QColor("black"))
-        scaled = img.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        p = QPainter(out)
-        p.drawImage((w - scaled.width()) // 2, (h - scaled.height()) // 2, scaled)
-        p.end()
-        return out
-
-    def process(self, jpeg: bytes, rotation: int) -> bool:
-        img = QImage.fromData(jpeg, "JPEG")
-        if img.isNull():
-            return False
-        self.source_size = (img.width(), img.height())
+    def _render(self, frame: "av.VideoFrame", rotation: int) -> None:
+        """Convierte un cuadro decodificado a RGB del tamaño de salida: escala (swscale), gira y encaja."""
+        w, h = frame.width, frame.height
+        self.source_size = (w, h)
         angle = (rotation + self.rotation) % 360
+        turned = angle in (90, 270)
+        dw, dh = (h, w) if turned else (w, h)
+        ow, oh = self.out_size
+        scale = min(ow / dw, oh / dh)
+        tw, th = max(2, int(dw * scale) // 2 * 2), max(2, int(dh * scale) // 2 * 2)
+        rw, rh = (th, tw) if turned else (tw, th)  # tamaño antes de girar
+        rgb = frame.reformat(width=rw, height=rh, format="rgb24", interpolation="FAST_BILINEAR").to_ndarray()
         if angle:
-            img = img.transformed(QTransform().rotate(angle), Qt.SmoothTransformation)
+            rgb = np.rot90(rgb, k=(4 - angle // 90) % 4)
         if self.mirror:
-            img = img.flipped(Qt.Horizontal) if hasattr(img, "flipped") else img.mirrored(True, False)
-        frame = self._fit(img.convertToFormat(QImage.Format_RGB888))
+            rgb = rgb[:, ::-1]
+        if (tw, th) == (ow, oh):
+            canvas = np.ascontiguousarray(rgb)
+        else:
+            canvas = np.zeros((oh, ow, 3), dtype=np.uint8)
+            y0, x0 = (oh - th) // 2, (ow - tw) // 2
+            canvas[y0:y0 + th, x0:x0 + tw] = rgb
         with self._frame_lock:
-            self._frame = frame
+            self._arr = canvas
             self.frame_id += 1
         now = time.monotonic()
         self._times = [t for t in self._times if now - t < 1.0] + [now]
         self.fps = float(len(self._times))
+        if now - self._bytes_t0 >= 1.0:
+            self.mbps = self._bytes * 8 / 1e6 / (now - self._bytes_t0)
+            self._bytes, self._bytes_t0 = 0, now
+
+    def _decode_jpeg(self, jpeg: bytes):
+        if self._jpeg_ctx is None:
+            self._jpeg_ctx = av.CodecContext.create("mjpeg", "r")
+        frames = self._jpeg_ctx.decode(av.Packet(jpeg))
+        return frames[-1] if frames else None
+
+    def process(self, jpeg: bytes, rotation: int) -> bool:
+        """Procesa un JPEG de forma síncrona (pruebas y compatibilidad)."""
+        try:
+            frame = self._decode_jpeg(jpeg)
+        except av.error.FFmpegError:
+            return False
+        if frame is None:
+            return False
+        self._render(frame, rotation)
         return True
 
     # --- Internos ---
@@ -311,13 +384,31 @@ class _VideoSession(threading.Thread):
     def __init__(self, engine: VideoEngine, conn: socket.socket, addr) -> None:
         super().__init__(daemon=True)
         self.engine, self.conn, self.addr = engine, conn, addr
+        self._done = threading.Event()
+        self._slot = _Slot()
 
     def close(self) -> None:
+        self._done.set()
         try:
             self.conn.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
         self.conn.close()
+
+    def _worker(self) -> None:
+        """Procesa solo el último cuadro disponible."""
+        eng = self.engine
+        while not self._done.is_set():
+            item = self._slot.take(0.2)
+            if item is None:
+                continue
+            kind, data, rotation = item
+            try:
+                frame = data if kind == "frame" else eng._decode_jpeg(data)
+                if frame is not None:
+                    eng._render(frame, rotation)
+            except (av.error.FFmpegError, ValueError):
+                continue
 
     def run(self) -> None:
         eng, peer = self.engine, self.addr[0]
@@ -326,17 +417,23 @@ class _VideoSession(threading.Thread):
             self.conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             self.conn.settimeout(DEAD_PEER_TIMEOUT_S)
-            if _read_exact(self.conn, 4) != CAM_MAGIC:
+            magic = _read_exact(self.conn, 4)
+            if magic == MAGIC_V1:
+                codec = CODEC_JPEG
+            elif magic == MAGIC_V2:
+                codec = _read_exact(self.conn, 1)[0]
+            else:
                 eng._log("warn", f"{peer}: cabecera de cámara no válida, descartado")
                 return
+            if codec not in CODEC_NAMES:
+                eng._log("warn", f"{peer}: códec de video desconocido ({codec})")
+                return
             connected = True
+            eng.codec_name = CODEC_NAMES[codec]
             eng._set_state("connected", peer)
-            eng._log("ok", f"{peer} conectado (cámara)")
-            while True:
-                length, rotation, _flags = FRAME_HEADER.unpack(_read_exact(self.conn, FRAME_HEADER.size))
-                if not 0 < length <= MAX_FRAME_BYTES:
-                    raise ConnectionError("fotograma inválido")
-                eng.process(_read_exact(self.conn, length), rotation)
+            eng._log("ok", f"{peer} conectado (cámara, {eng.codec_name})")
+            threading.Thread(target=self._worker, daemon=True).start()
+            self._read_loop(codec)
         except (ConnectionError, OSError, socket.timeout) as exc:
             if not eng._stop.is_set():
                 eng._log("warn", f"{peer} desconectado de la cámara ({exc.__class__.__name__})")
@@ -345,3 +442,33 @@ class _VideoSession(threading.Thread):
             if connected and eng._session is self and not eng._stop.is_set():
                 eng._clear_frame()
                 eng._set_state("listening", "")
+
+    def _read_loop(self, codec: int) -> None:
+        eng = self.engine
+        decoder = av.CodecContext.create("h264", "r") if codec == CODEC_H264 else None
+        config = b""
+        have_key = False
+        while True:
+            length, rotation, flags = FRAME_HEADER.unpack(_read_exact(self.conn, FRAME_HEADER.size))
+            if not 0 < length <= MAX_FRAME_BYTES:
+                raise ConnectionError("paquete inválido")
+            payload = _read_exact(self.conn, length)
+            eng._bytes += length + FRAME_HEADER.size
+            if decoder is None:
+                self._slot.put(("jpeg", payload, rotation))
+                continue
+            if flags & FLAG_CONFIG:
+                config = payload
+                continue
+            if flags & FLAG_KEY:
+                have_key = True
+                payload = config + payload
+            elif not have_key:
+                continue  # sin cuadro clave previo no se puede decodificar
+            try:
+                frames = decoder.decode(av.Packet(payload))
+            except av.error.FFmpegError:
+                have_key = False  # esperar al próximo cuadro clave
+                continue
+            if frames:
+                self._slot.put(("frame", frames[-1], rotation))

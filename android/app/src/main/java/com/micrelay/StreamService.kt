@@ -9,7 +9,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.MediaCodec
+import android.media.MediaCodecList
+import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -21,6 +25,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.IOException
 import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
@@ -30,10 +36,14 @@ enum class Phase { IDLE, CONNECTING, STREAMING, RETRYING }
 data class StreamState(val phase: Phase = Phase.IDLE, val detail: String = "")
 
 /**
- * Captura el micrófono y lo envía por TCP al receptor de la PC.
- * Corre como servicio en primer plano y reconecta solo, sin límite de tiempo.
+ * Captura el micrófono y lo envía al receptor de la PC. Corre como servicio en primer plano y
+ * reconecta solo, sin límite de tiempo.
  *
- * Protocolo: cabecera "MIC1" + sampleRate(int32 BE) + canales(1) + bits(16), luego PCM LE.
+ * Modos: PCM por TCP (máxima calidad), Opus por TCP (~10x menos datos) y Opus por UDP (menos demora).
+ *
+ * TCP: cabecera "MIC2" + sampleRate(int32 BE) + canales(1) + bits(16) + códec(0 PCM, 1 Opus), y luego PCM
+ * LE sin fin u Opus con cada paquete precedido de su largo (u16 BE).
+ * UDP: datagramas "MU" + seq(u16 BE) + paquete Opus.
  */
 class StreamService : Service() {
 
@@ -42,6 +52,12 @@ class StreamService : Service() {
         const val ACTION_STOP = "com.micrelay.STOP"
         const val EXTRA_HOST = "host"
         const val EXTRA_PORT = "port"
+        const val EXTRA_MODE = "mode"
+        const val EXTRA_MIC = "mic"
+
+        const val MODE_PCM_TCP = 0
+        const val MODE_OPUS_TCP = 1
+        const val MODE_OPUS_UDP = 2
 
         private const val SAMPLE_RATE = 48_000
         private const val FRAME_MS = 20
@@ -54,6 +70,8 @@ class StreamService : Service() {
     }
 
     @Volatile private var running = false
+    private var mode = MODE_PCM_TCP
+    private var micKey = MicDevices.AUTO
     private var worker: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -74,6 +92,8 @@ class StreamService : Service() {
         }
         enterForeground()
         stopStreaming()
+        mode = intent?.getIntExtra(EXTRA_MODE, MODE_PCM_TCP) ?: MODE_PCM_TCP
+        micKey = intent?.getStringExtra(EXTRA_MIC) ?: MicDevices.AUTO
         startStreaming(host.trim(), port)
         return START_NOT_STICKY
     }
@@ -144,22 +164,63 @@ class StreamService : Service() {
         wifiLock = null
     }
 
+    private fun opusAvailable(): Boolean = Build.VERSION.SDK_INT >= 29 &&
+        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+            info.isEncoder && info.supportedTypes.any { it.equals("audio/opus", ignoreCase = true) }
+        }
+
     private fun streamLoop(host: String, port: Int) {
+        var effective = mode
+        var note = ""
+        if (effective != MODE_PCM_TCP && !opusAvailable()) {
+            effective = MODE_PCM_TCP
+            note = " (este teléfono no tiene Opus)"
+        }
+        val label = when (effective) {
+            MODE_OPUS_TCP -> "Opus · TCP"
+            MODE_OPUS_UDP -> "Opus · UDP"
+            else -> "PCM · TCP"
+        } + note
+        val target = "$host:$port"
         var backoffMs = 1_000L
         while (running) {
-            _state.value = StreamState(Phase.CONNECTING, "$host:$port")
+            _state.value = StreamState(Phase.CONNECTING, target)
             var connected = false
             try {
-                Socket().use { socket ->
-                    socket.tcpNoDelay = true
-                    socket.keepAlive = true
-                    socket.sendBufferSize = 32 * 1024 // acota la latencia si el WiFi se atasca
-                    socket.connect(InetSocketAddress(host, port), 4_000)
-                    connected = true
-                    val out = socket.getOutputStream()
-                    out.write(header())
-                    out.flush()
-                    capture(out, "$host:$port")
+                if (effective == MODE_OPUS_UDP) {
+                    DatagramSocket().use { socket ->
+                        socket.connect(InetSocketAddress(host, port))
+                        connected = true
+                        var seq = 0
+                        capture("$target · $label", effective) { data, len ->
+                            val packet = ByteArray(4 + len)
+                            packet[0] = 'M'.code.toByte()
+                            packet[1] = 'U'.code.toByte()
+                            packet[2] = (seq shr 8).toByte()
+                            packet[3] = seq.toByte()
+                            seq = (seq + 1) and 0xFFFF
+                            System.arraycopy(data, 0, packet, 4, len)
+                            socket.send(DatagramPacket(packet, packet.size))
+                        }
+                    }
+                } else {
+                    Socket().use { socket ->
+                        socket.tcpNoDelay = true
+                        socket.keepAlive = true
+                        socket.sendBufferSize = 32 * 1024 // acota la latencia si el WiFi se atasca
+                        socket.connect(InetSocketAddress(host, port), 4_000)
+                        connected = true
+                        val out = socket.getOutputStream()
+                        out.write(header(if (effective == MODE_OPUS_TCP) 1 else 0))
+                        out.flush()
+                        capture("$target · $label", effective) { data, len ->
+                            if (effective == MODE_OPUS_TCP) {
+                                out.write(byteArrayOf((len shr 8).toByte(), len.toByte()))
+                            }
+                            out.write(data, 0, len)
+                            if (effective == MODE_OPUS_TCP) out.flush()
+                        }
+                    }
                 }
             } catch (e: IOException) {
                 _state.value = StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName)
@@ -174,34 +235,101 @@ class StreamService : Service() {
         }
     }
 
-    private fun header(): ByteArray =
-        ByteBuffer.allocate(10).put("MIC1".toByteArray()).putInt(SAMPLE_RATE).put(1).put(16).array()
+    private fun header(codec: Int): ByteArray =
+        ByteBuffer.allocate(11).put("MIC2".toByteArray()).putInt(SAMPLE_RATE).put(1).put(16).put(codec.toByte()).array()
 
-    private fun capture(out: OutputStream, target: String) {
+    /** Captura del micrófono en bloques de 20 ms; `send` recibe PCM crudo o, en modo Opus, un paquete Opus. */
+    private fun capture(label: String, mode: Int, send: (ByteArray, Int) -> Unit) {
         val frameBytes = SAMPLE_RATE * FRAME_MS / 1000 * 2
         val minBuffer = AudioRecord.getMinBufferSize(
             SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
         )
+        val chosen = MicDevices.find(this, micKey)
+        val bluetooth = chosen != null && MicDevices.isBluetooth(chosen)
+        val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (bluetooth) {  // el micrófono Bluetooth solo funciona en modo comunicación
+            audio.mode = AudioManager.MODE_IN_COMMUNICATION
+            if (Build.VERSION.SDK_INT >= 31) audio.setCommunicationDevice(chosen!!)
+        }
         val record = AudioRecord(
-            MediaRecorder.AudioSource.MIC, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
+            if (bluetooth) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuffer, frameBytes * 4),
         )
         if (record.state != AudioRecord.STATE_INITIALIZED) {
             record.release()
             throw IOException("No se pudo abrir el micrófono")
         }
+        // Fuerza la entrada elegida aunque haya otra conectada (p. ej. unos auriculares Bluetooth)
+        if (chosen != null) record.setPreferredDevice(chosen)
+        val encoder = if (mode != MODE_PCM_TCP) OpusEncoder() else null
         try {
             record.startRecording()
-            _state.value = StreamState(Phase.STREAMING, target)
+            _state.value = StreamState(Phase.STREAMING, label)
             val buffer = ByteArray(frameBytes)
             while (running) {
                 val read = record.read(buffer, 0, buffer.size)
-                if (read > 0) out.write(buffer, 0, read)
-                else if (read < 0) throw IOException("Error de audio ($read)")
+                if (read > 0) {
+                    if (encoder != null) encoder.encode(buffer, read) { packet -> send(packet, packet.size) }
+                    else send(buffer, read)
+                } else if (read < 0) throw IOException("Error de audio ($read)")
             }
         } finally {
+            encoder?.release()
             runCatching { record.stop() }
             record.release()
+            if (bluetooth) {
+                if (Build.VERSION.SDK_INT >= 31) audio.clearCommunicationDevice()
+                audio.mode = AudioManager.MODE_NORMAL
+            }
+        }
+    }
+
+    /** Opus de 64 kbps con el codificador del sistema (Android 10+). */
+    private class OpusEncoder {
+        private val codec: MediaCodec = MediaCodec.createEncoderByType("audio/opus")
+        private val info = MediaCodec.BufferInfo()
+        private var ptsUs = 0L
+
+        init {
+            val format = MediaFormat.createAudioFormat("audio/opus", SAMPLE_RATE, 1)
+            format.setInteger(MediaFormat.KEY_BIT_RATE, 64_000)
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            codec.start()
+        }
+
+        fun encode(pcm: ByteArray, len: Int, emit: (ByteArray) -> Unit) {
+            val inIndex = codec.dequeueInputBuffer(10_000)
+            if (inIndex >= 0) {
+                codec.getInputBuffer(inIndex)?.let { it.clear(); it.put(pcm, 0, len) }
+                codec.queueInputBuffer(inIndex, 0, len, ptsUs, 0)
+                ptsUs += len / 2 * 1_000_000L / SAMPLE_RATE
+            }
+            var timeout = 5_000L
+            while (true) {
+                val index = codec.dequeueOutputBuffer(info, timeout)
+                timeout = 0
+                when {
+                    index >= 0 -> {
+                        if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                            val data = ByteArray(info.size)
+                            codec.getOutputBuffer(index)?.let {
+                                it.position(info.offset)
+                                it.limit(info.offset + info.size)
+                                it.get(data)
+                            }
+                            emit(data)
+                        }
+                        codec.releaseOutputBuffer(index, false)
+                    }
+                    index == MediaCodec.INFO_TRY_AGAIN_LATER -> return
+                    // cambio de formato o de búferes: seguir leyendo
+                }
+            }
+        }
+
+        fun release() {
+            runCatching { codec.stop() }
+            runCatching { codec.release() }
         }
     }
 }

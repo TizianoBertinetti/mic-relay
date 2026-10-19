@@ -7,6 +7,9 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -29,6 +32,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,6 +49,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.micrelay.ui.ChoiceList
 import com.micrelay.ui.FormRow
 import com.micrelay.ui.KeyButton
 import com.micrelay.ui.KeyStyle
@@ -77,6 +82,19 @@ private fun MainScreen() {
     var front by rememberSaveable { mutableStateOf(prefs.getBoolean("front", false)) }
     var height by rememberSaveable { mutableStateOf(prefs.getInt("height", 720)) }
     var fps by rememberSaveable { mutableStateOf(prefs.getInt("fps", 30)) }
+    var audioMode by rememberSaveable { mutableStateOf(prefs.getString("audio_mode", "pcm") ?: "pcm") }
+    var micKey by rememberSaveable { mutableStateOf(prefs.getString("mic_key", MicDevices.AUTO) ?: MicDevices.AUTO) }
+    var mics by remember { mutableStateOf(MicDevices.list(context)) }
+    DisposableEffect(Unit) {
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val callback = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>?) { mics = MicDevices.list(context) }
+            override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>?) { mics = MicDevices.list(context) }
+        }
+        audio.registerAudioDeviceCallback(callback, null)
+        onDispose { audio.unregisterAudioDeviceCallback(callback) }
+    }
+    var codec by rememberSaveable { mutableStateOf(prefs.getString("codec", "h264") ?: "h264") }
 
     val micState by StreamService.state.collectAsState()
     val camState by VideoService.state.collectAsState()
@@ -85,9 +103,13 @@ private fun MainScreen() {
 
     // Lo que ofrece la cámara elegida: resoluciones 16:9 y fps (según la resolución).
     val caps = remember(front) { CameraCaps.query(context, front) }
-    val shownHeight = caps.sizeFor(height)?.height ?: height
+    val sizes = if (codec == "jpeg") caps.sizes.filter { it.height <= CameraCaps.MAX_JPEG_HEIGHT } else caps.sizes
+    val shownHeight = sizes.minByOrNull { kotlin.math.abs(it.height - height) }?.height ?: height
     val fpsOptions = caps.fpsOptionsFor(shownHeight)
     val shownFps = fpsOptions.lastOrNull { it <= fps } ?: fpsOptions.first()
+
+    // La entrada guardada solo vale si sigue conectada; si no, Automático
+    val shownMic = if (mics.any { it.key == micKey }) micKey else MicDevices.AUTO
 
     val micPortNumber = micPort.toIntOrNull()
     val camPortNumber = camPort.toIntOrNull()
@@ -98,7 +120,7 @@ private fun MainScreen() {
     fun save() {
         prefs.edit()
             .putString("host", host.trim()).putString("port", micPort).putString("cam_port", camPort)
-            .putBoolean("front", front).putInt("height", shownHeight).putInt("fps", shownFps).apply()
+            .putBoolean("front", front).putInt("height", shownHeight).putInt("fps", shownFps).putString("codec", codec).putString("audio_mode", audioMode).putString("mic_key", shownMic).apply()
     }
 
     fun startMic() {
@@ -108,7 +130,16 @@ private fun MainScreen() {
             Intent(context, StreamService::class.java)
                 .setAction(StreamService.ACTION_START)
                 .putExtra(StreamService.EXTRA_HOST, host.trim())
-                .putExtra(StreamService.EXTRA_PORT, micPortNumber),
+                .putExtra(StreamService.EXTRA_PORT, micPortNumber)
+                .putExtra(StreamService.EXTRA_MIC, shownMic)
+                .putExtra(
+                    StreamService.EXTRA_MODE,
+                    when (audioMode) {
+                        "opus" -> StreamService.MODE_OPUS_TCP
+                        "udp" -> StreamService.MODE_OPUS_UDP
+                        else -> StreamService.MODE_PCM_TCP
+                    },
+                ),
         )
     }
 
@@ -122,7 +153,8 @@ private fun MainScreen() {
                 .putExtra(VideoService.EXTRA_PORT, camPortNumber)
                 .putExtra(VideoService.EXTRA_FRONT, front)
                 .putExtra(VideoService.EXTRA_HEIGHT, shownHeight)
-                .putExtra(VideoService.EXTRA_FPS, shownFps),
+                .putExtra(VideoService.EXTRA_FPS, shownFps)
+                .putExtra(VideoService.EXTRA_CODEC, if (codec == "jpeg") VideoService.CODEC_JPEG else VideoService.CODEC_H264),
         )
     }
 
@@ -190,6 +222,25 @@ private fun MainScreen() {
         }
 
         Panel("Micrófono", trailing = { StatusBadge(micState.phase, phaseLabel(micState.phase)) }) {
+            FormRow("Micrófono") {
+                ChoiceList(
+                    listOf(MicDevices.AUTO to "Automático") + mics.map { it.key to it.label },
+                    selected = shownMic,
+                    onSelect = { micKey = it },
+                    enabled = !micActive,
+                )
+            }
+            Note("Con auriculares Bluetooth conectados, elegí «Micrófono del teléfono» para seguir usando el del celular.")
+            FormRow("Modo") {
+                OptionGrid(
+                    listOf("pcm" to "PCM · TCP", "opus" to "Opus · TCP", "udp" to "Opus · UDP"),
+                    selected = audioMode,
+                    onSelect = { audioMode = it },
+                    enabled = !micActive,
+                    perRow = 2,
+                )
+            }
+            Note("PCM: máxima calidad. Opus usa ~10 veces menos datos. UDP tiene menos demora pero tolera peor una red con pérdidas.")
             FormRow("Puerto") {
                 MicField(micPort, { micPort = it.filter(Char::isDigit).take(5) }, enabled = !micActive,
                     keyboardType = KeyboardType.Number, mono = true)
@@ -218,7 +269,7 @@ private fun MainScreen() {
             }
             FormRow("Resolución") {
                 OptionGrid(
-                    caps.sizes.map { it.height.toString() to "${it.height}p" },
+                    sizes.map { it.height.toString() to "${it.height}p" },
                     selected = shownHeight.toString(),
                     onSelect = { height = it.toInt() },
                     enabled = !camActive,
@@ -232,6 +283,15 @@ private fun MainScreen() {
                     enabled = !camActive,
                 )
             }
+            FormRow("Códec") {
+                Segmented(
+                    listOf("h264" to "H.264", "jpeg" to "JPEG"),
+                    selected = codec,
+                    onSelect = { codec = it },
+                    enabled = !camActive,
+                )
+            }
+            Note("H.264 usa mucho menos WiFi y batería. JPEG es el modo de compatibilidad.")
             Note("Solo se ofrece lo que esta cámara soporta. Más resolución y fps usan más WiFi y más batería.")
             FormRow("Puerto") {
                 MicField(camPort, { camPort = it.filter(Char::isDigit).take(5) }, enabled = !camActive,

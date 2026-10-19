@@ -1,9 +1,14 @@
-"""Motor del receptor de Mic Relay (sin interfaz): lo usan mic_hub.pyw y mic_receiver.py.
+"""Motor del receptor de audio de Mic Relay (sin interfaz): lo usan mic_hub.pyw y mic_receiver.py.
 
-Escucha en un puerto TCP, recibe audio PCM 16-bit mono desde la app Android y lo reproduce
+Escucha en un puerto TCP y en el mismo puerto UDP, recibe el micrófono del teléfono y lo reproduce
 en un dispositivo de salida (idealmente un cable virtual como VB-Cable).
 
-Protocolo: cabecera de 10 bytes (">4sIBB": b"MIC1", sample_rate, canales, bits) y PCM LE.
+Entradas aceptadas:
+- TCP "MIC1": cabecera de 10 bytes (">4sIBB": magic, rate, canales, bits) y PCM 16-bit LE sin fin.
+- TCP "MIC2": igual + 1 byte de códec (0 = PCM, 1 = Opus). Con Opus cada paquete va precedido de su
+  largo (u16 BE).
+- UDP: datagramas b"MU" + seq(u16 BE) + paquete Opus (48 kHz mono). Sin conexión: el "teléfono
+  conectado" es el que mande datagramas; si faltan paquetes se rellenan con el último sonido atenuado.
 """
 
 from __future__ import annotations
@@ -12,16 +17,23 @@ import socket
 import struct
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from typing import Callable
 
+import av
 import numpy as np
 import sounddevice as sd
 
-MAGIC = b"MIC1"
+MAGIC_V1 = b"MIC1"
+MAGIC_V2 = b"MIC2"
 HEADER = struct.Struct(">4sIBB")
+CODEC_PCM, CODEC_OPUS = 0, 1
+UDP_MAGIC = b"MU"
 DEFAULT_PORT = 5005
 DEAD_PEER_TIMEOUT_S = 10.0
+UDP_IDLE_TIMEOUT_S = 3.0
+OPUS_RATE = 48_000
 
 # emit(kind, **datos): "log" (level, text) | "state" (state, detail)
 #   state: "stopped" | "listening" | "connected"
@@ -120,43 +132,130 @@ def _extra_settings(device: OutputDevice):
 
 
 # ---------------------------------------------------------------------------
-# Búfer de jitter
+# Búfer de jitter adaptativo
 # ---------------------------------------------------------------------------
 
 class JitterBuffer:
-    """Cola de bytes PCM con latencia acotada: descarta lo viejo si se acumula."""
+    """Cola de bytes PCM con latencia acotada.
 
-    def __init__(self, rate: int, target_ms: int, max_ms: int) -> None:
-        self._target = self._align(rate * 2 * target_ms // 1000)
-        self._max = self._align(rate * 2 * max_ms // 1000)
+    Con `adaptive`, el objetivo (target_ms) sube cuando se vacía (el sonido se cortaría) y baja de a
+    poco mientras no pase: queda lo más chico posible para la red del momento. `min_ms` es el piso.
+    """
+
+    def __init__(self, rate: int, min_ms: int, max_ms: int = 300, adaptive: bool = True) -> None:
+        self.rate = rate
+        self.min_ms = min_ms
+        self.max_ms = max(max_ms, min_ms)
+        self.adaptive = adaptive
+        self.target_ms = min_ms
+        self.underruns = 0
         self._buf = bytearray()
         self._primed = False
         self._lock = threading.Lock()
+        now = time.monotonic()
+        self._last_event = now
 
-    @staticmethod
-    def _align(n: int) -> int:
+    def _bytes(self, ms: float) -> int:
+        n = int(self.rate * 2 * ms / 1000)
         return n - (n % 2)
 
     def push(self, data: bytes) -> None:
         with self._lock:
             self._buf += data
-            if len(self._buf) > self._max:
-                del self._buf[: len(self._buf) - self._target]
+            target = self._bytes(self.target_ms)
+            if len(self._buf) > max(target * 3, self._bytes(80)):
+                del self._buf[: len(self._buf) - target]  # se acumuló demasiado: descartar lo viejo
 
     def pull(self, nbytes: int) -> bytes:
         with self._lock:
+            now = time.monotonic()
             if not self._primed:
-                if len(self._buf) < self._target:
+                if len(self._buf) < self._bytes(self.target_ms):
                     return bytes(nbytes)
                 self._primed = True
             if len(self._buf) < nbytes:
                 out = bytes(self._buf) + bytes(nbytes - len(self._buf))
                 self._buf.clear()
                 self._primed = False  # reacumular antes de volver a sonar
+                self.underruns += 1
+                if self.adaptive:
+                    self.target_ms = min(self.max_ms, int(self.target_ms * 1.4) + 10)
+                self._last_event = now
                 return out
+            if self.adaptive and self.target_ms > self.min_ms and now - self._last_event > 4.0:
+                self.target_ms = max(self.min_ms, self.target_ms - 5)  # todo viene bien: achicar
+                self._last_event = now
             out = bytes(self._buf[:nbytes])
             del self._buf[:nbytes]
             return out
+
+
+# ---------------------------------------------------------------------------
+# Opus y reproducción
+# ---------------------------------------------------------------------------
+
+class _OpusDecoder:
+    def __init__(self) -> None:
+        self._ctx = av.CodecContext.create("opus", "r")
+        self._ctx.sample_rate = OPUS_RATE
+        self._ctx.layout = "mono"
+        self.last = b""
+
+    def decode(self, payload: bytes) -> bytes:
+        out = b""
+        for frame in self._ctx.decode(av.Packet(payload)):
+            samples = np.clip(frame.to_ndarray().reshape(-1) * 32767.0, -32768, 32767)
+            out += samples.astype("<i2").tobytes()
+        if out:
+            self.last = out
+        return out
+
+    def conceal(self, lost: int) -> bytes:
+        """Paquetes perdidos: repite el último sonido cada vez más suave (evita el 'clic' de un hueco)."""
+        out = b""
+        for i in range(min(lost, 3)):
+            pcm = np.frombuffer(self.last, dtype="<i2").astype(np.float32) * (0.6 ** (i + 1))
+            out += pcm.astype("<i2").tobytes()
+        return out
+
+
+class _Playback:
+    """Salida de audio alimentada por un JitterBuffer."""
+
+    def __init__(self, engine: "Engine", device: OutputDevice, rate: int) -> None:
+        self.engine = engine
+        self.buf = JitterBuffer(rate, engine.latency_ms, adaptive=engine.adaptive)
+        channels = min(2, int(sd.query_devices(device.index)["max_output_channels"]))
+
+        def callback(outdata, frames, _time, _status):
+            mono = np.frombuffer(self.buf.pull(frames * 2), dtype="<i2")
+            if engine.muted:
+                mono = np.zeros_like(mono)
+            elif engine.gain != 1.0:
+                mono = np.clip(mono.astype(np.int32) * engine.gain, -32768, 32767).astype("<i2")
+            if mono.size:
+                engine._note_peak(float(np.abs(mono).max()) / 32768.0)
+            outdata[:] = mono[:, None]
+
+        self.stream = sd.OutputStream(
+            samplerate=rate, device=device.index, channels=channels, dtype="int16",
+            callback=callback, latency="low", extra_settings=_extra_settings(device),
+        )
+        self.stream.start()
+        engine._playback = self
+
+    def push(self, pcm: bytes) -> None:
+        if pcm:
+            self.buf.push(pcm)
+
+    def close(self) -> None:
+        if self.engine._playback is self:
+            self.engine._playback = None
+        try:
+            self.stream.stop()
+            self.stream.close()
+        except sd.PortAudioError:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -174,22 +273,42 @@ def _read_exact(conn: socket.socket, n: int) -> bytes:
 
 
 class Engine:
-    """Servidor TCP + reproducción. Los ajustes `gain`, `muted` y `latency_ms` se pueden cambiar en vivo
-    (latency_ms rige desde la próxima conexión)."""
+    """Servidor TCP + UDP y reproducción. `gain`, `muted`, `adaptive` y `latency_ms` (el piso del búfer)
+    se pueden cambiar en vivo; `latency_ms` y `adaptive` rigen desde la próxima conexión."""
 
     def __init__(self, emit: Emit) -> None:
         self._emit = emit
         self.gain = 1.0
         self.muted = False
-        self.latency_ms = 60
+        self.latency_ms = 40
+        self.adaptive = True
         self._server: socket.socket | None = None
+        self._udp: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
+        self._udp_thread: threading.Thread | None = None
         self._session: _Session | None = None
         self._stop = threading.Event()
         self._peak = 0.0
         self._peak_lock = threading.Lock()
+        self._playback: _Playback | None = None
         self.device: OutputDevice | None = None
         self.state = "stopped"
+        # diagnóstico
+        self.mode_name = ""
+        self.kbps = 0.0
+        self.lost = 0
+        self._bytes = 0
+        self._bytes_t0 = time.monotonic()
+
+    @property
+    def buffer_ms(self) -> int:
+        pb = self._playback
+        return pb.buf.target_ms if pb else 0
+
+    @property
+    def underruns(self) -> int:
+        pb = self._playback
+        return pb.buf.underruns if pb else 0
 
     # --- Control ---
     def start(self, port: int, device: OutputDevice | None) -> None:
@@ -208,13 +327,24 @@ class Engine:
         except OSError:
             server.close()
             raise
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            udp.bind(("0.0.0.0", port))
+            udp.settimeout(0.5)
+        except OSError as exc:  # el audio por TCP sigue andando
+            udp.close()
+            udp = None
+            self._log("warn", f"UDP no disponible en el puerto {port} ({exc})")
         self.device = device
-        self._server = server
+        self._server, self._udp = server, udp
         self._stop.clear()
         self._accept_thread = threading.Thread(target=self._accept_loop, args=(server, device), daemon=True)
         self._accept_thread.start()
+        if udp is not None:
+            self._udp_thread = threading.Thread(target=self._udp_loop, args=(udp, device), daemon=True)
+            self._udp_thread.start()
         self._set_state("listening", f"puerto {port}")
-        self._log("ok", f"Escuchando en el puerto {port} · salida: {device.name}")
+        self._log("ok", f"Escuchando en el puerto {port} (TCP y UDP) · salida: {device.name}")
 
     def stop(self) -> None:
         if self._server is None:
@@ -225,14 +355,23 @@ class Engine:
             session.close()
         server, self._server = self._server, None
         server.close()
-        if self._accept_thread is not None:
-            self._accept_thread.join(timeout=2)
-        self._accept_thread = None
+        udp, self._udp = self._udp, None
+        if udp is not None:
+            udp.close()
+        for t in (self._accept_thread, self._udp_thread):
+            if t is not None:
+                t.join(timeout=2)
+        self._accept_thread = self._udp_thread = None
+        self.mode_name, self.kbps = "", 0.0
         self._set_state("stopped", "")
         self._log("idle", "Receptor detenido")
 
     def take_level(self) -> float:
-        """Pico (0..1) del audio reproducido desde la última llamada."""
+        """Pico (0..1) del audio reproducido desde la última llamada. También actualiza los kbps."""
+        now = time.monotonic()
+        if now - self._bytes_t0 >= 1.0:
+            self.kbps = self._bytes * 8 / 1000 / (now - self._bytes_t0)
+            self._bytes, self._bytes_t0 = 0, now
         with self._peak_lock:
             peak, self._peak = self._peak, 0.0
         return peak
@@ -265,6 +404,66 @@ class Engine:
             self._session = _Session(self, conn, addr, device)
             self._session.start()
 
+    def _udp_loop(self, sock: socket.socket, device: OutputDevice) -> None:
+        playback: _Playback | None = None
+        decoder: _OpusDecoder | None = None
+        last_seq: int | None = None
+        last_rx = 0.0
+        peer = ""
+
+        def close_stream():
+            nonlocal playback, decoder, last_seq
+            if playback is not None:
+                playback.close()
+            playback, decoder, last_seq = None, None, None
+
+        try:
+            while not self._stop.is_set():
+                try:
+                    data, addr = sock.recvfrom(4096)
+                except socket.timeout:
+                    if playback is not None and time.monotonic() - last_rx > UDP_IDLE_TIMEOUT_S:
+                        self._log("warn", f"{peer} dejó de enviar audio (UDP)")
+                        close_stream()
+                        self._set_state("listening", "")
+                    continue
+                except OSError:
+                    break
+                if len(data) < 5 or data[:2] != UDP_MAGIC:
+                    continue
+                now = time.monotonic()
+                if playback is None:
+                    try:
+                        playback = _Playback(self, device, OPUS_RATE)
+                        decoder = _OpusDecoder()
+                    except (sd.PortAudioError, av.error.FFmpegError) as exc:
+                        self._log("error", f"Error de audio: {exc}")
+                        time.sleep(1.0)
+                        continue
+                    peer = addr[0]
+                    self.mode_name = "Opus · UDP"
+                    self._set_state("connected", peer)
+                    self._log("ok", f"{peer} conectado (Opus por UDP)")
+                last_rx = now
+                self._bytes += len(data)
+                seq = struct.unpack(">H", data[2:4])[0]
+                pcm = b""
+                if last_seq is not None:
+                    gap = (seq - last_seq - 1) & 0xFFFF
+                    if gap >= 0x8000:
+                        continue  # paquete repetido o fuera de orden: descartar
+                    if gap:
+                        self.lost += gap
+                        pcm += decoder.conceal(gap)
+                last_seq = seq
+                try:
+                    pcm += decoder.decode(data[4:])
+                except av.error.FFmpegError:
+                    continue
+                playback.push(pcm)
+        finally:
+            close_stream()
+
 
 class _Session(threading.Thread):
     def __init__(self, engine: Engine, conn: socket.socket, addr, device: OutputDevice) -> None:
@@ -281,54 +480,61 @@ class _Session(threading.Thread):
     def run(self) -> None:
         eng, peer = self.engine, self.addr[0]
         connected = False
+        playback: _Playback | None = None
         try:
             self.conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             self.conn.settimeout(DEAD_PEER_TIMEOUT_S)
             magic, rate, channels, bits = HEADER.unpack(_read_exact(self.conn, HEADER.size))
-            if magic != MAGIC or channels != 1 or bits != 16:
+            codec = CODEC_PCM
+            if magic == MAGIC_V2:
+                codec = _read_exact(self.conn, 1)[0]
+            elif magic != MAGIC_V1:
                 eng._log("warn", f"{peer}: cabecera no válida, descartado")
                 return
+            if channels != 1 or bits != 16 or codec not in (CODEC_PCM, CODEC_OPUS):
+                eng._log("warn", f"{peer}: formato de audio no soportado, descartado")
+                return
+            playback = _Playback(eng, self.device, rate)
             connected = True
+            eng.mode_name = "Opus · TCP" if codec == CODEC_OPUS else "PCM · TCP"
             eng._set_state("connected", peer)
-            eng._log("ok", f"{peer} conectado ({rate} Hz)")
-            self._stream(rate)
+            eng._log("ok", f"{peer} conectado ({rate} Hz, {eng.mode_name})")
+            if codec == CODEC_OPUS:
+                self._stream_opus(playback)
+            else:
+                self._stream_pcm(playback)
         except (ConnectionError, OSError, socket.timeout) as exc:
             if not eng._stop.is_set():
                 eng._log("warn", f"{peer} desconectado ({exc.__class__.__name__})")
-        except sd.PortAudioError as exc:
+        except (sd.PortAudioError, av.error.FFmpegError) as exc:
             eng._log("error", f"Error de audio: {exc}")
         finally:
             self.close()
+            if playback is not None:
+                playback.close()
             if connected and eng._session is self and not eng._stop.is_set():
                 eng._set_state("listening", "")
 
-    def _stream(self, rate: int) -> None:
+    def _stream_pcm(self, playback: _Playback) -> None:
         eng = self.engine
-        buf = JitterBuffer(rate, eng.latency_ms, eng.latency_ms * 4)
-        out_channels = min(2, int(sd.query_devices(self.device.index)["max_output_channels"]))
+        carry = b""
+        while True:
+            chunk = self.conn.recv(4096)
+            if not chunk:
+                raise ConnectionError("el teléfono cerró la conexión")
+            eng._bytes += len(chunk)
+            chunk = carry + chunk
+            even = len(chunk) - (len(chunk) % 2)
+            carry = chunk[even:]
+            if even:
+                playback.push(chunk[:even])
 
-        def callback(outdata, frames, _time, _status):
-            mono = np.frombuffer(buf.pull(frames * 2), dtype="<i2")
-            if eng.muted:
-                mono = np.zeros_like(mono)
-            elif eng.gain != 1.0:
-                mono = np.clip(mono.astype(np.int32) * eng.gain, -32768, 32767).astype("<i2")
-            if mono.size:
-                eng._note_peak(float(np.abs(mono).max()) / 32768.0)
-            outdata[:] = mono[:, None]
-
-        with sd.OutputStream(
-            samplerate=rate, device=self.device.index, channels=out_channels, dtype="int16",
-            callback=callback, latency="low", extra_settings=_extra_settings(self.device),
-        ):
-            carry = b""
-            while True:
-                chunk = self.conn.recv(4096)
-                if not chunk:
-                    raise ConnectionError("el teléfono cerró la conexión")
-                chunk = carry + chunk
-                even = len(chunk) - (len(chunk) % 2)
-                carry = chunk[even:]
-                if even:
-                    buf.push(chunk[:even])
+    def _stream_opus(self, playback: _Playback) -> None:
+        eng = self.engine
+        decoder = _OpusDecoder()
+        while True:
+            (length,) = struct.unpack(">H", _read_exact(self.conn, 2))
+            payload = _read_exact(self.conn, length)
+            eng._bytes += length + 2
+            playback.push(decoder.decode(payload))

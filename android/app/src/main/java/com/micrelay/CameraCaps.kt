@@ -23,7 +23,9 @@ data class LensCaps(val sizes: List<CamSize>, val fpsValues: List<Int>) {
 
 /** Consulta a Camera2 qué resoluciones y fps soporta la cámara elegida (no requiere el permiso de cámara). */
 object CameraCaps {
-    private val HEIGHTS = listOf(360, 480, 720, 1080, 1440)  // más de 1440p no rinde: JPEG por CPU + WiFi
+    // 2160p solo se ofrece con H.264 (por hardware); JPEG por CPU no rinde más allá de 1440p
+    private val HEIGHTS = listOf(360, 480, 540, 720, 1080, 1440, 2160)
+    const val MAX_JPEG_HEIGHT = 1440
     private val FPS_CANDIDATES = listOf(15, 24, 30, 60)
     private const val ASPECT_16_9 = 16.0 / 9.0
 

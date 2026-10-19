@@ -9,18 +9,25 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.ImageFormat
 import android.graphics.Rect
-import android.hardware.camera2.CaptureRequest
 import android.graphics.YuvImage
+import android.hardware.camera2.CaptureRequest
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Bundle
 import android.os.PowerManager
 import android.util.Size
+import android.view.Surface
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceRequest
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -40,11 +47,14 @@ import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 
 /**
- * Manda la cámara a la PC como fotogramas JPEG por TCP. Corre en primer plano y reconecta solo.
+ * Manda la cámara a la PC por TCP, en H.264 (codificador por hardware) o en JPEG (compatibilidad).
+ * Corre en primer plano y reconecta solo.
  *
- * Protocolo: "CAM1" y luego, por cada fotograma: longitud(u32 BE) + rotación(u16 BE, grados que
- * hay que girar para verlo derecho) + flags(u8, bit0 = cámara frontal) + JPEG.
+ * Protocolo "CAM2": "CAM2" + codec(u8: 0 = JPEG, 1 = H.264) y luego, por paquete:
+ * longitud(u32 BE) + rotación(u16 BE, grados horarios para verlo derecho) + flags(u8) + datos.
+ * flags: bit0 = cámara frontal, bit1 = cuadro clave, bit2 = configuración (SPS/PPS de H.264).
  */
+@androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
 class VideoService : LifecycleService() {
 
     companion object {
@@ -55,34 +65,75 @@ class VideoService : LifecycleService() {
         const val EXTRA_FRONT = "front"
         const val EXTRA_HEIGHT = "height"
         const val EXTRA_FPS = "fps"
+        const val EXTRA_CODEC = "codec"
+
+        const val CODEC_JPEG = 0
+        const val CODEC_H264 = 1
+
+        private const val FLAG_FRONT = 1
+        private const val FLAG_KEY = 2
+        private const val FLAG_CONFIG = 4
 
         private const val CHANNEL_ID = "cam_stream"
         private const val NOTIFICATION_ID = 2
         private const val MAX_BACKOFF_MS = 5_000L
-        private const val JPEG_QUALITY = 75
+
+        private const val JPEG_QUALITY_MAX = 82
+        private const val JPEG_QUALITY_MIN = 40
+        private const val MIN_BITRATE = 800_000
 
         private val _state = MutableStateFlow(StreamState())
         val state: StateFlow<StreamState> = _state
     }
 
-    /** Conexión viva: la usa el analizador de cámara para escribir fotogramas. */
+    /** Conexión viva: la usan el analizador/codificador para escribir paquetes. */
     private class Sink(val socket: Socket, val out: OutputStream) {
         @Volatile var alive = true
+        @Volatile var needKey = true
     }
 
     @Volatile private var running = false
     @Volatile private var sink: Sink? = null
+    private val sendLock = Any()
     private var worker: Thread? = null
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private var cameraProvider: ProcessCameraProvider? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private var nextDueNs = 0L
+
+    // Ajustes de la sesión
     private var front = false
     private var targetFps = 30
+    private var targetHeight = 720
+    @Volatile private var codec = CODEC_H264
     private var target = ""
+    @Volatile private var rotation = 0
+
+    // Estadísticas (resolución, fps y Mbps reales)
+    private var outW = 0
+    private var outH = 0
     private var statFrames = 0
+    private var statBytes = 0L
     private var statStartNs = 0L
+
+    // JPEG
+    private var nextDueNs = 0L
+    private var jpegQuality = JPEG_QUALITY_MAX
+    private var fastFrames = 0
+    private var nv21 = ByteArray(0)
+    private val jpegOut = ByteArrayOutputStream(512 * 1024)
+
+    // H.264
+    private var encoder: MediaCodec? = null
+    private var encSurface: Surface? = null
+    private var encThread: Thread? = null
+    @Volatile private var encRunning = false
+    @Volatile private var configBytes: ByteArray? = null
+    private var targetBitrate = 0
+    private var currentBitrate = 0
+    private var adaptStartNs = 0L
+    private var adaptMaxWriteNs = 0L
+    private var goodSeconds = 0
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
@@ -100,9 +151,10 @@ class VideoService : LifecycleService() {
         enterForeground()
         stopStreaming()
         front = intent?.getBooleanExtra(EXTRA_FRONT, false) ?: false
-        val height = intent?.getIntExtra(EXTRA_HEIGHT, 720) ?: 720
+        targetHeight = intent?.getIntExtra(EXTRA_HEIGHT, 720) ?: 720
         targetFps = intent?.getIntExtra(EXTRA_FPS, 30) ?: 30
-        startStreaming(host.trim(), port, height)
+        codec = intent?.getIntExtra(EXTRA_CODEC, CODEC_H264) ?: CODEC_H264
+        startStreaming(host.trim(), port)
         return START_NOT_STICKY
     }
 
@@ -111,6 +163,8 @@ class VideoService : LifecycleService() {
         analysisExecutor.shutdown()
         super.onDestroy()
     }
+
+    // ------------------------------------------------------------------ servicio
 
     private fun enterForeground() {
         val manager = getSystemService(NotificationManager::class.java)
@@ -137,11 +191,13 @@ class VideoService : LifecycleService() {
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
     }
 
-    private fun startStreaming(host: String, port: Int, height: Int) {
+    private fun startStreaming(host: String, port: Int) {
         acquireLocks()
         running = true
+        resetStats()
+        jpegQuality = JPEG_QUALITY_MAX
         _state.value = StreamState(Phase.CONNECTING, "$host:$port")
-        bindCamera(height)
+        bindCamera()
         worker = Thread({ connectLoop(host, port) }, "cam-stream").also { it.start() }
     }
 
@@ -154,49 +210,194 @@ class VideoService : LifecycleService() {
         ContextCompat.getMainExecutor(this).execute {
             cameraProvider?.unbindAll()
             cameraProvider = null
+            stopEncoder()
         }
         releaseLocks()
         _state.value = StreamState(Phase.IDLE)
     }
 
-    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
-    private fun bindCamera(height: Int) {
+    // ------------------------------------------------------------------ cámara
+
+    private fun bindCamera() {
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
             if (!running) return@addListener
             val provider = future.get()
             cameraProvider = provider
-            val size = CameraCaps.query(this, front).sizeFor(height)
-            val requested = Size(size?.width ?: (height * 16 / 9), size?.height ?: height)
-            val builder = ImageAnalysis.Builder()
-            CameraCaps.fpsRange(this, front, targetFps)?.let {
-                Camera2Interop.Extender(builder).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
-            }
-            val analysis = builder
-                .setResolutionSelector(
-                    ResolutionSelector.Builder()
-                        .setAspectRatioStrategy(AspectRatioStrategy(AspectRatio.RATIO_16_9, AspectRatioStrategy.FALLBACK_RULE_AUTO))
-                        .setResolutionStrategy(
-                            ResolutionStrategy(requested, ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
-                        )
-                        .build()
-                )
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            val size = CameraCaps.query(this, front).sizeFor(targetHeight)
+            val requested = Size(size?.width ?: (targetHeight * 16 / 9), size?.height ?: targetHeight)
+            val selector = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(AspectRatioStrategy(AspectRatio.RATIO_16_9, AspectRatioStrategy.FALLBACK_RULE_AUTO))
+                .setResolutionStrategy(ResolutionStrategy(requested, ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
                 .build()
-            analysis.setAnalyzer(analysisExecutor, ::onFrame)
-            val selector = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+            val range = CameraCaps.fpsRange(this, front, targetFps)
+            val camera = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
             try {
                 provider.unbindAll()
-                provider.bindToLifecycle(this, selector, analysis)
+                if (codec == CODEC_H264) {
+                    val builder = Preview.Builder().setResolutionSelector(selector)
+                    range?.let {
+                        Camera2Interop.Extender(builder).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+                    }
+                    val preview = builder.build()
+                    preview.setSurfaceProvider(analysisExecutor, ::onSurfaceRequest)
+                    provider.bindToLifecycle(this, camera, preview)
+                } else {
+                    val builder = ImageAnalysis.Builder()
+                        .setResolutionSelector(selector)
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    range?.let {
+                        Camera2Interop.Extender(builder).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+                    }
+                    val analysis = builder.build()
+                    analysis.setAnalyzer(analysisExecutor, ::onJpegFrame)
+                    provider.bindToLifecycle(this, camera, analysis)
+                }
             } catch (e: Exception) {
                 _state.value = StreamState(Phase.RETRYING, e.message ?: "No se pudo abrir la cámara")
             }
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun onFrame(image: ImageProxy) {
+    // ------------------------------------------------------------------ H.264
+
+    private fun onSurfaceRequest(request: SurfaceRequest) {
+        val res = request.resolution
+        val surface = try {
+            startEncoder(res.width, res.height)
+        } catch (e: Exception) {
+            null
+        }
+        if (surface == null) {  // sin codificador H.264: caer a JPEG
+            request.willNotProvideSurface()
+            codec = CODEC_JPEG
+            ContextCompat.getMainExecutor(this).execute { if (running) bindCamera() }
+            return
+        }
+        outW = res.width
+        outH = res.height
+        request.setTransformationInfoListener(analysisExecutor) { info -> rotation = info.rotationDegrees }
+        request.provideSurface(surface, analysisExecutor) { stopEncoder() }
+    }
+
+    /** ~10 Mbps a 1080p30, proporcional a píxeles y fps. */
+    private fun bitrateFor(w: Int, h: Int): Int {
+        val scaled = 10_000_000.0 * (w.toLong() * h) / (1920.0 * 1080.0) * (targetFps / 30.0)
+        return scaled.toInt().coerceIn(1_500_000, 30_000_000)
+    }
+
+    @Synchronized
+    private fun startEncoder(w: Int, h: Int): Surface {
+        stopEncoder()
+        targetBitrate = bitrateFor(w, h)
+        currentBitrate = targetBitrate
+        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+            setInteger(MediaFormat.KEY_PRIORITY, 0)  // tiempo real
+            if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LATENCY, 1)
+            if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+        }
+        val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        try {
+            c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val surface = c.createInputSurface()
+            c.start()
+            encoder = c
+            encSurface = surface
+            encRunning = true
+            adaptStartNs = 0L
+            goodSeconds = 0
+            encThread = Thread({ drainLoop(c) }, "cam-enc").also { it.start() }
+            return surface
+        } catch (e: Exception) {
+            runCatching { c.release() }
+            throw e
+        }
+    }
+
+    @Synchronized
+    private fun stopEncoder() {
+        if (encoder == null) return
+        encRunning = false
+        encThread?.join(1_000)
+        encThread = null
+        runCatching { encoder?.stop() }
+        runCatching { encoder?.release() }
+        runCatching { encSurface?.release() }
+        encoder = null
+        encSurface = null
+        configBytes = null
+    }
+
+    private fun requestKeyFrame() {
+        if (codec != CODEC_H264) return
+        runCatching {
+            encoder?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+        }
+    }
+
+    private fun drainLoop(c: MediaCodec) {
+        val info = MediaCodec.BufferInfo()
+        try {
+            while (encRunning) {
+                val index = c.dequeueOutputBuffer(info, 100_000)
+                if (index < 0) continue
+                val data = ByteArray(info.size)
+                c.getOutputBuffer(index)?.let {
+                    it.position(info.offset)
+                    it.limit(info.offset + info.size)
+                    it.get(data)
+                }
+                c.releaseOutputBuffer(index, false)
+                if (info.size == 0) continue
+                if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                    configBytes = data
+                    sendPacket(data, FLAG_CONFIG)
+                } else {
+                    val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                    val write = sendPacket(data, if (key) FLAG_KEY else 0)
+                    if (write >= 0) {
+                        countFrame(data.size + 7)
+                        adaptBitrate(write)
+                    }
+                }
+            }
+        } catch (e: IllegalStateException) {
+            // el codificador se detuvo: salir
+        }
+    }
+
+    /** Si escribir al socket tarda (WiFi saturado), baja el bitrate; si todo va bien, lo recupera de a poco. */
+    private fun adaptBitrate(writeNs: Long) {
+        val now = System.nanoTime()
+        if (adaptStartNs == 0L) adaptStartNs = now
+        adaptMaxWriteNs = maxOf(adaptMaxWriteNs, writeNs)
+        if (now - adaptStartNs < 1_000_000_000L) return
+        val slow = adaptMaxWriteNs > 60_000_000L
+        adaptStartNs = now
+        adaptMaxWriteNs = 0
+        val next = when {
+            slow -> { goodSeconds = 0; maxOf(MIN_BITRATE, currentBitrate * 3 / 4) }
+            ++goodSeconds >= 5 && currentBitrate < targetBitrate -> { goodSeconds = 0; minOf(targetBitrate, currentBitrate * 115 / 100) }
+            else -> currentBitrate
+        }
+        if (next != currentBitrate) {
+            currentBitrate = next
+            runCatching {
+                encoder?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, next) })
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ JPEG
+
+    private fun onJpegFrame(image: ImageProxy) {
         image.use {
-            val target = sink ?: return
+            val s = sink ?: return
             val now = System.nanoTime()
             // Reloj de cuadros con tolerancia: tolera el jitter de la cámara sin tirar cuadros de más
             val interval = 1_000_000_000L / targetFps
@@ -204,38 +405,24 @@ class VideoService : LifecycleService() {
             if (now + interval / 4 < nextDueNs) return
             nextDueNs += interval
             if (nextDueNs < now) nextDueNs = now + interval  // se atrasó: resincroniza
+
+            outW = image.width
+            outH = image.height
             val jpeg = encodeJpeg(image)
-            val header = ByteBuffer.allocate(7)
-                .putInt(jpeg.size)
-                .putShort(image.imageInfo.rotationDegrees.toShort())
-                .put(if (front) 1 else 0)
-                .array()
-            try {
-                target.out.write(header)
-                target.out.write(jpeg)
-                target.out.flush()
-                reportStats(image.width, image.height, now)
-            } catch (e: IOException) {
-                target.alive = false
-                runCatching { target.socket.close() }
+            rotation = image.imageInfo.rotationDegrees
+            val write = sendPacket(jpeg, FLAG_KEY)
+            if (write < 0) return
+            countFrame(jpeg.size + 7)
+            // Calidad adaptativa: baja si el WiFi se atasca, sube cuando hay margen
+            if (write > interval * 8 / 10) {
+                jpegQuality = maxOf(JPEG_QUALITY_MIN, jpegQuality - 8)
+                fastFrames = 0
+            } else if (write < interval * 3 / 10 && ++fastFrames >= 60) {
+                jpegQuality = minOf(JPEG_QUALITY_MAX, jpegQuality + 4)
+                fastFrames = 0
             }
         }
     }
-
-    /** Cada segundo publica resolución y fps reales (los que salen de verdad, no los pedidos). */
-    private fun reportStats(w: Int, h: Int, nowNs: Long) {
-        if (statStartNs == 0L) statStartNs = nowNs
-        statFrames++
-        if (nowNs - statStartNs >= 1_000_000_000L) {
-            val fps = (statFrames * 1e9 / (nowNs - statStartNs)).toInt()
-            _state.value = StreamState(Phase.STREAMING, "$target · ${w}×${h} · $fps fps")
-            statFrames = 0
-            statStartNs = nowNs
-        }
-    }
-
-    private var nv21 = ByteArray(0)
-    private val jpegOut = ByteArrayOutputStream(512 * 1024)
 
     /** YUV_420_888 -> NV21 -> JPEG. Camino rápido: en casi todos los teléfonos el plano V ya viene como VUVU... */
     private fun encodeJpeg(image: ImageProxy): ByteArray {
@@ -245,7 +432,6 @@ class VideoService : LifecycleService() {
         if (nv21.size != size) nv21 = ByteArray(size)
         val (y, u, v) = image.planes
 
-        // Luminancia
         val yBuf = y.buffer
         if (y.rowStride == w) {
             yBuf.get(nv21, 0, w * h)
@@ -256,12 +442,10 @@ class VideoService : LifecycleService() {
             }
         }
 
-        // Crominancia
         val uBuf = u.buffer
         val vBuf = v.buffer
         if (v.pixelStride == 2 && u.pixelStride == 2 && v.rowStride == w && vBuf.remaining() >= w * h / 2 - 1) {
-            val chroma = w * h / 2
-            vBuf.get(nv21, w * h, minOf(chroma, vBuf.remaining()))
+            vBuf.get(nv21, w * h, minOf(w * h / 2, vBuf.remaining()))
             nv21[size - 1] = uBuf.get(uBuf.limit() - 1)  // al plano V le falta el último byte de U
         } else {
             var pos = w * h
@@ -274,8 +458,66 @@ class VideoService : LifecycleService() {
         }
 
         jpegOut.reset()
-        YuvImage(nv21, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), JPEG_QUALITY, jpegOut)
+        YuvImage(nv21, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), jpegQuality, jpegOut)
         return jpegOut.toByteArray()
+    }
+
+    // ------------------------------------------------------------------ red
+
+    /** Escribe un paquete a la PC. Devuelve cuánto tardó la escritura (ns), 0 si se descartó, -1 si no hay conexión. */
+    private fun sendPacket(data: ByteArray, flags: Int): Long {
+        val s = sink ?: return -1
+        synchronized(sendLock) {
+            if (!s.alive) return -1
+            val isConfig = flags and FLAG_CONFIG != 0
+            val isKey = flags and FLAG_KEY != 0
+            if (codec == CODEC_H264 && s.needKey && !isConfig && !isKey) return 0  // el decodificador necesita un cuadro clave primero
+            if (isKey) s.needKey = false
+            return writeLocked(s, data, flags)
+        }
+    }
+
+    private fun writeLocked(s: Sink, data: ByteArray, flags: Int): Long {
+        val t0 = System.nanoTime()
+        return try {
+            val header = ByteBuffer.allocate(7)
+                .putInt(data.size)
+                .putShort(rotation.toShort())
+                .put((flags or if (front) FLAG_FRONT else 0).toByte())
+                .array()
+            s.out.write(header)
+            s.out.write(data)
+            s.out.flush()
+            System.nanoTime() - t0
+        } catch (e: IOException) {
+            s.alive = false
+            runCatching { s.socket.close() }
+            -1
+        }
+    }
+
+    private fun resetStats() {
+        statFrames = 0
+        statBytes = 0
+        statStartNs = 0
+    }
+
+    /** Cada segundo publica resolución, fps y Mbps reales (los que salen de verdad, no los pedidos). */
+    private fun countFrame(bytes: Int) {
+        val now = System.nanoTime()
+        if (statStartNs == 0L) statStartNs = now
+        statFrames++
+        statBytes += bytes
+        val elapsed = now - statStartNs
+        if (elapsed >= 1_000_000_000L) {
+            val fps = (statFrames * 1e9 / elapsed).toInt()
+            val mbps = statBytes * 8 / (elapsed / 1e3)
+            val name = if (codec == CODEC_H264) "H.264" else "JPEG"
+            _state.value = StreamState(Phase.STREAMING, "$target · ${outW}×${outH} · $fps fps · ${"%.1f".format(mbps)} Mbps · $name")
+            statFrames = 0
+            statBytes = 0
+            statStartNs = now
+        }
     }
 
     private fun connectLoop(host: String, port: Int) {
@@ -292,14 +534,19 @@ class VideoService : LifecycleService() {
                     connect(InetSocketAddress(host, port), 4_000)
                 }
                 val out = socket.getOutputStream()
-                out.write("CAM1".toByteArray())
-                out.flush()
                 val s = Sink(socket, out)
-                sink = s
+                if (codec == CODEC_JPEG) s.needKey = false
+                synchronized(sendLock) {
+                    out.write("CAM2".toByteArray())
+                    out.write(codec)
+                    out.flush()
+                    configBytes?.let { writeLocked(s, it, FLAG_CONFIG) }
+                    sink = s
+                }
+                requestKeyFrame()
                 connected = true
                 target = "$host:$port"
-                statFrames = 0
-                statStartNs = 0L
+                resetStats()
                 _state.value = StreamState(Phase.STREAMING, target)
                 while (running && s.alive) Thread.sleep(200)
                 if (running) _state.value = StreamState(Phase.RETRYING, "Se perdió la conexión")

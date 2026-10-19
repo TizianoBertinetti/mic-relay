@@ -153,6 +153,7 @@ class MainWindow(QMainWindow):
         self.engine.gain = settings.gain_pct / 100
         self.engine.muted = settings.muted
         self.engine.latency_ms = settings.latency_ms
+        self.engine.adaptive = settings.jitter_adaptive
         self.video = VideoEngine(lambda kind, **data: self.bridge.event.emit("v" + kind, data))
         self._apply_video_settings()
 
@@ -333,7 +334,9 @@ class MainWindow(QMainWindow):
         self.lbl_gain = ui.label(f"{self.settings.gain_pct} %", "fieldLabel")
         self.lbl_gain.setMinimumWidth(46)
         form = ui.FormGrid()
+        self.lbl_audio_info = ui.label("Sin audio", "fieldLabel")
         form.add_row("Entrada", self.meter)
+        form.add_row("Enlace", self.lbl_audio_info)
         form.add_row("Volumen", ui.inline(self.slider_gain, self.lbl_gain, spacing=10, stretch_end=False))
         form.add_full(self.chk_mute)
         level = ui.Panel("Nivel del micrófono")
@@ -392,9 +395,14 @@ class MainWindow(QMainWindow):
         self.spin_latency.setValue(self.settings.latency_ms)
         self.spin_latency.valueChanged.connect(self._latency_changed)
         form2 = ui.FormGrid()
-        form2.add_row("Búfer", self.spin_latency,
+        self.chk_adaptive = QCheckBox("Búfer adaptativo")
+        self.chk_adaptive.setChecked(self.settings.jitter_adaptive)
+        self.chk_adaptive.toggled.connect(self._adaptive_toggled)
+        form2.add_row("Búfer mínimo", self.spin_latency,
                       hint="Menos ms = menos demora, pero puede entrecortarse si el WiFi es inestable. "
                            "Se aplica en la próxima conexión.")
+        form2.add_full(self.chk_adaptive)
+        form2.add_row("", ui.note("Adaptativo: el búfer sube solo cuando la red falla y vuelve a bajar cuando se estabiliza."))
         latency = ui.Panel("Latencia")
         latency.add(form2)
 
@@ -628,6 +636,17 @@ class MainWindow(QMainWindow):
         self._level = max(target, self._level - 0.05)
         self.meter.set_level(self._level)
 
+        self._tick_count = getattr(self, '_tick_count', 0) + 1
+        if self._tick_count % 15 == 0:
+            eng = self.engine
+            if eng.state == 'connected' and eng.mode_name:
+                text = (f"{eng.mode_name} · {eng.kbps:.0f} kbps · búfer {eng.buffer_ms} ms"
+                        + (f" · perdidos {eng.lost}" if eng.lost else ''))
+            else:
+                text = 'Sin audio'
+            if self.lbl_audio_info.text() != text:
+                self.lbl_audio_info.setText(text)
+
         # vista previa de la cámara: solo si se está mirando y hay fotograma nuevo
         if self.stack.currentWidget() is self.pages["camera"] and self.video.frame_id != self._preview_id:
             self._preview_id = self.video.frame_id
@@ -637,7 +656,8 @@ class MainWindow(QMainWindow):
                 self.lbl_cam_info.setText("Sin señal")
             else:
                 sw, sh = self.video.source_size
-                self.lbl_cam_info.setText(f"Entrada {sw}×{sh} · {self.video.fps:.0f} fps")
+                self.lbl_cam_info.setText(
+                    f"Entrada {sw}×{sh} · {self.video.fps:.0f} fps · {self.video.mbps:.1f} Mbps · {self.video.codec_name}")
 
     # ------------------------------------------------------------------ audio
     def refresh_devices(self):
@@ -669,6 +689,10 @@ class MainWindow(QMainWindow):
     def _device_changed(self, _index: int):
         self._set("device", self.combo_device.currentData() or "")
         self.restart_if_running()
+
+    def _adaptive_toggled(self, enabled: bool):
+        self.engine.adaptive = enabled
+        self._set('jitter_adaptive', enabled)
 
     def _latency_changed(self, value: int):
         self.engine.latency_ms = value

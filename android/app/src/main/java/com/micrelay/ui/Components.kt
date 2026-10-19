@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
@@ -184,6 +185,40 @@ fun OptionGrid(
 ) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         options.chunked(perRow).forEach { row -> Segmented(row, selected, onSelect, enabled = enabled) }
+    }
+}
+
+/** Lista de opciones excluyentes, una por fila (para textos largos como nombres de dispositivos). */
+@Composable
+fun ChoiceList(
+    options: List<Pair<String, String>>,
+    selected: String,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val c = Mic.colors
+    Column(modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.5f).border(1.dp, c.lineStrong, Square)) {
+        options.forEachIndexed { index, (key, label) ->
+            val on = key == selected
+            if (index > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
+            Row(
+                Modifier.fillMaxWidth().background(if (on) c.panelHead else c.field)
+                    .clickable(enabled = enabled, role = Role.RadioButton) { onSelect(key) }
+                    .defaultMinSize(minHeight = 46.dp).padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(14.dp).border(1.5.dp, if (on) c.shu else c.lineStrong).padding(3.dp)) {
+                    if (on) Box(Modifier.fillMaxSize().background(c.shu))
+                }
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    label,
+                    color = if (on) c.ink else c.ink2,
+                    style = TextStyle(fontSize = 14.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal),
+                )
+            }
+        }
     }
 }
 

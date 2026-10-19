@@ -23,7 +23,8 @@ _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 class Settings:
     port: int = 5005
     device: str = ""            # clave "nombre|API"; vacío = automático (CABLE Input)
-    latency_ms: int = 60
+    latency_ms: int = 40         # piso del búfer de audio
+    jitter_adaptive: bool = True  # el búfer sube y baja solo según la red
     gain_pct: int = 100
     muted: bool = False
     theme: str = "light"
