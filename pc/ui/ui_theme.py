@@ -136,6 +136,7 @@ JP = {
     "link": "",
     "audio": "",
     "camera": "",
+    "speaker": "",
     "log": "",
     "settings": "",
 }

@@ -94,12 +94,15 @@ private fun MainScreen() {
         audio.registerAudioDeviceCallback(callback, null)
         onDispose { audio.unregisterAudioDeviceCallback(callback) }
     }
+    var spkPort by rememberSaveable { mutableStateOf(prefs.getString("spk_port", "5008") ?: "5008") }
     var codec by rememberSaveable { mutableStateOf(prefs.getString("codec", "h264") ?: "h264") }
 
     val micState by StreamService.state.collectAsState()
     val camState by VideoService.state.collectAsState()
+    val spkState by SpeakerService.state.collectAsState()
     val micActive = micState.phase != Phase.IDLE
     val camActive = camState.phase != Phase.IDLE
+    val spkActive = spkState.phase != Phase.IDLE
 
     // Lo que ofrece la cámara elegida: resoluciones 16:9 y fps (según la resolución).
     val caps = remember(front) { CameraCaps.query(context, front) }
@@ -113,14 +116,16 @@ private fun MainScreen() {
 
     val micPortNumber = micPort.toIntOrNull()
     val camPortNumber = camPort.toIntOrNull()
+    val spkPortNumber = spkPort.toIntOrNull()
     val hostOk = host.isNotBlank()
     val canStartMic = hostOk && micPortNumber != null && micPortNumber in 1..65535
     val canStartCam = hostOk && camPortNumber != null && camPortNumber in 1..65535
+    val canStartSpk = hostOk && spkPortNumber != null && spkPortNumber in 1..65535
 
     fun save() {
         prefs.edit()
             .putString("host", host.trim()).putString("port", micPort).putString("cam_port", camPort)
-            .putBoolean("front", front).putInt("height", shownHeight).putInt("fps", shownFps).putString("codec", codec).putString("audio_mode", audioMode).putString("mic_key", shownMic).apply()
+            .putBoolean("front", front).putInt("height", shownHeight).putInt("fps", shownFps).putString("codec", codec).putString("spk_port", spkPort).putString("audio_mode", audioMode).putString("mic_key", shownMic).apply()
     }
 
     fun startMic() {
@@ -140,6 +145,17 @@ private fun MainScreen() {
                         else -> StreamService.MODE_PCM_TCP
                     },
                 ),
+        )
+    }
+
+    fun startSpk() {
+        save()
+        ContextCompat.startForegroundService(
+            context,
+            Intent(context, SpeakerService::class.java)
+                .setAction(SpeakerService.ACTION_START)
+                .putExtra(SpeakerService.EXTRA_HOST, host.trim())
+                .putExtra(SpeakerService.EXTRA_PORT, spkPortNumber),
         )
     }
 
@@ -176,7 +192,7 @@ private fun MainScreen() {
         if (missing.isEmpty()) start() else launcher.launch(missing.toTypedArray())
     }
 
-    val overall = listOf(micState, camState).let { states ->
+    val overall = listOf(micState, camState, spkState).let { states ->
         states.firstOrNull { it.phase == Phase.STREAMING }
             ?: states.firstOrNull { it.phase == Phase.RETRYING }
             ?: states.firstOrNull { it.phase == Phase.CONNECTING }
@@ -308,6 +324,25 @@ private fun MainScreen() {
                 },
             )
             detailNote(camState)?.let { Note(it) }
+        }
+
+        Panel("Parlante", trailing = { StatusBadge(spkState.phase, phaseLabel(spkState.phase)) }) {
+            Note("Reproduce en este teléfono el audio de la PC. En la PC, Mic Relay tiene que estar abierto con «Enviar el audio de la PC al teléfono» activado.")
+            FormRow("Puerto") {
+                MicField(spkPort, { spkPort = it.filter(Char::isDigit).take(5) }, enabled = !spkActive,
+                    keyboardType = KeyboardType.Number, mono = true)
+            }
+            KeyButton(
+                text = if (spkActive) "Detener parlante" else "Iniciar parlante",
+                style = if (spkActive) KeyStyle.Danger else KeyStyle.Primary,
+                enabled = spkActive || canStartSpk,
+                onClick = {
+                    if (spkActive) context.startService(
+                        Intent(context, SpeakerService::class.java).setAction(SpeakerService.ACTION_STOP)
+                    ) else startSpk()
+                },
+            )
+            detailNote(spkState)?.let { Note(it.replace("Enviando a", "Reproduciendo desde")) }
         }
 
         Panel("Sesiones largas") {

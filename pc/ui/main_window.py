@@ -29,9 +29,11 @@ from PySide6.QtWidgets import (
 )
 
 import mic_core
+import spk_core
 import video_core
 from mic_core import Engine, OutputDevice
 from settings import Settings, set_windows_startup
+from spk_core import SpeakerEngine
 from video_core import VideoEngine
 
 from . import ui_kit as ui
@@ -146,6 +148,9 @@ class MainWindow(QMainWindow):
         self._mic_error = ""
         self._cam_error = ""
         self._preview_id = -1
+        self._spk_peer = ""
+        self._spk_error = ""
+        self._spk_level = 0.0
 
         self.bridge = Bridge()
         self.bridge.event.connect(self._on_event)
@@ -156,6 +161,8 @@ class MainWindow(QMainWindow):
         self.engine.adaptive = settings.jitter_adaptive
         self.video = VideoEngine(lambda kind, **data: self.bridge.event.emit("v" + kind, data))
         self._apply_video_settings()
+        self.speaker = SpeakerEngine(lambda kind, **data: self.bridge.event.emit("s" + kind, data))
+        self.speaker.source = settings.speaker_source
 
         self.nav_items: dict[str, ui.NavItem] = {}
         self.pages: dict[str, ui.ToolPage] = {}
@@ -166,8 +173,10 @@ class MainWindow(QMainWindow):
              None, self._build_audio()),
             ("camera", "02", "Cámara", "Vista previa y salidas de la cámara del celular: webcam virtual y OBS.",
              None, self._build_camera()),
-            ("log", "03", "Registro", "Lo que va pasando con las conexiones.", None, self._build_log()),
-            ("settings", "04", "Ajustes", "Apariencia, puertos e inicio de la aplicación.",
+            ("speaker", "03", "Parlante", "Usá el teléfono como parlante de la PC: el audio de la PC suena también en el celular.",
+             None, self._build_speaker()),
+            ("log", "04", "Registro", "Lo que va pasando con las conexiones.", None, self._build_log()),
+            ("settings", "05", "Ajustes", "Apariencia, puertos e inicio de la aplicación.",
              None, self._build_settings()),
         ]
         self.stack = QStackedWidget()
@@ -467,6 +476,53 @@ class MainWindow(QMainWindow):
         lay.addStretch(1)
         return body
 
+    def _build_speaker(self) -> QWidget:
+        body, lay = ui.page_body()
+        ok, reason = spk_core.available()
+
+        self.chk_spk = QCheckBox("Enviar el audio de la PC al teléfono")
+        self.chk_spk.setChecked(self.settings.speaker_enabled and ok)
+        self.chk_spk.setEnabled(ok)
+        self.chk_spk.toggled.connect(self._spk_toggled)
+        self.combo_spk = QComboBox()
+        self.combo_spk.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_spk.setMinimumContentsLength(24)
+        self.combo_spk.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.combo_spk.activated.connect(self._spk_source_changed)
+        refresh = ui.button("Actualizar lista", variant="ghost", size="small", on_click=self.refresh_spk_sources)
+        self.spk_badge = ui.StatusBadge("Detenido", "idle")
+        self.spk_meter = MeterBar()
+        self.lbl_spk_info = ui.label("Sin conexión", "fieldLabel")
+
+        form = ui.FormGrid()
+        form.add_row("Origen", self.combo_spk)
+        form.add_row("Estado", self.spk_badge)
+        form.add_row("Nivel", self.spk_meter)
+        form.add_row("Enlace", self.lbl_spk_info)
+        form.add_full(self.chk_spk)
+        panel = ui.Panel("Teléfono como parlante", actions=[refresh])
+        panel.add(form)
+        if not ok:
+            panel.add(ui.status_text("warn", f"△ {reason}"))
+        how = ui.Panel("Cómo funciona")
+        how.add(ui.label("En la app del celular tocá «Iniciar parlante»: lo que suene en la PC se escucha también en el teléfono.", wrap=True))
+        how.add(ui.note("La PC sigue sonando; para escuchar solo en el celular, bajá el volumen de la PC."))
+        how.add(ui.note("Hay una demora de ~100 ms: para ver video conviene tener el celular cerca."))
+        lay.addLayout(ui.columns([panel], [how], stretches=[3, 2]))
+        lay.addStretch(1)
+        self.refresh_spk_sources()
+        return body
+
+    def refresh_spk_sources(self):
+        names, default = spk_core.list_sources()
+        self.combo_spk.clear()
+        self.combo_spk.addItem(f"Salida predeterminada de Windows ({default})" if default
+                               else "Salida predeterminada de Windows", "")
+        for name in names:
+            self.combo_spk.addItem(name, name)
+        idx = self.combo_spk.findData(self.settings.speaker_source)
+        self.combo_spk.setCurrentIndex(max(idx, 0))
+
     def _build_log(self) -> QWidget:
         body, lay = ui.page_body(scroll=False)
         self.log = ui.log_list()
@@ -494,6 +550,10 @@ class MainWindow(QMainWindow):
         self.spin_cam_port.setRange(1024, 65535)
         self.spin_cam_port.setValue(self.settings.cam_port)
         self.spin_cam_port.editingFinished.connect(self._port_changed)
+        self.spin_spk_port = QSpinBox()
+        self.spin_spk_port.setRange(1024, 65535)
+        self.spin_spk_port.setValue(self.settings.speaker_port)
+        self.spin_spk_port.editingFinished.connect(self._port_changed)
         self.chk_auto = QCheckBox("Empezar a escuchar al abrir la aplicación")
         self.chk_auto.setChecked(self.settings.auto_listen)
         self.chk_auto.toggled.connect(lambda v: self._set("auto_listen", v))
@@ -506,6 +566,7 @@ class MainWindow(QMainWindow):
         form2 = ui.FormGrid()
         form2.add_row("Puerto del micrófono", self.spin_port, hint="El mismo que en la app del celular. Por defecto 5005.")
         form2.add_row("Puerto de la cámara", self.spin_cam_port, hint="Por defecto 5006.")
+        form2.add_row("Puerto del parlante", self.spin_spk_port, hint="Por defecto 5008.")
         form2.add_full(self.chk_auto)
         form2.add_full(self.chk_tray)
         form2.add_full(self.chk_startup)
@@ -531,17 +592,19 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ receptor
     @property
     def running(self) -> bool:
-        return self.engine.state != "stopped" or self.video.state != "stopped"
+        return (self.engine.state != "stopped" or self.video.state != "stopped"
+                or self.speaker.state != "stopped")
 
     def toggle_receiver(self):
         if self.running:
             self.engine.stop()
             self.video.stop()
+            self.speaker.stop()
         else:
             self.start_receiver()
 
     def start_receiver(self):
-        self._mic_error = self._cam_error = ""
+        self._mic_error = self._cam_error = self._spk_error = ""
         device = mic_core.resolve_device(self.settings.device, self._devices)
         if device is None:
             self._mic_error = ("La salida de audio elegida no está disponible." if self.settings.device
@@ -558,11 +621,39 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             self._cam_error = self._port_error("cámara", self.settings.cam_port, exc)
             self.add_log("error", self._cam_error)
+        if self.settings.speaker_enabled:
+            self._start_speaker()
         if self._mic_error and self._cam_error:
             self.message("error", "No se pudo iniciar el receptor")
         elif self._mic_error:
             self.message("warn", "El micrófono no se pudo iniciar; la cámara sí")
         self._refresh_state()
+
+    def _start_speaker(self):
+        try:
+            self.speaker.start(self.settings.speaker_port)
+        except OSError as exc:
+            self._spk_error = self._port_error("parlante", self.settings.speaker_port, exc)
+            self.add_log("error", self._spk_error)
+
+    def _spk_toggled(self, enabled: bool):
+        self._set("speaker_enabled", enabled)
+        if enabled:
+            if self.running and self.speaker.state == "stopped":
+                self._spk_error = ""
+                self._start_speaker()
+        else:
+            self.speaker.stop()
+        self._refresh_state()
+
+    def _spk_source_changed(self, _index: int):
+        source = self.combo_spk.currentData() or ""
+        self._set("speaker_source", source)
+        self.speaker.source = source
+        if self.speaker.state != "stopped":  # tomar el nuevo origen: reiniciar el parlante
+            self.speaker.stop()
+            self._spk_error = ""
+            self._start_speaker()
 
     @staticmethod
     def _port_error(what: str, port: int, exc: OSError) -> str:
@@ -574,16 +665,20 @@ class MainWindow(QMainWindow):
         if self.running:
             self.engine.stop()
             self.video.stop()
+            self.speaker.stop()
             self.start_receiver()
 
     def _on_event(self, kind: str, data: dict):
-        if kind in ("log", "vlog"):
+        if kind in ("log", "vlog", "slog"):
             self.add_log(data["level"], data["text"])
         elif kind == "state":
             self._mic_peer = data.get("detail", "") if data["state"] == "connected" else ""
             self._refresh_state()
         elif kind == "vstate":
             self._cam_peer = data.get("detail", "") if data["state"] == "connected" else ""
+            self._refresh_state()
+        elif kind == "sstate":
+            self._spk_peer = data.get("detail", "") if data["state"] == "connected" else ""
             self._refresh_state()
         elif kind == "vcam":
             self._refresh_vcam_badge(data.get("error", ""))
@@ -593,38 +688,43 @@ class MainWindow(QMainWindow):
                 self.message("error", f"No se pudo reproducir: {data['error']}")
 
     def _refresh_state(self):
-        mic, cam = self.engine.state, self.video.state
-        states = (mic, cam)
+        mic, cam, spk = self.engine.state, self.video.state, self.speaker.state
+        states = (mic, cam, spk)
         state = "connected" if "connected" in states else "listening" if "listening" in states else "stopped"
-        text = {"stopped": "Detenido", "listening": "Esperando al teléfono", "connected": "Teléfono conectado"}[state]
+        names = {"stopped": "Detenido", "listening": "Esperando al teléfono", "connected": "Teléfono conectado"}
+        text = names[state]
         light = LIGHT[state]
         self.header_badge.set_state(light, text)
         self.sb_receiver.set_state(light, text)
+        self.spk_badge.set_state(LIGHT[spk], names[spk])
 
         running = state != "stopped"
         self.btn_toggle.setText("Detener receptor" if running else "Iniciar receptor")
         self.btn_toggle.setProperty("variant", "danger" if running else "primary")
         ui.repolish(self.btn_toggle)
 
-        def line(name: str, st: str, peer: str, error: str) -> str:
+        def line(name: str, st: str, peer: str, error: str, verb: str = "recibiendo de") -> str:
             if st == "connected":
-                return f"○ {name}: recibiendo de {peer}."
+                return f"○ {name}: {verb} {peer}."
             if st == "listening":
                 return f"△ {name}: esperando al teléfono…"
             return f"× {name}: {error}" if error else f"{name}: detenido."
 
-        if running or self._mic_error or self._cam_error:
+        if running or self._mic_error or self._cam_error or self._spk_error:
             lines = [line("Micrófono", mic, self._mic_peer, self._mic_error),
                      line("Cámara", cam, self._cam_peer, self._cam_error)]
+            if self.settings.speaker_enabled or spk != "stopped" or self._spk_error:
+                lines.append(line("Parlante", spk, self._spk_peer, self._spk_error, "enviando a"))
             sev = "ok" if state == "connected" else "warn" if running else "error"
             ui.set_status_text(self.lbl_phone, sev, "\n".join(lines))
         else:
             ui.set_status_text(self.lbl_phone, "idle", "El receptor está detenido.")
 
-        peers = [p for p in (self._mic_peer, self._cam_peer) if p]
+        peers = [p for p in (self._mic_peer, self._cam_peer, self._spk_peer) if p]
         self.lbl_side_phone.setText("Teléfono conectado" if peers else "Sin teléfono")
         self.lbl_side_addr.setText(peers[0] if peers else
-                                   (f"Escuchando · puertos {self.settings.port} y {self.settings.cam_port}" if running else ""))
+                                   (f"Escuchando · puertos {self.settings.port}, {self.settings.cam_port} y {self.settings.speaker_port}"
+                                    if running else ""))
         if self.tray is not None:
             self.tray_toggle.setText("Detener receptor" if running else "Iniciar receptor")
             self.tray.setToolTip(f"Mic Relay — {text}")
@@ -636,6 +736,11 @@ class MainWindow(QMainWindow):
         self._level = max(target, self._level - 0.05)
         self.meter.set_level(self._level)
 
+        sp = self.speaker.take_level()
+        sdb = 20 * math.log10(sp) if sp > 1e-5 else -90.0
+        self._spk_level = max(max(0.0, min(1.0, (sdb + 60) / 60)), self._spk_level - 0.05)
+        self.spk_meter.set_level(self._spk_level)
+
         self._tick_count = getattr(self, '_tick_count', 0) + 1
         if self._tick_count % 15 == 0:
             eng = self.engine
@@ -646,6 +751,10 @@ class MainWindow(QMainWindow):
                 text = 'Sin audio'
             if self.lbl_audio_info.text() != text:
                 self.lbl_audio_info.setText(text)
+            spk = self.speaker
+            stext = f"{spk.format_text} · {spk.kbps:.0f} kbps" if spk.state == 'connected' else 'Sin conexión'
+            if self.lbl_spk_info.text() != stext:
+                self.lbl_spk_info.setText(stext)
 
         # vista previa de la cámara: solo si se está mirando y hay fotograma nuevo
         if self.stack.currentWidget() is self.pages["camera"] and self.video.frame_id != self._preview_id:
@@ -810,7 +919,7 @@ class MainWindow(QMainWindow):
 
     def _port_changed(self):
         changed = False
-        for name, spin in (("port", self.spin_port), ("cam_port", self.spin_cam_port)):
+        for name, spin in (("port", self.spin_port), ("cam_port", self.spin_cam_port), ("speaker_port", self.spin_spk_port)):
             if spin.value() != getattr(self.settings, name):
                 self._set(name, spin.value())
                 changed = True
@@ -848,6 +957,7 @@ class MainWindow(QMainWindow):
             return
         self.engine.stop()
         self.video.stop()
+        self.speaker.stop()
         self.video.set_vcam(False)
         self.video.set_http(False)
         if self.tray is not None:

@@ -40,6 +40,10 @@ class Settings:
     vcam_enabled: bool = False  # enviar a la cámara virtual (OBS Virtual Camera)
     obs_link_enabled: bool = True
     obs_link_port: int = 5007
+    # teléfono como parlante
+    speaker_enabled: bool = True
+    speaker_source: str = ""   # nombre de la salida a capturar; vacío = la predeterminada de Windows
+    speaker_port: int = 5008
 
     @classmethod
     def load(cls) -> "Settings":
