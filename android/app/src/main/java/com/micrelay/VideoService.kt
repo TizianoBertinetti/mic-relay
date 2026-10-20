@@ -565,6 +565,9 @@ class VideoService : LifecycleService() {
                 if (running) _state.value = StreamState(Phase.RETRYING, "Se perdió la conexión")
             } catch (e: IOException) {
                 _state.value = StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName)
+            } catch (e: RuntimeException) {
+                // Un error del sistema no debe cerrar la app: se reintenta
+                _state.value = StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName)
             } finally {
                 sink = null
                 runCatching { socket?.close() }
