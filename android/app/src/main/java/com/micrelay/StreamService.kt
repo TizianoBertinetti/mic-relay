@@ -202,17 +202,18 @@ class StreamService : Service() {
                         socket.connect(InetSocketAddress(host, port))
                         connected = true
                         var seq = 0
+                        val udpKey = Auth.udpKey(key)
                         capture("$target · $label", effective) { data, len ->
-                            val packet = ByteArray(4 + len + Auth.UDP_TAG_SIZE)
+                            val packet = ByteArray(4 + len)
                             packet[0] = 'M'.code.toByte()
                             packet[1] = 'U'.code.toByte()
                             packet[2] = (seq shr 8).toByte()
                             packet[3] = seq.toByte()
                             seq = (seq + 1) and 0xFFFF
                             System.arraycopy(data, 0, packet, 4, len)
-                            // La PC descarta los datagramas sin la etiqueta del teléfono emparejado
-                            System.arraycopy(Auth.udpTag(key, packet, 4 + len), 0, packet, 4 + len, Auth.UDP_TAG_SIZE)
-                            socket.send(DatagramPacket(packet, packet.size))
+                            // Cifrado: la PC descarta lo que no viene del teléfono emparejado
+                            val sealed = Auth.udpSeal(udpKey, packet, packet.size)
+                            socket.send(DatagramPacket(sealed, sealed.size))
                         }
                     }
                 } else {
@@ -221,9 +222,9 @@ class StreamService : Service() {
                         socket.keepAlive = true
                         socket.sendBufferSize = 32 * 1024 // acota la latencia si el WiFi se atasca
                         socket.connect(InetSocketAddress(host, port), 4_000)
-                        Auth.handshake(socket, "mic", key)
+                        val link = Auth.handshake(socket, "mic", key)
                         connected = true
-                        val out = socket.getOutputStream()
+                        val out = link.output
                         out.write(header(if (effective == MODE_OPUS_TCP) 1 else 0))
                         out.flush()
                         capture("$target · $label", effective) { data, len ->
@@ -231,7 +232,7 @@ class StreamService : Service() {
                                 out.write(byteArrayOf((len shr 8).toByte(), len.toByte()))
                             }
                             out.write(data, 0, len)
-                            if (effective == MODE_OPUS_TCP) out.flush()
+                            out.flush() // cada bloque sale como un registro cifrado
                         }
                     }
                 }

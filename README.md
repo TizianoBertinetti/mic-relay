@@ -59,7 +59,7 @@ micrófono y una cámara más, que Discord, OBS, Zoom, Meet o cualquier juego pu
 - **Descubrimiento automático:** la PC se anuncia en la red y el teléfono la encuentra sin escribir la IP.
 - **Emparejamiento por QR** (`micrelay://pair?...`), leído desde la app o con la cámara del sistema. El QR lleva una
   clave secreta: los cinco canales piden un reto HMAC con esa clave y la PC rechaza a cualquier otro teléfono
-  (ver `pc/auth.py`). Autentica pero no cifra: el audio y el video viajan en claro por la red local.
+  (ver `pc/auth.py`). Después todo viaja cifrado con AES-256-GCM (claves por sesión y por sentido); el UDP del micrófono también.
 - **Control remoto:** desde la PC se inicia/detiene la cámara, el micrófono y el parlante del teléfono y se
   cambia lente, resolución, fps, códec y modo de audio.
 - **Perfiles** en la app («Directo 1080p», «Calidad máxima 4K», «Solo voz eficiente», «Mínima demora» y propios).
