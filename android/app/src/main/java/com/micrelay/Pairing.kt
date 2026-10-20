@@ -12,12 +12,15 @@ object Pairing {
     val requests = MutableStateFlow<FoundPc?>(null)
 
     /** micrelay://pair?host=...&mic=...&cam=...&spk=...&ctl=...&name=... */
-    fun parse(uri: Uri?): FoundPc? {
-        if (uri == null || uri.scheme != "micrelay" || uri.host != "pair") return null
-        val host = uri.getQueryParameter("host")?.takeIf { it.isNotBlank() } ?: return null
-        fun port(name: String, default: Int) = uri.getQueryParameter(name)?.toIntOrNull()?.takeIf { it in 1..65535 } ?: default
+    fun parse(uri: Uri?): FoundPc? = uri?.let { parse(it.scheme, it.host, it::getQueryParameter) }
+
+    /** Igual que [parse] pero sin depender de `android.net.Uri` (se puede probar en la JVM). */
+    internal fun parse(scheme: String?, authority: String?, query: (String) -> String?): FoundPc? {
+        if (scheme != "micrelay" || authority != "pair") return null
+        val host = query("host")?.takeIf { it.isNotBlank() } ?: return null
+        fun port(name: String, default: Int) = query(name)?.toIntOrNull()?.takeIf { it in 1..65535 } ?: default
         return FoundPc(
-            name = uri.getQueryParameter("name") ?: host,
+            name = query("name") ?: host,
             host = host,
             mic = port("mic", 5005),
             cam = port("cam", 5006),
