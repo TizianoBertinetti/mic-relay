@@ -18,3 +18,10 @@ __pycache__/
 .idea/
 *.rar
 *.zip
+
+# Basura que no se versiona (limpieza del 20/10/2026)
+*.hprof
+*.log
+_archive/
+.agents/
+backups/
