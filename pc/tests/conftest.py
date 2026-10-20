@@ -22,6 +22,34 @@ def wait_for(predicate, timeout: float = 3.0, interval: float = 0.01) -> bool:
     return predicate()
 
 
+TEST_KEY = "q" * 43   # 32 bytes en base64 url-safe
+
+
+@pytest.fixture(autouse=True)
+def paired():
+    """Todos los canales piden la clave de emparejamiento: los tests usan una fija."""
+    import auth
+
+    auth.set_key(TEST_KEY)
+    yield auth.decode_key(TEST_KEY)
+    auth.set_key("")
+
+
+def phone_connect(port: int, channel: str) -> socket.socket:
+    """Conecta como el teléfono emparejado: responde el reto y deja el socket listo."""
+    import auth
+
+    sock = socket.create_connection(("127.0.0.1", port), timeout=2)
+    auth.client_handshake(sock, channel, auth.decode_key(TEST_KEY))
+    return sock
+
+
+def udp_packet(body: bytes) -> bytes:
+    import auth
+
+    return body + auth.udp_tag(auth.decode_key(TEST_KEY), body)
+
+
 @pytest.fixture
 def free_port() -> int:
     """Un puerto libre a la vez en TCP y UDP (el motor de audio abre los dos)."""

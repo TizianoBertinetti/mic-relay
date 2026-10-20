@@ -157,7 +157,12 @@ private fun MainScreen() {
             .putBoolean("front", front).putInt("height", shownHeight).putInt("fps", shownFps).putString("codec", codec).putString("spk_port", spkPort).putString("ctl_port", ctlPort).putBoolean("remote", remoteEnabled).putString("audio_mode", audioMode).putString("mic_key", shownMic).apply()
     }
 
+    var pairMessage by remember { mutableStateOf<String?>(null) }
+
     fun applyPc(pc: FoundPc) {
+        if (pc.key.isEmpty() && pc.id.isNotEmpty() && pc.id != Auth.pairedId(context)) {
+            pairMessage = "${pc.name} no está emparejada: escaneá su QR"
+        }
         host = pc.host
         micPort = pc.mic.toString()
         camPort = pc.cam.toString()
@@ -212,7 +217,6 @@ private fun MainScreen() {
     // QR escaneado o enlace micrelay://pair abierto: cualquier página o app puede abrir el enlace,
     // así que se pide confirmación y no se cambia de PC con transmisiones activas
     val pairing by Pairing.requests.collectAsState()
-    var pairMessage by remember { mutableStateOf<String?>(null) }
     var pendingPair by remember { mutableStateOf<FoundPc?>(null) }
     LaunchedEffect(pairing) {
         pairing?.let {
@@ -245,6 +249,7 @@ private fun MainScreen() {
                     text = "Usar esta PC",
                     modifier = Modifier.width(150.dp),
                     onClick = {
+                        Auth.save(context, pc.key)
                         applyPc(pc)
                         save()
                         pendingPair = null

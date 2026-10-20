@@ -57,7 +57,9 @@ micrófono y una cámara más, que Discord, OBS, Zoom, Meet o cualquier juego pu
 
 **Comodidad**
 - **Descubrimiento automático:** la PC se anuncia en la red y el teléfono la encuentra sin escribir la IP.
-- **Emparejamiento por QR** (`micrelay://pair?...`), leído desde la app o con la cámara del sistema.
+- **Emparejamiento por QR** (`micrelay://pair?...`), leído desde la app o con la cámara del sistema. El QR lleva una
+  clave secreta: los cinco canales piden un reto HMAC con esa clave y la PC rechaza a cualquier otro teléfono
+  (ver `pc/auth.py`). Autentica pero no cifra: el audio y el video viajan en claro por la red local.
 - **Control remoto:** desde la PC se inicia/detiene la cámara, el micrófono y el parlante del teléfono y se
   cambia lente, resolución, fps, códec y modo de audio.
 - **Perfiles** en la app («Directo 1080p», «Calidad máxima 4K», «Solo voz eficiente», «Mínima demora» y propios).
@@ -147,7 +149,8 @@ Cada ejecución de la [CI](.github/workflows/ci.yml) también publica el APK de 
 ## Uso
 
 1. Abrí la app de PC: empieza a escuchar sola y se anuncia en la red.
-2. Abrí la app en el celular: la PC aparece en «PCs encontradas» (o escaneá el QR de la sección Conexión).
+2. Abrí la app en el celular y escaneá el QR de la sección Conexión (una sola vez: después la PC aparece sola
+   en «PCs encontradas»).
 3. Tocá **Iniciar micrófono** y/o **Iniciar cámara**.
 4. Para sesiones largas, tocá «Evitar que Android corte la transmisión» y permití la excepción de batería.
 

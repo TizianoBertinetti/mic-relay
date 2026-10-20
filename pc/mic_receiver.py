@@ -7,7 +7,9 @@ import argparse
 import sys
 import time
 
+import auth
 from mic_core import DEFAULT_PORT, Engine, find_cable, list_outputs, local_ips
+from settings import Settings
 
 MARKS = {"ok": "○", "warn": "△", "error": "×", "idle": "-"}
 
@@ -37,6 +39,12 @@ def main() -> None:
         device = find_cable(devices)
         if device is None:
             sys.exit("No encontré 'CABLE Input' (VB-Cable). Instalalo o elegí una salida con --device.")
+
+    # La misma clave que la app de escritorio: el teléfono emparejado con su QR también entra acá
+    settings = Settings.load()
+    if not auth.decode_key(settings.pair_key):
+        sys.exit("Falta emparejar: abrí Mic Relay (mic_hub.pyw) una vez y escaneá su QR con el teléfono.")
+    auth.set_key(settings.pair_key)
 
     engine = Engine(lambda kind, **d: print(f"{MARKS.get(d.get('level'), ' ')} {d['text']}") if kind == "log" else None)
     engine.gain, engine.latency_ms = args.gain, args.latency

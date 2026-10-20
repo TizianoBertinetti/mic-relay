@@ -25,9 +25,11 @@ import av
 import numpy as np
 import sounddevice as sd
 
+import auth
 from voice_fx import VoiceChain
 
 MAGIC_V1 = b"MIC1"
+AUTH_FAIL = "no está emparejado (escaneá el QR de esta PC en el teléfono), descartado"
 MAGIC_V2 = b"MIC2"
 HEADER = struct.Struct(">4sIBB")
 CODEC_PCM, CODEC_OPUS = 0, 1
@@ -308,6 +310,7 @@ class Engine:
         self._udp_thread: threading.Thread | None = None
         self._session: _Session | None = None
         self._stop = threading.Event()
+        self._session_lock = threading.Lock()
         self._peak = 0.0
         self._peak_lock = threading.Lock()
         self._playback: _Playback | None = None
@@ -443,12 +446,22 @@ class Engine:
                 continue
             except OSError:
                 break
+            auth.accept_async(conn, addr, "mic", lambda c, a: self._start_session(c, a, device), self._auth_failed)
+
+    def _start_session(self, conn: socket.socket, addr, device: OutputDevice) -> None:
+        with self._session_lock:
+            if self._stop.is_set():
+                conn.close()
+                return
             previous = self._session
             if previous is not None:  # el teléfono reconectó: reemplaza a la sesión anterior
                 previous.close()
                 previous.join(timeout=2)
             self._session = _Session(self, conn, addr, device)
             self._session.start()
+
+    def _auth_failed(self, peer: str) -> None:
+        self._log("warn", f"{peer}: {AUTH_FAIL}")
 
     def _udp_loop(self, sock: socket.socket, device: OutputDevice) -> None:
         playback: _Playback | None = None
@@ -475,8 +488,9 @@ class Engine:
                     continue
                 except OSError:
                     break
-                if len(data) < 5 or data[:2] != UDP_MAGIC:
-                    continue
+                data = auth.udp_open(data)
+                if data is None or len(data) < 5 or data[:2] != UDP_MAGIC:
+                    continue  # ajeno o sin la etiqueta del teléfono emparejado
                 now = time.monotonic()
                 if playback is None:
                     try:

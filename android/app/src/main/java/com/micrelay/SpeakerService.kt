@@ -136,6 +136,7 @@ class SpeakerService : Service() {
                     socket.keepAlive = true
                     socket.soTimeout = 5_000
                     socket.connect(InetSocketAddress(host, port), 4_000)
+                    Auth.handshake(socket, "spk", Auth.key(this))
                     connected = true
                     play(DataInputStream(socket.getInputStream()), target)
                 }

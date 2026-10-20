@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QSizePolicy,
     QSlider,
     QSpinBox,
@@ -29,6 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import auth
 import control_core
 import discovery
 import mic_core
@@ -143,6 +145,10 @@ class MainWindow(QMainWindow):
     def __init__(self, settings: Settings, start_hidden: bool = False):
         super().__init__()
         self.settings = settings
+        if not auth.decode_key(settings.pair_key):   # primera vez: clave nueva para el QR
+            settings.pair_key = auth.new_key()
+            settings.save()
+        auth.set_key(settings.pair_key)
         self.setWindowTitle("Mic Relay")
         self.setMinimumSize(920, 600)
         self.resize(1080, 680)
@@ -345,13 +351,16 @@ class MainWindow(QMainWindow):
         self.ip_box.setSpacing(6)
         self.lbl_port = ui.label("", "fieldLabel")
         refresh = ui.button("Actualizar", variant="ghost", size="small", on_click=self.refresh_ips)
-        address = ui.Panel("Dirección para la app", actions=[refresh])
+        new_key = ui.button("Clave nueva", variant="ghost", size="small", on_click=self._new_pair_key)
+        new_key.setToolTip("Desempareja todos los teléfonos: hay que volver a escanear el QR")
+        address = ui.Panel("Dirección para la app", actions=[new_key, refresh])
         address.add(self.ip_box)
         address.add(self.lbl_port)
         self.qr = QrWidget()
         address.add(ui.inline(self.qr))
-        address.add(ui.note("O abrí la app y tocá «Escanear QR de la PC» (también sirve la cámara normal del teléfono)."))
-        address.add(ui.note("En la app del celular escribí la IP. Las dos tienen que estar en la misma red WiFi."))
+        address.add(ui.note("Escaneá el QR una vez desde la app («Escanear QR de la PC») o con la cámara del teléfono. "
+                            "Lleva la clave de emparejamiento: sin ella la PC rechaza la conexión."))
+        address.add(ui.note("Las dos tienen que estar en la misma red WiFi. El audio y el video viajan sin cifrar."))
 
         self.meter = MeterBar()
         self.chk_mute = QCheckBox("Silenciar el micrófono")
@@ -500,7 +509,19 @@ class MainWindow(QMainWindow):
     def _beacon_info(self) -> dict:
         s = self.settings
         return {"name": socket.gethostname(), "mic": s.port, "cam": s.cam_port,
-                "spk": s.speaker_port, "ctl": s.control_port}
+                "spk": s.speaker_port, "ctl": s.control_port, "id": auth.fingerprint(s.pair_key)}
+
+    def _new_pair_key(self):
+        answer = QMessageBox.question(
+            self, "Clave nueva",
+            "Los teléfonos emparejados dejan de poder conectarse hasta que vuelvan a escanear el QR. ¿Seguir?")
+        if answer != QMessageBox.Yes:
+            return
+        self.settings.pair_key = auth.new_key()
+        self.settings.save()
+        auth.set_key(self.settings.pair_key)
+        self._update_port_label()
+        self.add_log("warn", "Clave de emparejamiento nueva: escaneá el QR otra vez en el teléfono")
 
     def _discovery_toggled(self, enabled: bool):
         self._set("discovery_enabled", enabled)
@@ -952,7 +973,8 @@ class MainWindow(QMainWindow):
 
     def _update_port_label(self):
         s = self.settings
-        self.qr.set_text(pairing_uri(mic_core.primary_ip(), socket.gethostname(), s.port, s.cam_port, s.speaker_port, s.control_port))
+        self.qr.set_text(pairing_uri(mic_core.primary_ip(), socket.gethostname(), s.port, s.cam_port, s.speaker_port,
+                                     s.control_port, s.pair_key))
         self.lbl_port.setText(f"Puertos: micrófono {self.settings.port} · cámara {self.settings.cam_port}")
 
     # ------------------------------------------------------------------ ajustes
