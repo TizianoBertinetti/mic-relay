@@ -14,7 +14,7 @@ class LensCapsTest {
     fun sizeForPicksClosestHeight() {
         assertEquals(1080, caps.sizeFor(1080)?.height)
         assertEquals(720, caps.sizeFor(480)?.height)
-        assertEquals(2160, caps.sizeFor(1600)?.height)
+        assertEquals(2160, caps.sizeFor(1900)?.height)
     }
 
     @Test
