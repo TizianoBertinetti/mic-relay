@@ -63,6 +63,10 @@ micrófono y una cámara más, que Discord, OBS, Zoom, Meet o cualquier juego pu
 - **Perfiles** en la app («Directo 1080p», «Calidad máxima 4K», «Solo voz eficiente», «Mínima demora» y propios).
 - Reconexión automática, servicio en primer plano para sesiones largas, bandeja del sistema e inicio con Windows.
 
+**Interfaz**
+- App de escritorio con estilo propio inspirado en el papel washi (tonos de papel y tinta, acentos bermellón y
+  pestañas de índice), con tema claro y oscuro. Comparte el lenguaje visual con Streamer Hub.
+
 ## Arquitectura
 
 ```mermaid
