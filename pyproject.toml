@@ -10,6 +10,7 @@ addopts = "-ra"
 line-length = 120
 target-version = "py312"
 src = ["pc"]
+extend-exclude = ["pc/uplifto_ui"]  # copia de uplifto-ui: se edita allá
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B"]
