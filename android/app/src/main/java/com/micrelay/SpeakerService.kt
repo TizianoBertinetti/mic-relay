@@ -141,6 +141,9 @@ class SpeakerService : Service() {
                 }
             } catch (e: IOException) {
                 _state.value = StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName)
+            } catch (e: RuntimeException) {
+                // Un error del sistema de audio o del códec no debe cerrar la app: se reintenta
+                _state.value = StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName)
             }
             if (connected) backoffMs = 1_000L
             var waited = 0L
@@ -158,6 +161,7 @@ class SpeakerService : Service() {
         val rate = input.readInt()
         val channels = input.readUnsignedByte()
         input.readUnsignedByte()  // bits: siempre 16
+        if (rate !in 8_000..192_000 || channels !in 1..2) throw IOException("La PC mandó un formato de audio inválido")
         val mask = if (channels >= 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
         val frameBytes = (if (channels >= 2) 2 else 1) * 2
         val minBuffer = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
