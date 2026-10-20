@@ -1,6 +1,7 @@
 sounddevice>=0.5
 numpy>=2.0
 PySide6>=6.7
+uplifto-ui @ git+https://github.com/TizianoBertinetti/uplifto-ui@7ec7b5ddf54905c5d774936b7c06752efa767ace
 pyvirtualcam>=0.11
 av>=14
 PyAudioWPatch>=0.2.12
