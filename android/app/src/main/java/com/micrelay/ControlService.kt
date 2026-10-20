@@ -134,10 +134,10 @@ class ControlService : Service() {
                     socket.tcpNoDelay = true
                     socket.keepAlive = true
                     socket.connect(InetSocketAddress(host, port), 4_000)
-                    Auth.handshake(socket, "ctl", Auth.key(this))
+                    val link = Auth.handshake(socket, "ctl", Auth.key(this))
                     connected = true
                     _state.value = StreamState(Phase.STREAMING, "$host:$port")
-                    session(socket)
+                    session(socket, link)
                 }
             } catch (e: IOException) {
                 _state.value = StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName)
@@ -155,8 +155,8 @@ class ControlService : Service() {
         }
     }
 
-    private fun session(socket: Socket) {
-        val out = socket.getOutputStream()
+    private fun session(socket: Socket, link: SecureLink) {
+        val out = link.output
         val lock = Any()
         fun send(json: JSONObject) {
             synchronized(lock) {
@@ -168,7 +168,7 @@ class ControlService : Service() {
         val alive = java.util.concurrent.atomic.AtomicBoolean(true)
         val reader = Thread({
             try {
-                val input = BufferedReader(InputStreamReader(socket.getInputStream()))
+                val input = BufferedReader(InputStreamReader(link.input))
                 while (running && alive.get()) {
                     val line = input.readLine() ?: break
                     val result = try {

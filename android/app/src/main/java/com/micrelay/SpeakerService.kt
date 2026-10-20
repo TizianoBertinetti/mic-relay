@@ -136,9 +136,9 @@ class SpeakerService : Service() {
                     socket.keepAlive = true
                     socket.soTimeout = 5_000
                     socket.connect(InetSocketAddress(host, port), 4_000)
-                    Auth.handshake(socket, "spk", Auth.key(this))
+                    val link = Auth.handshake(socket, "spk", Auth.key(this))
                     connected = true
-                    play(DataInputStream(socket.getInputStream()), target)
+                    play(DataInputStream(link.input), target)
                 }
             } catch (e: IOException) {
                 _state.value = StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName)
