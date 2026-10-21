@@ -44,7 +44,7 @@ from video_core import VideoEngine
 from . import ui_kit as ui
 from .control_page import ControlPage
 from .qr_widget import QrWidget, pairing_uri
-from .ui_theme import JP, app_icon, theme
+from .ui_theme import app_icon, theme
 from .voice_page import VoicePage
 
 VBCABLE_URL = "https://vb-audio.com/Cable/"
@@ -199,8 +199,8 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.stack.setObjectName("mainArea")
         for key, number, title, desc, tabs, single in self._sections:
-            page = (ui.ToolPage(number, title, JP[key], desc, tabs=tabs) if tabs
-                    else ui.ToolPage(number, title, JP[key], desc, page=single))
+            page = (ui.ToolPage(number, title, desc, tabs=tabs) if tabs
+                    else ui.ToolPage(number, title, desc, page=single))
             self.pages[key] = page
             self.stack.addWidget(page)
 
@@ -270,7 +270,7 @@ class MainWindow(QMainWindow):
                 lay.addSpacing(10)
                 lay.addWidget(_nav_separator())
                 lay.addSpacing(10)
-            item = ui.NavItem(number, title, JP[key])
+            item = ui.NavItem(number, title)
             item.clicked.connect(lambda _=False, k=key: self.go(k))
             group.addButton(item)
             self.nav_items[key] = item
