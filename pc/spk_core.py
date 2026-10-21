@@ -20,7 +20,8 @@ import time
 
 import numpy as np
 
-from mic_core import Emit
+import auth
+from mic_core import AUTH_FAIL, Emit
 
 try:
     import pyaudiowpatch as pyaudio
@@ -68,6 +69,7 @@ class SpeakerEngine:
         self._accept_thread: threading.Thread | None = None
         self._session: _Session | None = None
         self._stop = threading.Event()
+        self._session_lock = threading.Lock()
         self._peak = 0.0
         self._peak_lock = threading.Lock()
         self._bytes = 0
@@ -142,12 +144,22 @@ class SpeakerEngine:
                 continue
             except OSError:
                 break
+            auth.accept_async(conn, addr, "spk", self._start_session, self._auth_failed)
+
+    def _start_session(self, conn: socket.socket, addr) -> None:
+        with self._session_lock:
+            if self._stop.is_set():
+                conn.close()
+                return
             previous = self._session
             if previous is not None:
                 previous.close()
                 previous.join(timeout=2)
             self._session = _Session(self, conn, addr)
             self._session.start()
+
+    def _auth_failed(self, peer: str) -> None:
+        self._log("warn", f"{peer}: {AUTH_FAIL}")
 
 
 class _Session(threading.Thread):

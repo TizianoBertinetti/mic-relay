@@ -6,7 +6,7 @@ import json
 import socket
 
 import pytest
-from conftest import wait_for
+from conftest import phone_connect, wait_for
 
 from control_core import ControlServer
 
@@ -22,7 +22,7 @@ def server(events, free_port):
 
 @pytest.fixture
 def phone(server):
-    sock = socket.create_connection(("127.0.0.1", server.port), timeout=2)
+    sock = phone_connect(server.port, "ctl")
     yield sock
     sock.close()
 
