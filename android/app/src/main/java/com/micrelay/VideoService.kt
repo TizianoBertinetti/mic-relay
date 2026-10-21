@@ -546,7 +546,7 @@ class VideoService : LifecycleService() {
                     sendBufferSize = 256 * 1024
                     connect(InetSocketAddress(host, port), 4_000)
                 }
-                val out = socket.getOutputStream()
+                val out = Auth.handshake(socket, "cam", Auth.key(this)).output
                 val s = Sink(socket, out)
                 if (codec == CODEC_JPEG) s.needKey = false
                 synchronized(sendLock) {
@@ -564,6 +564,9 @@ class VideoService : LifecycleService() {
                 while (running && s.alive) Thread.sleep(200)
                 if (running) _state.value = StreamState(Phase.RETRYING, "Se perdió la conexión")
             } catch (e: IOException) {
+                _state.value = StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName)
+            } catch (e: RuntimeException) {
+                // Un error del sistema no debe cerrar la app: se reintenta
                 _state.value = StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName)
             } finally {
                 sink = null

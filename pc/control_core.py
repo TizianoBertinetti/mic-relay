@@ -22,7 +22,8 @@ import json
 import socket
 import threading
 
-from mic_core import Emit
+import auth
+from mic_core import AUTH_FAIL, Emit
 
 DEFAULT_CONTROL_PORT = 5009
 
@@ -39,6 +40,7 @@ class ControlServer:
         self._conn: socket.socket | None = None
         self._send_lock = threading.Lock()
         self._stop = threading.Event()
+        self._session_lock = threading.Lock()
 
     # --- Control ---
     def start(self, port: int) -> None:
@@ -106,9 +108,19 @@ class ControlServer:
                 continue
             except OSError:
                 break
+            auth.accept_async(conn, addr, "ctl", self._start_session, self._auth_failed)
+
+    def _start_session(self, conn: socket.socket, addr) -> None:
+        with self._session_lock:
+            if self._stop.is_set():
+                conn.close()
+                return
             self._drop(self._conn)  # un teléfono nuevo reemplaza al anterior
             self._conn = conn
-            threading.Thread(target=self._read_loop, args=(conn, addr[0]), daemon=True).start()
+        threading.Thread(target=self._read_loop, args=(conn, addr[0]), daemon=True).start()
+
+    def _auth_failed(self, peer: str) -> None:
+        self._emit("log", level="warn", text=f"Control: {peer}: {AUTH_FAIL}")
 
     def _read_loop(self, conn: socket.socket, peer: str) -> None:
         conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)

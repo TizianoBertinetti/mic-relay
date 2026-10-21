@@ -47,6 +47,8 @@ class Settings:
     # descubrimiento: la PC se anuncia en la red para que el celular la encuentre
     discovery_enabled: bool = True
     control_port: int = 5009
+    # emparejamiento: clave secreta que viaja solo en el QR (ver auth.py)
+    pair_key: str = ""
     # efectos de voz del micrófono
     voice_enabled: bool = True
     voice_preset: str = "flat"

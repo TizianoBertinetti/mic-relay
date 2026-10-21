@@ -12,8 +12,19 @@ import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 
-/** Una PC con Mic Relay abierto que se anunció en la red. */
-data class FoundPc(val name: String, val host: String, val mic: Int, val cam: Int, val spk: Int, val ctl: Int)
+/**
+ * Una PC con Mic Relay abierto. [id] es la huella de su clave (la anuncia); [key] solo viene en el QR.
+ */
+data class FoundPc(
+    val name: String,
+    val host: String,
+    val mic: Int,
+    val cam: Int,
+    val spk: Int,
+    val ctl: Int,
+    val id: String = "",
+    val key: String = "",
+)
 
 /**
  * Escucha los anuncios que manda la PC (UDP de difusión al puerto 5010, un JSON cada 2 s) y mantiene la
@@ -77,6 +88,7 @@ object Discovery {
                             cam = json.optInt("cam", 5006),
                             spk = json.optInt("spk", 5008),
                             ctl = json.optInt("ctl", 5009),
+                            id = json.optString("id", ""),
                         ) to SystemClock.elapsedRealtime()
                     }
                 } catch (e: SocketTimeoutException) {

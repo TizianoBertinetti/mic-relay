@@ -25,3 +25,9 @@ __pycache__/
 _archive/
 .agents/
 backups/
+# Pruebas y herramientas
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.vscode/

@@ -28,7 +28,8 @@ import numpy as np
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter
 
-from mic_core import DEAD_PEER_TIMEOUT_S, Emit, _read_exact
+import auth
+from mic_core import AUTH_FAIL, DEAD_PEER_TIMEOUT_S, Emit, _read_exact
 
 MAGIC_V1 = b"CAM1"
 MAGIC_V2 = b"CAM2"
@@ -102,6 +103,7 @@ class VideoEngine:
         self._accept_thread: threading.Thread | None = None
         self._session: _VideoSession | None = None
         self._stop = threading.Event()
+        self._session_lock = threading.Lock()
         self._times: list[float] = []
         self._bytes = 0
         self._bytes_t0 = time.monotonic()
@@ -372,12 +374,22 @@ class VideoEngine:
                 continue
             except OSError:
                 break
+            auth.accept_async(conn, addr, "cam", self._start_session, self._auth_failed)
+
+    def _start_session(self, conn: socket.socket, addr) -> None:
+        with self._session_lock:
+            if self._stop.is_set():
+                conn.close()
+                return
             previous = self._session
             if previous is not None:
                 previous.close()
                 previous.join(timeout=2)
             self._session = _VideoSession(self, conn, addr)
             self._session.start()
+
+    def _auth_failed(self, peer: str) -> None:
+        self._log("warn", f"{peer}: {AUTH_FAIL}")
 
 
 class _VideoSession(threading.Thread):
