@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -156,7 +157,12 @@ private fun MainScreen() {
             .putBoolean("front", front).putInt("height", shownHeight).putInt("fps", shownFps).putString("codec", codec).putString("spk_port", spkPort).putString("ctl_port", ctlPort).putBoolean("remote", remoteEnabled).putString("audio_mode", audioMode).putString("mic_key", shownMic).apply()
     }
 
+    var pairMessage by remember { mutableStateOf<String?>(null) }
+
     fun applyPc(pc: FoundPc) {
+        if (pc.key.isEmpty() && pc.id.isNotEmpty() && pc.id != Auth.pairedId(context)) {
+            pairMessage = "${pc.name} no está emparejada: escaneá su QR"
+        }
         host = pc.host
         micPort = pc.mic.toString()
         camPort = pc.cam.toString()
@@ -208,15 +214,53 @@ private fun MainScreen() {
         }
     }
 
-    // QR escaneado o enlace micrelay://pair abierto: completa la IP y los puertos
+    // QR escaneado o enlace micrelay://pair abierto: cualquier página o app puede abrir el enlace,
+    // así que se pide confirmación y no se cambia de PC con transmisiones activas
     val pairing by Pairing.requests.collectAsState()
-    var pairMessage by remember { mutableStateOf<String?>(null) }
+    var pendingPair by remember { mutableStateOf<FoundPc?>(null) }
     LaunchedEffect(pairing) {
         pairing?.let {
-            applyPc(it)
-            pairMessage = "Emparejado con ${it.name} (${it.host})"
             Pairing.requests.value = null
+            if (micActive || camActive || spkActive) {
+                pairMessage = "Detené las transmisiones antes de cambiar de PC"
+            } else {
+                pendingPair = it
+            }
         }
+    }
+    pendingPair?.let { pc ->
+        fun cancel() {
+            pendingPair = null
+            pairMessage = "Emparejamiento cancelado"
+        }
+        AlertDialog(
+            onDismissRequest = { cancel() },
+            containerColor = c.panel,
+            title = { Text("¿Usar esta PC?", color = c.ink) },
+            text = {
+                Text(
+                    "${pc.name} (${pc.host}). El micrófono, la cámara y el parlante se van a conectar a esta PC. " +
+                        "Si no escaneaste vos el QR ni abriste el enlace, cancelá.",
+                    color = c.ink2,
+                )
+            },
+            confirmButton = {
+                KeyButton(
+                    text = "Usar esta PC",
+                    modifier = Modifier.width(150.dp),
+                    onClick = {
+                        Auth.save(context, pc.key)
+                        applyPc(pc)
+                        save()
+                        pendingPair = null
+                        pairMessage = "Emparejado con ${pc.name} (${pc.host})"
+                    },
+                )
+            },
+            dismissButton = {
+                KeyButton(text = "Cancelar", style = KeyStyle.Ghost, modifier = Modifier.width(120.dp), onClick = { cancel() })
+            },
+        )
     }
 
     // Si hay una sola PC a la vista y todavía no hay IP, se completa sola

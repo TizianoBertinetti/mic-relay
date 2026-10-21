@@ -12,7 +12,8 @@ data class MicOption(val key: String, val label: String, val type: Int)
 object MicDevices {
     const val AUTO = ""
 
-    fun key(d: AudioDeviceInfo) = "${d.type}|${d.address}"
+    // getAddress() es de Android 9 (API 28); en 8.x se identifica solo por tipo
+    fun key(d: AudioDeviceInfo) = "${d.type}|${if (Build.VERSION.SDK_INT >= 28) d.address else ""}"
 
     private fun name(d: AudioDeviceInfo): String =
         d.productName?.toString()?.takeIf { it.isNotBlank() } ?: "dispositivo"

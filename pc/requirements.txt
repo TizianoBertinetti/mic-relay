@@ -5,3 +5,4 @@ pyvirtualcam>=0.11
 av>=14
 PyAudioWPatch>=0.2.12
 segno>=1.6
+cryptography>=42

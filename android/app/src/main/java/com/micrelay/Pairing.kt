@@ -11,19 +11,39 @@ import kotlinx.coroutines.flow.MutableStateFlow
 object Pairing {
     val requests = MutableStateFlow<FoundPc?>(null)
 
-    /** micrelay://pair?host=...&mic=...&cam=...&spk=...&ctl=...&name=... */
-    fun parse(uri: Uri?): FoundPc? {
-        if (uri == null || uri.scheme != "micrelay" || uri.host != "pair") return null
-        val host = uri.getQueryParameter("host")?.takeIf { it.isNotBlank() } ?: return null
-        fun port(name: String, default: Int) = uri.getQueryParameter(name)?.toIntOrNull()?.takeIf { it in 1..65535 } ?: default
+    /** micrelay://pair?host=...&mic=...&cam=...&spk=...&ctl=...&name=...&key=... (sin clave no se acepta) */
+    fun parse(uri: Uri?): FoundPc? = uri?.let { parse(it.scheme, it.host, it::getQueryParameter) }
+
+    /** Igual que [parse] pero sin depender de `android.net.Uri` (se puede probar en la JVM). */
+    internal fun parse(scheme: String?, authority: String?, query: (String) -> String?): FoundPc? {
+        if (scheme != "micrelay" || authority != "pair") return null
+        val host = query("host")?.trim()?.takeIf { isPrivateIpv4(it) } ?: return null
+        val key = query("key")?.trim()?.takeIf { Auth.decodeKey(it) != null } ?: return null
+        fun port(name: String, default: Int) = query(name)?.toIntOrNull()?.takeIf { it in 1..65535 } ?: default
         return FoundPc(
-            name = uri.getQueryParameter("name") ?: host,
+            name = query("name") ?: host,
             host = host,
             mic = port("mic", 5005),
             cam = port("cam", 5006),
             spk = port("spk", 5008),
             ctl = port("ctl", 5009),
+            id = Auth.fingerprint(key),
+            key = key,
         )
+    }
+
+    /**
+     * Solo se aceptan PCs de la red local (IPv4 privadas o loopback): un enlace no puede
+     * mandar el micrófono o la cámara a un servidor de Internet.
+     */
+    fun isPrivateIpv4(host: String): Boolean {
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        val b = parts.map { p -> p.toIntOrNull()?.takeIf { it in 0..255 && p == it.toString() } ?: return false }
+        return b[0] == 10 ||
+            (b[0] == 172 && b[1] in 16..31) ||
+            (b[0] == 192 && b[1] == 168) ||
+            b[0] == 127
     }
 
     /** Abre el escáner de QR del sistema (Google Play Services; no pide permiso de cámara). */
