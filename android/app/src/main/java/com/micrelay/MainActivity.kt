@@ -21,6 +21,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -52,9 +53,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.micrelay.ui.ChoiceList
+import com.micrelay.ui.Collapsible
 import com.micrelay.ui.FormRow
 import com.micrelay.ui.KeyButton
 import com.micrelay.ui.KeyStyle
+import com.micrelay.ui.LinkButton
 import com.micrelay.ui.Mic
 import com.micrelay.ui.MicField
 import com.micrelay.ui.MicTheme
@@ -100,7 +103,7 @@ private fun MainScreen() {
     var micPort by rememberSaveable { mutableStateOf(prefs.getString("port", "5005") ?: "5005") }
     var camPort by rememberSaveable { mutableStateOf(prefs.getString("cam_port", "5006") ?: "5006") }
     var front by rememberSaveable { mutableStateOf(prefs.getBoolean("front", false)) }
-    var height by rememberSaveable { mutableStateOf(prefs.getInt("height", 720)) }
+    var height by rememberSaveable { mutableStateOf(prefs.getInt("height", 1080)) }
     var fps by rememberSaveable { mutableStateOf(prefs.getInt("fps", 30)) }
     var audioMode by rememberSaveable { mutableStateOf(prefs.getString("audio_mode", "pcm") ?: "pcm") }
     var micKey by rememberSaveable { mutableStateOf(prefs.getString("mic_key", MicDevices.AUTO) ?: MicDevices.AUTO) }
@@ -118,14 +121,10 @@ private fun MainScreen() {
     var codec by rememberSaveable { mutableStateOf(prefs.getString("codec", "h264") ?: "h264") }
 
     val found by Discovery.found.collectAsState()
+    var editingPc by rememberSaveable { mutableStateOf(false) }
     val ctlState by ControlService.state.collectAsState()
     var ctlPort by rememberSaveable { mutableStateOf(prefs.getString("ctl_port", "5009") ?: "5009") }
     var remoteEnabled by rememberSaveable { mutableStateOf(prefs.getBoolean("remote", false)) }
-    var userProfiles by remember { mutableStateOf(Profiles.loadUser(prefs)) }
-    var profileName by rememberSaveable { mutableStateOf("") }
-    var selectedProfile by rememberSaveable { mutableStateOf("") }
-    val allProfiles = Profiles.BUILTIN + userProfiles
-
     val micState by StreamService.state.collectAsState()
     val camState by VideoService.state.collectAsState()
     val spkState by SpeakerService.state.collectAsState()
@@ -168,16 +167,7 @@ private fun MainScreen() {
         camPort = pc.cam.toString()
         spkPort = pc.spk.toString()
         ctlPort = pc.ctl.toString()
-    }
-
-    fun applyProfile(p: Profile) {
-        selectedProfile = p.name
-        audioMode = p.audioMode
-        micKey = p.micKey
-        front = p.front
-        height = p.height
-        fps = p.fps
-        codec = p.codec
+        editingPc = false
     }
 
     // Lo que la PC cambie por control remoto se refleja acá
@@ -339,6 +329,9 @@ private fun MainScreen() {
             ?: StreamState(Phase.IDLE)
     }
 
+    val busy = micActive || camActive || spkActive
+    val pcNow = found.firstOrNull { it.host == host.trim() }
+
     Column(
         Modifier
             .fillMaxSize()
@@ -363,89 +356,61 @@ private fun MainScreen() {
             StatusBadge(overall.phase, if (overall.phase == Phase.IDLE) "Detenido" else phaseLabel(overall.phase))
         }
 
-        Panel("Conexión") {
-            FormRow("IP de la PC") {
-                MicField(
-                    value = host,
-                    onChange = { host = it.filter { ch -> ch.isDigit() || ch == '.' || ch.isLetter() || ch == '-' } },
-                    placeholder = "192.168.0.64",
-                    enabled = !micActive && !camActive,
-                    keyboardType = KeyboardType.Uri,
-                    mono = true,
-                )
-            }
-            found.forEach { pc ->
+        // ---- PC: una línea si ya hay una; el campo de IP solo cuando hace falta
+        Panel("PC") {
+            if (hostOk && !editingPc) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(pcNow?.name ?: host.trim(), color = c.ink, style = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.SemiBold))
+                        Text(
+                            host.trim() + if (pcNow != null) " · en este WiFi" else "",
+                            color = c.ink2, style = TextStyle(fontSize = 13.sp),
+                        )
+                    }
+                    LinkButton("Cambiar", { editingPc = true }, enabled = !busy)
+                }
+            } else {
+                FormRow("IP de la PC") {
+                    MicField(
+                        value = host,
+                        onChange = { host = it.filter { ch -> ch.isDigit() || ch == '.' || ch.isLetter() || ch == '-' } },
+                        placeholder = "192.168.0.64",
+                        enabled = !busy,
+                        keyboardType = KeyboardType.Uri,
+                        mono = true,
+                    )
+                }
+                found.forEach { pc ->
+                    KeyButton(
+                        text = "${pc.name} · ${pc.host}",
+                        style = if (pc.host == host.trim()) KeyStyle.Primary else KeyStyle.Ghost,
+                        enabled = !busy,
+                        onClick = { applyPc(pc) },
+                    )
+                }
                 KeyButton(
-                    text = "${pc.name} · ${pc.host}",
-                    style = if (pc.host == host.trim()) KeyStyle.Primary else KeyStyle.Ghost,
-                    enabled = !micActive && !camActive && !spkActive,
-                    onClick = { applyPc(pc) },
+                    text = "Escanear QR de la PC",
+                    style = KeyStyle.Ghost,
+                    enabled = !busy,
+                    onClick = { Pairing.scan(context) { pairMessage = it } },
                 )
-            }
-            KeyButton(
-                text = "Escanear QR de la PC",
-                style = KeyStyle.Ghost,
-                enabled = !micActive && !camActive && !spkActive,
-                onClick = { Pairing.scan(context) { pairMessage = it } },
-            )
-            pairMessage?.let { Note(it) }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Control desde la PC", color = c.ink, modifier = Modifier.weight(1f))
-                StatusBadge(ctlState.phase, if (ctlState.phase == Phase.STREAMING) "Conectado" else phaseLabel(ctlState.phase).replace("Transmitiendo", "Conectado"))
-            }
-            KeyButton(
-                text = if (remoteEnabled) "Desactivar control desde la PC" else "Activar control desde la PC",
-                style = if (remoteEnabled) KeyStyle.Danger else KeyStyle.Ghost,
-                enabled = hostOk,
-                onClick = { remoteEnabled = !remoteEnabled; save() },
-            )
-            Note("Deja que la PC inicie, detenga y cambie la cámara, el micrófono y el parlante. Para iniciar desde cero, la app tiene que estar abierta.")
-            Note(
-                if (found.isEmpty()) "Buscando PCs con Mic Relay abierto en este WiFi… Si no aparece, escribí la IP a mano."
-                else "PCs con Mic Relay abierto en este WiFi. Tocá una para usarla."
-            )
-        }
-
-        Panel("Perfiles") {
-            OptionGrid(
-                allProfiles.map { it.name to it.name },
-                selected = selectedProfile,
-                onSelect = { name -> allProfiles.firstOrNull { it.name == name }?.let(::applyProfile) },
-                enabled = !micActive && !camActive,
-                perRow = 2,
-            )
-            Note("Un perfil guarda el modo de audio, el micrófono y los ajustes de cámara. Tocalo para aplicarlo.")
-            FormRow("Nombre") {
-                MicField(profileName, { profileName = it.take(30) }, placeholder = "Mi perfil")
-            }
-            KeyButton(
-                text = "Guardar ajustes actuales como perfil",
-                style = KeyStyle.Ghost,
-                enabled = profileName.isNotBlank() && allProfiles.none { it.builtin && it.name == profileName.trim() },
-                onClick = {
-                    val name = profileName.trim()
-                    val p = Profile(name, audioMode, shownMic, front, shownHeight, shownFps, codec)
-                    userProfiles = userProfiles.filter { it.name != name } + p
-                    Profiles.saveUser(prefs, userProfiles)
-                    selectedProfile = name
-                    profileName = ""
-                },
-            )
-            if (userProfiles.any { it.name == selectedProfile }) {
-                KeyButton(
-                    text = "Eliminar «$selectedProfile»",
-                    style = KeyStyle.Danger,
-                    onClick = {
-                        userProfiles = userProfiles.filter { it.name != selectedProfile }
-                        Profiles.saveUser(prefs, userProfiles)
-                        selectedProfile = ""
-                    },
+                pairMessage?.let { Note(it) }
+                Note(
+                    if (found.isEmpty()) "Buscando PCs con Mic Relay abierto en este WiFi… o escribí la IP."
+                    else "Tocá la PC para usarla."
                 )
+                if (hostOk) LinkButton("Listo", { editingPc = false })
             }
         }
 
-        Panel("Micrófono", trailing = { StatusBadge(micState.phase, phaseLabel(micState.phase)) }) {
-            FormRow("Micrófono") {
+        // ---- Micrófono
+        ServiceCard(
+            title = "Micrófono", state = micState, active = micActive, canStart = canStartMic,
+            startLabel = "Iniciar micrófono", stopLabel = "Detener micrófono",
+            onStart = { requestThen(Manifest.permission.RECORD_AUDIO, micPermissions, ::startMic) },
+            onStop = { context.startService(Intent(context, StreamService::class.java).setAction(StreamService.ACTION_STOP)) },
+        ) {
+            FormRow("Entrada") {
                 ChoiceList(
                     listOf(MicDevices.AUTO to "Automático") + mics.map { it.key to it.label },
                     selected = shownMic,
@@ -463,25 +428,16 @@ private fun MainScreen() {
                     perRow = 2,
                 )
             }
-            Note("PCM: máxima calidad. Opus usa ~10 veces menos datos. UDP tiene menos demora pero tolera peor una red con pérdidas.")
-            FormRow("Puerto") {
-                MicField(micPort, { micPort = it.filter(Char::isDigit).take(5) }, enabled = !micActive,
-                    keyboardType = KeyboardType.Number, mono = true)
-            }
-            KeyButton(
-                text = if (micActive) "Detener micrófono" else "Iniciar micrófono",
-                style = if (micActive) KeyStyle.Danger else KeyStyle.Primary,
-                enabled = micActive || canStartMic,
-                onClick = {
-                    if (micActive) context.startService(
-                        Intent(context, StreamService::class.java).setAction(StreamService.ACTION_STOP)
-                    ) else requestThen(Manifest.permission.RECORD_AUDIO, micPermissions, ::startMic)
-                },
-            )
-            detailNote(micState)?.let { Note(it) }
+            Note("PCM: máxima calidad. Opus usa ~10 veces menos datos. UDP: menos demora, tolera peor las pérdidas.")
         }
 
-        Panel("Cámara", trailing = { StatusBadge(camState.phase, phaseLabel(camState.phase)) }) {
+        // ---- Cámara
+        ServiceCard(
+            title = "Cámara", state = camState, active = camActive, canStart = canStartCam,
+            startLabel = "Iniciar cámara", stopLabel = "Detener cámara",
+            onStart = { requestThen(Manifest.permission.CAMERA, camPermissions, ::startCam) },
+            onStop = { context.startService(Intent(context, VideoService::class.java).setAction(VideoService.ACTION_STOP)) },
+        ) {
             FormRow("Lente") {
                 Segmented(
                     listOf("back" to "Trasera", "front" to "Frontal"),
@@ -514,46 +470,51 @@ private fun MainScreen() {
                     enabled = !camActive,
                 )
             }
-            Note("H.264 usa mucho menos WiFi y batería. JPEG es el modo de compatibilidad.")
-            Note("Solo se ofrece lo que esta cámara soporta. Más resolución y fps usan más WiFi y más batería.")
-            FormRow("Puerto") {
-                MicField(camPort, { camPort = it.filter(Char::isDigit).take(5) }, enabled = !camActive,
-                    keyboardType = KeyboardType.Number, mono = true)
-            }
-            KeyButton(
-                text = if (camActive) "Detener cámara" else "Iniciar cámara",
-                style = if (camActive) KeyStyle.Danger else KeyStyle.Primary,
-                enabled = camActive || canStartCam,
-                onClick = {
-                    if (camActive) context.startService(
-                        Intent(context, VideoService::class.java).setAction(VideoService.ACTION_STOP)
-                    ) else requestThen(Manifest.permission.CAMERA, camPermissions, ::startCam)
-                },
-            )
-            detailNote(camState)?.let { Note(it) }
+            Note("Solo se ofrece lo que esta cámara soporta. H.264 usa mucho menos WiFi y batería; JPEG es el modo de compatibilidad.")
         }
 
-        Panel("Parlante", trailing = { StatusBadge(spkState.phase, phaseLabel(spkState.phase)) }) {
-            Note("Reproduce en este teléfono el audio de la PC. En la PC, Mic Relay tiene que estar abierto con «Enviar el audio de la PC al teléfono» activado.")
-            FormRow("Puerto") {
-                MicField(spkPort, { spkPort = it.filter(Char::isDigit).take(5) }, enabled = !spkActive,
-                    keyboardType = KeyboardType.Number, mono = true)
+        // ---- Parlante
+        ServiceCard(
+            title = "Parlante", state = spkState, active = spkActive, canStart = canStartSpk,
+            startLabel = "Iniciar parlante", stopLabel = "Detener parlante",
+            onStart = ::startSpk,
+            onStop = { context.startService(Intent(context, SpeakerService::class.java).setAction(SpeakerService.ACTION_STOP)) },
+            detailPrefix = "Reproduciendo el audio de la PC · ",
+        )
+
+        // ---- Todo lo demás, plegado
+        Collapsible("Ajustes avanzados", boxed = true) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Control desde la PC", color = c.ink, modifier = Modifier.weight(1f))
+                StatusBadge(
+                    ctlState.phase,
+                    if (ctlState.phase == Phase.STREAMING) "Conectado" else phaseLabel(ctlState.phase),
+                )
             }
             KeyButton(
-                text = if (spkActive) "Detener parlante" else "Iniciar parlante",
-                style = if (spkActive) KeyStyle.Danger else KeyStyle.Primary,
-                enabled = spkActive || canStartSpk,
-                onClick = {
-                    if (spkActive) context.startService(
-                        Intent(context, SpeakerService::class.java).setAction(SpeakerService.ACTION_STOP)
-                    ) else startSpk()
-                },
+                text = if (remoteEnabled) "Desactivar control desde la PC" else "Activar control desde la PC",
+                style = if (remoteEnabled) KeyStyle.Danger else KeyStyle.Ghost,
+                enabled = hostOk,
+                onClick = { remoteEnabled = !remoteEnabled; save() },
             )
-            detailNote(spkState)?.let { Note(it.replace("Enviando a", "Reproduciendo desde")) }
-        }
-
-        Panel("Sesiones largas") {
-            Note("Para que Android no corte la transmisión con la pantalla apagada, permití la excepción de batería.")
+            Note("Deja que la PC inicie, detenga y cambie la cámara, el micrófono y el parlante. Para iniciar desde cero, la app tiene que estar abierta.")
+            FormRow("Puerto micrófono") {
+                MicField(micPort, { micPort = it.filter(Char::isDigit).take(5) }, enabled = !busy,
+                    keyboardType = KeyboardType.Number, mono = true)
+            }
+            FormRow("Puerto cámara") {
+                MicField(camPort, { camPort = it.filter(Char::isDigit).take(5) }, enabled = !busy,
+                    keyboardType = KeyboardType.Number, mono = true)
+            }
+            FormRow("Puerto parlante") {
+                MicField(spkPort, { spkPort = it.filter(Char::isDigit).take(5) }, enabled = !busy,
+                    keyboardType = KeyboardType.Number, mono = true)
+            }
+            FormRow("Puerto control") {
+                MicField(ctlPort, { ctlPort = it.filter(Char::isDigit).take(5) }, enabled = !busy,
+                    keyboardType = KeyboardType.Number, mono = true)
+            }
+            Note("Para sesiones largas, permití la excepción de batería: así Android no corta la transmisión con la pantalla apagada.")
             KeyButton(
                 text = "Evitar que Android corte la transmisión",
                 style = KeyStyle.Ghost,
@@ -563,18 +524,44 @@ private fun MainScreen() {
     }
 }
 
+/** Tarjeta de un servicio: un botón grande y una línea de estado; los detalles van en «Opciones». */
+@Composable
+private fun ServiceCard(
+    title: String,
+    state: StreamState,
+    active: Boolean,
+    canStart: Boolean,
+    startLabel: String,
+    stopLabel: String,
+    onStart: () -> Unit,
+    onStop: () -> Unit,
+    detailPrefix: String = "",
+    options: (@Composable ColumnScope.() -> Unit)? = null,
+) {
+    Panel(title, trailing = { StatusBadge(state.phase, phaseLabel(state.phase)) }) {
+        statusLine(state, detailPrefix)?.let { Note(it) }
+        KeyButton(
+            text = if (active) stopLabel else startLabel,
+            style = if (active) KeyStyle.Danger else KeyStyle.Primary,
+            enabled = active || canStart,
+            onClick = { if (active) onStop() else onStart() },
+        )
+        if (options != null) Collapsible("Opciones", content = options)
+    }
+}
+
+private fun statusLine(state: StreamState, prefix: String = ""): String? = when (state.phase) {
+    Phase.IDLE -> null
+    Phase.CONNECTING -> "Conectando a ${state.detail}…"
+    Phase.STREAMING -> prefix + state.detail
+    Phase.RETRYING -> "${state.detail}. Reintentando…"
+}
+
 private fun phaseLabel(phase: Phase): String = when (phase) {
     Phase.IDLE -> "Detenido"
     Phase.CONNECTING -> "Conectando"
     Phase.STREAMING -> "Transmitiendo"
     Phase.RETRYING -> "Sin conexión"
-}
-
-private fun detailNote(state: StreamState): String? = when (state.phase) {
-    Phase.IDLE -> null
-    Phase.CONNECTING -> "Conectando a ${state.detail}…"
-    Phase.STREAMING -> "Enviando a ${state.detail}."
-    Phase.RETRYING -> "${state.detail}. Reintentando…"
 }
 
 private fun requestIgnoreBatteryOptimizations(context: Context) {
