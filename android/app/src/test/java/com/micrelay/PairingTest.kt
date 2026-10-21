@@ -40,4 +40,20 @@ class PairingTest {
         assertNull(parse(emptyMap()))
         assertNull(parse(mapOf("host" to "  ")))
     }
+
+    @Test
+    fun rejectsHostsOutsideTheLocalNetwork() {
+        assertNull(parse(mapOf("host" to "8.8.8.8")))
+        assertNull(parse(mapOf("host" to "evil.example.com")))
+        assertNull(parse(mapOf("host" to "192.168.0.300")))
+        assertNull(parse(mapOf("host" to "172.32.0.1")))
+        assertNull(parse(mapOf("host" to "192.168.00.1")))
+    }
+
+    @Test
+    fun acceptsPrivateRanges() {
+        listOf("10.1.2.3", "172.16.0.1", "172.31.255.254", "192.168.1.50", "127.0.0.1").forEach {
+            assertEquals(it, parse(mapOf("host" to it))?.host)
+        }
+    }
 }

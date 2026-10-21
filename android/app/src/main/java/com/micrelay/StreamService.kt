@@ -233,6 +233,9 @@ class StreamService : Service() {
                 }
             } catch (e: IOException) {
                 _state.value = StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName)
+            } catch (e: RuntimeException) {
+                // Un error del sistema de audio o del códec no debe cerrar la app: se reintenta
+                _state.value = StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName)
             }
             if (connected) backoffMs = 1_000L
             var waited = 0L
