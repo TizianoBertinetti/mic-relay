@@ -18,3 +18,10 @@ __pycache__/
 .idea/
 *.rar
 *.zip
+
+# Pruebas y herramientas
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.vscode/

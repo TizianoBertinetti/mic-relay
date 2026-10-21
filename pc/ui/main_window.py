@@ -40,10 +40,10 @@ from spk_core import SpeakerEngine
 from video_core import VideoEngine
 
 from . import ui_kit as ui
-from .qr_widget import QrWidget, pairing_uri
 from .control_page import ControlPage
-from .voice_page import VoicePage
+from .qr_widget import QrWidget, pairing_uri
 from .ui_theme import JP, app_icon, theme
+from .voice_page import VoicePage
 
 VBCABLE_URL = "https://vb-audio.com/Cable/"
 OBS_URL = "https://obsproject.com/download"
