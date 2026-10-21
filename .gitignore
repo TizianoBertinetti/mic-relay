@@ -19,6 +19,12 @@ __pycache__/
 *.rar
 *.zip
 
+# Basura que no se versiona (limpieza del 20/10/2026)
+*.hprof
+*.log
+_archive/
+.agents/
+backups/
 # Pruebas y herramientas
 .pytest_cache/
 .ruff_cache/
