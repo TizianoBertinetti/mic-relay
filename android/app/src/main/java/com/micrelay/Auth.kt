@@ -2,25 +2,36 @@ package com.micrelay
 
 import android.content.Context
 import java.io.DataInputStream
+import java.io.EOFException
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.Socket
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.Base64
+import javax.crypto.AEADBadTagException
+import javax.crypto.Cipher
 import javax.crypto.Mac
+import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Emparejamiento autenticado (ver pc/auth.py): la clave llega solo en el QR de la PC.
+ * Emparejamiento autenticado y cifrado (ver pc/auth.py): la clave llega solo en el QR de la PC.
  *
- * TCP: la PC manda "MRA1" + reto (16 bytes) y el teléfono responde HMAC-SHA256(clave, "micrelay|canal|" + reto).
- * UDP: cada datagrama termina con los primeros 16 bytes de HMAC-SHA256(clave, "micrelay|mic-udp|" + datagrama).
+ * TCP: la PC manda "MRA2" + reto (16 bytes); el teléfono responde HMAC-SHA256(clave, "micrelay|canal|" + reto)
+ * y su propio reto (16 bytes). Desde ahí todo va en registros AES-256-GCM ([SecureLink]).
+ * UDP: cada datagrama es nonce (12 bytes al azar) + AES-256-GCM con la clave de [udpKey].
  */
 object Auth {
     const val PREF_KEY = "pair_key"
     const val PREF_ID = "pair_id"
-    private const val MAGIC = "MRA1"
+    private const val MAGIC = "MRA2"
     private const val NONCE_SIZE = 16
-    const val UDP_TAG_SIZE = 16
+    const val UDP_NONCE_SIZE = 12
+    const val GCM_TAG_SIZE = 16
+    const val MAX_RECORD = 1 shl 20
+    private val random = SecureRandom()
 
     class NotPaired : IOException("Falta emparejar: escaneá el QR de la PC")
 
@@ -63,8 +74,16 @@ object Auth {
     fun response(key: ByteArray, channel: String, nonce: ByteArray): ByteArray =
         hmac(key, "micrelay|$channel|".toByteArray(), nonce)
 
-    /** Responde el reto de la PC. Va justo después de conectar, antes de cualquier otro byte. */
-    fun handshake(socket: Socket, channel: String, key: ByteArray) {
+    fun sessionKey(key: ByteArray, channel: String, sender: String, noncePc: ByteArray, noncePhone: ByteArray): ByteArray =
+        hmac(key, "micrelay|enc|$channel|$sender|".toByteArray(), noncePc, noncePhone)
+
+    fun udpKey(key: ByteArray): ByteArray = hmac(key, "micrelay|enc|mic-udp".toByteArray())
+
+    /**
+     * Responde el reto de la PC y devuelve la conexión cifrada. Va justo después de conectar, antes de
+     * cualquier otro byte: desde ahí se lee y se escribe solo por [SecureLink.input] y [SecureLink.output].
+     */
+    fun handshake(socket: Socket, channel: String, key: ByteArray): SecureLink {
         val head = ByteArray(MAGIC.length + NONCE_SIZE)
         val previous = socket.soTimeout
         socket.soTimeout = 5_000 // una PC vieja no manda el reto: no esperar para siempre
@@ -76,13 +95,118 @@ object Auth {
             socket.soTimeout = previous
         }
         if (String(head, 0, MAGIC.length, Charsets.US_ASCII) != MAGIC) {
-            throw IOException("La PC no pidió autenticación: actualizá Mic Relay en la PC")
+            throw IOException("La PC usa otra versión del emparejamiento: actualizá Mic Relay en la PC")
         }
+        val noncePc = head.copyOfRange(MAGIC.length, head.size)
+        val noncePhone = ByteArray(NONCE_SIZE).also { random.nextBytes(it) }
         val out = socket.getOutputStream()
-        out.write(response(key, channel, head.copyOfRange(MAGIC.length, head.size)))
+        out.write(response(key, channel, noncePc) + noncePhone)
         out.flush()
+        return SecureLink(
+            socket.getInputStream(), out,
+            sendKey = sessionKey(key, channel, "phone", noncePc, noncePhone),
+            recvKey = sessionKey(key, channel, "pc", noncePc, noncePhone),
+        )
     }
 
-    fun udpTag(key: ByteArray, packet: ByteArray, length: Int): ByteArray =
-        hmac(key, "micrelay|mic-udp|".toByteArray(), packet.copyOf(length)).copyOf(UDP_TAG_SIZE)
+    /** Cifra un datagrama del micrófono; [nonce] fijo solo en los tests. */
+    fun udpSeal(udpKey: ByteArray, packet: ByteArray, length: Int, nonce: ByteArray? = null): ByteArray {
+        val iv = nonce ?: ByteArray(UDP_NONCE_SIZE).also { random.nextBytes(it) }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(udpKey, "AES"), GCMParameterSpec(128, iv))
+        return iv + cipher.doFinal(packet, 0, length)
+    }
+}
+
+/**
+ * Registros AES-256-GCM sobre un socket: largo (4 bytes) + cifrado + etiqueta, con un contador por sentido
+ * como nonce. [output] junta lo escrito y lo manda como un registro en cada `flush()`; [input] entrega el
+ * texto descifrado. Un registro alterado o fuera de orden tira IOException y corta la conexión.
+ */
+class SecureLink(rawIn: InputStream, private val rawOut: OutputStream, sendKey: ByteArray, recvKey: ByteArray) {
+    private val sendSpec = SecretKeySpec(sendKey, "AES")
+    private val recvSpec = SecretKeySpec(recvKey, "AES")
+    private val sendCipher = Cipher.getInstance("AES/GCM/NoPadding")
+    private val recvCipher = Cipher.getInstance("AES/GCM/NoPadding")
+    private var sendCounter = 0L
+    private var recvCounter = 0L
+    private val raw = DataInputStream(rawIn)
+
+    private fun nonce(counter: Long) = ByteArray(12).also {
+        for (i in 0 until 8) it[4 + i] = (counter shr (56 - 8 * i)).toByte()
+    }
+
+    val output: OutputStream = object : OutputStream() {
+        private val buffer = java.io.ByteArrayOutputStream()
+
+        override fun write(b: Int) = synchronized(this) { buffer.write(b) }
+
+        override fun write(b: ByteArray, off: Int, len: Int) = synchronized(this) { buffer.write(b, off, len) }
+
+        override fun flush() = synchronized(this) {
+            if (buffer.size() > 0) {
+                val data = buffer.toByteArray()
+                buffer.reset()
+                var off = 0
+                while (off < data.size) {
+                    val len = minOf(Auth.MAX_RECORD, data.size - off)
+                    sendCipher.init(Cipher.ENCRYPT_MODE, sendSpec, GCMParameterSpec(128, nonce(sendCounter++)))
+                    val sealed = sendCipher.doFinal(data, off, len)
+                    rawOut.write(header(sealed.size) + sealed)
+                    off += len
+                }
+            }
+            rawOut.flush()
+        }
+
+        override fun close() = rawOut.close()
+    }
+
+    val input: InputStream = object : InputStream() {
+        private var plain = ByteArray(0)
+        private var pos = 0
+
+        /** False si la PC cerró justo entre registros. */
+        private fun fill(): Boolean {
+            while (pos >= plain.size) {
+                val length = try {
+                    raw.readInt()
+                } catch (e: EOFException) {
+                    return false
+                }
+                if (length < Auth.GCM_TAG_SIZE || length > Auth.MAX_RECORD + Auth.GCM_TAG_SIZE) {
+                    throw IOException("Registro cifrado inválido")
+                }
+                val sealed = ByteArray(length)
+                raw.readFully(sealed)
+                recvCipher.init(Cipher.DECRYPT_MODE, recvSpec, GCMParameterSpec(128, nonce(recvCounter++)))
+                plain = try {
+                    recvCipher.doFinal(sealed)
+                } catch (e: AEADBadTagException) {
+                    throw IOException("Registro cifrado alterado")
+                }
+                pos = 0
+            }
+            return true
+        }
+
+        override fun read(): Int = synchronized(this) {
+            if (!fill()) -1 else plain[pos++].toInt() and 0xFF
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int = synchronized(this) {
+            if (len == 0) return 0
+            if (!fill()) return -1
+            val n = minOf(len, plain.size - pos)
+            System.arraycopy(plain, pos, b, off, n)
+            pos += n
+            n
+        }
+
+        override fun available(): Int = synchronized(this) { plain.size - pos }
+
+        override fun close() = raw.close()
+    }
+
+    private fun header(n: Int) = byteArrayOf((n shr 24).toByte(), (n shr 16).toByte(), (n shr 8).toByte(), n.toByte())
 }

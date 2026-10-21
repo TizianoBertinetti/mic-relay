@@ -35,19 +35,18 @@ def paired():
     auth.set_key("")
 
 
-def phone_connect(port: int, channel: str) -> socket.socket:
-    """Conecta como el teléfono emparejado: responde el reto y deja el socket listo."""
+def phone_connect(port: int, channel: str):
+    """Conecta como el teléfono emparejado: responde el reto y devuelve la conexión cifrada."""
     import auth
 
     sock = socket.create_connection(("127.0.0.1", port), timeout=2)
-    auth.client_handshake(sock, channel, auth.decode_key(TEST_KEY))
-    return sock
+    return auth.client_handshake(sock, channel, auth.decode_key(TEST_KEY))
 
 
 def udp_packet(body: bytes) -> bytes:
     import auth
 
-    return body + auth.udp_tag(auth.decode_key(TEST_KEY), body)
+    return auth.udp_seal(body, auth.decode_key(TEST_KEY))
 
 
 @pytest.fixture

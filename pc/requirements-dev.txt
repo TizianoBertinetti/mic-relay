@@ -3,5 +3,6 @@
 numpy>=2.0
 av>=14
 sounddevice>=0.5
+cryptography>=42
 pytest>=8
 ruff>=0.6
