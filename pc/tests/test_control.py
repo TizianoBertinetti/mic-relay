@@ -57,7 +57,9 @@ def test_commands_reach_the_phone(server, phone):
     send(phone, {"evt": "hello"})
     assert wait_for(lambda: server.state == "connected")
     assert server.send({"cmd": "camera", "action": "set", "height": 1080, "front": True})
-    line = phone.makefile("rb").readline()
+    line = b""
+    while not line.endswith(b"\n"):               # la conexión es cifrada: se lee con recv
+        line += phone.recv(1)
     assert json.loads(line) == {"cmd": "camera", "action": "set", "height": 1080, "front": True}
 
 

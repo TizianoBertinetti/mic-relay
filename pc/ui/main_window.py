@@ -360,7 +360,7 @@ class MainWindow(QMainWindow):
         address.add(ui.inline(self.qr))
         address.add(ui.note("Escaneá el QR una vez desde la app («Escanear QR de la PC») o con la cámara del teléfono. "
                             "Lleva la clave de emparejamiento: sin ella la PC rechaza la conexión."))
-        address.add(ui.note("Las dos tienen que estar en la misma red WiFi. El audio y el video viajan sin cifrar."))
+        address.add(ui.note("Las dos tienen que estar en la misma red WiFi. El audio y el video viajan cifrados."))
 
         self.meter = MeterBar()
         self.chk_mute = QCheckBox("Silenciar el micrófono")
