@@ -62,7 +62,6 @@ micrófono y una cámara más, que Discord, OBS, Zoom, Meet o cualquier juego pu
   (ver `pc/auth.py`). Después todo viaja cifrado con AES-256-GCM (claves por sesión y por sentido); el UDP del micrófono también.
 - **Control remoto:** desde la PC se inicia/detiene la cámara, el micrófono y el parlante del teléfono y se
   cambia lente, resolución, fps, códec y modo de audio.
-- **Perfiles** en la app («Directo 1080p», «Calidad máxima 4K», «Solo voz eficiente», «Mínima demora» y propios).
 - Reconexión automática, servicio en primer plano para sesiones largas, bandeja del sistema e inicio con Windows.
 
 **Interfaz**
@@ -226,8 +225,8 @@ teléfono, reemplazando solo la salida de audio:
 | `test_settings.py` | Configuración persistente: valores por defecto, ida y vuelta, archivos viejos o dañados |
 | `test_discovery.py` | Anuncio UDP y direcciones de difusión |
 
-En Android se prueban el parseo del enlace de emparejamiento, la elección de resolución/fps de la cámara y los
-perfiles incluidos. La [CI](.github/workflows/ci.yml) corre todo en cada *push* y *pull request*.
+En Android se prueban el parseo del enlace de emparejamiento, la autenticación y la elección de
+resolución/fps de la cámara. La [CI](.github/workflows/ci.yml) corre todo en cada *push* y *pull request*.
 
 ## Estructura del proyecto
 
@@ -243,7 +242,7 @@ mic-relay/
 │       │   ├── ControlService.kt   control remoto desde la PC
 │       │   ├── Discovery.kt        PCs encontradas en la red
 │       │   ├── Pairing.kt          QR / enlace micrelay://pair
-│       │   └── Profiles.kt, CameraCaps.kt, MicDevices.kt
+│       │   └── Auth.kt, CameraCaps.kt, MicDevices.kt
 │       └── test/                   pruebas unitarias (JUnit)
 ├── pc/                         App de escritorio (Python, PySide6)
 │   ├── mic_hub.pyw                 punto de entrada con interfaz

@@ -28,7 +28,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -290,6 +293,56 @@ fun Seal(modifier: Modifier = Modifier) {
                 "M",
                 color = c.onShu,
                 style = TextStyle(fontSize = 20.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Serif),
+            )
+        }
+    }
+}
+
+/** Texto tocable, sin recuadro (acciones secundarias: «Cambiar», «Listo»). */
+@Composable
+fun LinkButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true) {
+    Text(
+        text,
+        color = Mic.colors.ai,
+        modifier = modifier.alpha(if (enabled) 1f else 0.4f)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 10.dp),
+        style = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+    )
+}
+
+/** Sección plegable: oculta los detalles hasta que se los pide. `boxed` la dibuja como un panel. */
+@Composable
+fun Collapsible(
+    title: String,
+    modifier: Modifier = Modifier,
+    boxed: Boolean = false,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    var open by rememberSaveable(title) { mutableStateOf(false) }
+    val c = Mic.colors
+    val pad = if (boxed) 14.dp else 0.dp
+    val outer = if (boxed) modifier.fillMaxWidth().background(c.panel, Square).border(1.dp, c.line, Square)
+    else modifier.fillMaxWidth()
+    Column(outer) {
+        Row(
+            Modifier.fillMaxWidth().clickable(role = Role.Button) { open = !open }
+                .defaultMinSize(minHeight = 46.dp).padding(horizontal = pad),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(if (open) "▾" else "▸", color = c.ink3, style = TextStyle(fontSize = 14.sp))
+            Spacer(Modifier.width(10.dp))
+            Text(
+                title,
+                color = if (boxed) c.ink else c.ink2,
+                style = TextStyle(fontSize = 14.sp, fontWeight = if (boxed) FontWeight.SemiBold else FontWeight.Medium),
+            )
+        }
+        if (open) {
+            Column(
+                Modifier.padding(start = pad, end = pad, bottom = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                content = content,
             )
         }
     }
