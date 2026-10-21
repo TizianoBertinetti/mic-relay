@@ -1,0 +1,7 @@
+# Dependencias para correr las pruebas y el lint (también en Linux/CI).
+# PySide6, pyvirtualcam y PyAudioWPatch no hacen falta: las pruebas cubren los motores sin interfaz.
+numpy>=2.0
+av>=14
+sounddevice>=0.5
+pytest>=8
+ruff>=0.6
