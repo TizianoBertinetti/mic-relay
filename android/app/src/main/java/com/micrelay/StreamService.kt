@@ -1,5 +1,6 @@
 package com.micrelay
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -257,6 +259,10 @@ class StreamService : Service() {
 
     /** Captura del micrófono en bloques de 20 ms; `send` recibe PCM crudo o, en modo Opus, un paquete Opus. */
     private fun capture(label: String, mode: Int, send: (ByteArray, Int) -> Unit) {
+        // El permiso se puede revocar desde Ajustes con el servicio andando: se reintenta en vez de cerrar la app
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            throw IOException("Falta el permiso del micrófono")
+        }
         val frameBytes = SAMPLE_RATE * FRAME_MS / 1000 * 2
         val minBuffer = AudioRecord.getMinBufferSize(
             SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
