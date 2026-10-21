@@ -8,7 +8,7 @@ import struct
 import av
 import numpy as np
 import pytest
-from conftest import wait_for
+from conftest import phone_connect, udp_packet, wait_for
 
 import mic_core
 from mic_core import HEADER, Engine, OutputDevice
@@ -47,7 +47,7 @@ def engine(monkeypatch, events, free_port):
 
 
 def connect(port: int) -> socket.socket:
-    return socket.create_connection(("127.0.0.1", port), timeout=2)
+    return phone_connect(port, "mic")
 
 
 def playback() -> FakePlayback | None:
@@ -136,9 +136,10 @@ def test_receives_opus_over_udp_and_counts_losses(engine):
     packets = opus_packets(6)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         for seq in (0, 1, 4, 5):  # faltan el 2 y el 3
-            udp.sendto(b"MU" + struct.pack(">H", seq) + packets[seq], ("127.0.0.1", engine.port))
-        udp.sendto(b"MU" + struct.pack(">H", 1) + packets[1], ("127.0.0.1", engine.port))  # repetido
+            udp.sendto(udp_packet(b"MU" + struct.pack(">H", seq) + packets[seq]), ("127.0.0.1", engine.port))
+        udp.sendto(udp_packet(b"MU" + struct.pack(">H", 1) + packets[1]), ("127.0.0.1", engine.port))  # repetido
         udp.sendto(b"basura", ("127.0.0.1", engine.port))
+        udp.sendto(b"MU" + struct.pack(">H", 9) + packets[0], ("127.0.0.1", engine.port))  # sin etiqueta
         assert wait_for(lambda: engine.lost == 2)
     assert engine.state == "connected"
     assert engine.mode_name == "Opus · UDP"

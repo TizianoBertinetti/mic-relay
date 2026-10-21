@@ -11,13 +11,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 object Pairing {
     val requests = MutableStateFlow<FoundPc?>(null)
 
-    /** micrelay://pair?host=...&mic=...&cam=...&spk=...&ctl=...&name=... */
+    /** micrelay://pair?host=...&mic=...&cam=...&spk=...&ctl=...&name=...&key=... (sin clave no se acepta) */
     fun parse(uri: Uri?): FoundPc? = uri?.let { parse(it.scheme, it.host, it::getQueryParameter) }
 
     /** Igual que [parse] pero sin depender de `android.net.Uri` (se puede probar en la JVM). */
     internal fun parse(scheme: String?, authority: String?, query: (String) -> String?): FoundPc? {
         if (scheme != "micrelay" || authority != "pair") return null
         val host = query("host")?.trim()?.takeIf { isPrivateIpv4(it) } ?: return null
+        val key = query("key")?.trim()?.takeIf { Auth.decodeKey(it) != null } ?: return null
         fun port(name: String, default: Int) = query(name)?.toIntOrNull()?.takeIf { it in 1..65535 } ?: default
         return FoundPc(
             name = query("name") ?: host,
@@ -26,6 +27,8 @@ object Pairing {
             cam = port("cam", 5006),
             spk = port("spk", 5008),
             ctl = port("ctl", 5009),
+            id = Auth.fingerprint(key),
+            key = key,
         )
     }
 

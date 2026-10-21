@@ -546,6 +546,7 @@ class VideoService : LifecycleService() {
                     sendBufferSize = 256 * 1024
                     connect(InetSocketAddress(host, port), 4_000)
                 }
+                Auth.handshake(socket, "cam", Auth.key(this))
                 val out = socket.getOutputStream()
                 val s = Sink(socket, out)
                 if (codec == CODEC_JPEG) s.needKey = false

@@ -10,9 +10,13 @@ from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 
-def pairing_uri(host: str, name: str, mic: int, cam: int, spk: int, ctl: int) -> str:
-    """micrelay://pair?host=...&mic=...: lo entiende la app (escáner interno o la cámara del teléfono)."""
-    return "micrelay://pair?" + urlencode({"host": host, "name": name, "mic": mic, "cam": cam, "spk": spk, "ctl": ctl})
+def pairing_uri(host: str, name: str, mic: int, cam: int, spk: int, ctl: int, key: str) -> str:
+    """micrelay://pair?host=...&key=...: lo entiende la app (escáner interno o la cámara del teléfono).
+
+    Lleva la clave de emparejamiento: el QR es lo único que hay que mantener a la vista solo de uno.
+    """
+    return "micrelay://pair?" + urlencode({"host": host, "name": name, "mic": mic, "cam": cam, "spk": spk,
+                                           "ctl": ctl, "key": key})
 
 
 class QrWidget(QWidget):

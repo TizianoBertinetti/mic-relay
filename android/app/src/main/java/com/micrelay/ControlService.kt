@@ -134,6 +134,7 @@ class ControlService : Service() {
                     socket.tcpNoDelay = true
                     socket.keepAlive = true
                     socket.connect(InetSocketAddress(host, port), 4_000)
+                    Auth.handshake(socket, "ctl", Auth.key(this))
                     connected = true
                     _state.value = StreamState(Phase.STREAMING, "$host:$port")
                     session(socket)
