@@ -396,7 +396,7 @@ private fun MainScreen() {
                 )
                 pairMessage?.let { Note(it) }
                 Note(
-                    if (found.isEmpty()) "Buscando PCs con Mic Relay abierto en este WiFi… o escribí la IP."
+                    if (found.isEmpty()) "Buscando PCs con Mic Relay abierto en este WiFi… o escaneá el QR."
                     else "Tocá la PC para usarla."
                 )
                 if (hostOk) LinkButton("Listo", { editingPc = false })
