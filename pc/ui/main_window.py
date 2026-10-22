@@ -398,7 +398,7 @@ class MainWindow(QMainWindow):
         ])
         sheet.heading("En el celular")
         sheet.steps([
-            "Abrí la app Mic Relay y escribí la IP de la pestaña **Receptor**.",
+            "Abrí la app Mic Relay y escaneá el QR de la pestaña **Receptor**.",
             "Tocá **Iniciar micrófono** y/o **Iniciar cámara**: cada uno funciona por separado. Aparece una notificación fija mientras transmite.",
             "Para sesiones largas, tocá «Evitar que Android corte la transmisión» y permití la excepción de batería.",
         ])
