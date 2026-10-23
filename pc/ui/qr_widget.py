@@ -36,11 +36,13 @@ class QrWidget(QWidget):
         n = len(self._matrix)
         if not n:
             return
-        margin = 10
-        cell = (self.width() - 2 * margin) / n
+        quiet_modules = 4
+        cell = min(self.width(), self.height()) / (n + 2 * quiet_modules)
+        offset_x = (self.width() - n * cell) / 2
+        offset_y = (self.height() - n * cell) / 2
         p.setPen(Qt.NoPen)
         p.setBrush(QColor("black"))
         for y, row in enumerate(self._matrix):
             for x, bit in enumerate(row):
                 if bit:
-                    p.drawRect(QRectF(margin + x * cell, margin + y * cell, cell + 0.6, cell + 0.6))
+                    p.drawRect(QRectF(offset_x + x * cell, offset_y + y * cell, cell + 0.6, cell + 0.6))

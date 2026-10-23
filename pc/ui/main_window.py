@@ -7,8 +7,8 @@ import socket
 import threading
 import time
 
-from PySide6.QtCore import QObject, QRectF, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QDesktopServices, QPainter, QPixmap
+from PySide6.QtCore import QObject, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -44,7 +44,7 @@ from video_core import VideoEngine
 from . import ui_kit as ui
 from .control_page import ControlPage
 from .qr_widget import QrWidget, pairing_uri
-from .ui_theme import app_icon, theme
+from .ui_theme import PALETTES, app_icon, paint_seal, theme
 from .voice_page import VoicePage
 
 VBCABLE_URL = "https://vb-audio.com/Cable/"
@@ -52,6 +52,24 @@ OBS_URL = "https://obsproject.com/download"
 
 LIGHT = {"stopped": "idle", "listening": "warn", "connected": "ok"}
 LOG_MARK = {"ok": ui.MARK_OK, "warn": ui.MARK_WARN, "error": ui.MARK_ERROR, "idle": "-"}
+
+
+class StatusItem(ui.StatusBadge):
+    """Elemento de la barra de estado: luz + prefijo y estado en texto."""
+
+    def __init__(self, prefix: str, status: str = "", state: str = "idle", parent=None):
+        self._prefix = prefix
+        self._status = status
+        super().__init__(text=status, state=state, plain=True,
+                         label=f"{prefix}: {status}" if status else prefix, parent=parent)
+
+    def _sync_tooltip(self):
+        self.setToolTip(self._text or self._label)
+
+    def set_status(self, state: str, status: str, tooltip: str | None = None):
+        self._status = status
+        self._label = f"{self._prefix}: {status}" if status else self._prefix
+        self.set_state(state, tooltip if tooltip is not None else status)
 
 
 class Bridge(QObject):
@@ -302,9 +320,9 @@ class MainWindow(QMainWindow):
         hl = QHBoxLayout(holder)
         hl.setContentsMargins(12, 0, 0, 0)
         hl.setSpacing(18)
-        self.sb_receiver = ui.StatusBadge("Detenido", "idle", plain=True, label="Receptor")
-        self.sb_cable = ui.StatusBadge("", "idle", plain=True, label="Cable virtual")
-        self.sb_vcam = ui.StatusBadge("", "idle", plain=True, label="Cámara virtual")
+        self.sb_receiver = StatusItem("Receptor", "detenido", "idle")
+        self.sb_cable = StatusItem("Cable virtual", "no detectado", "idle")
+        self.sb_vcam = StatusItem("Cámara virtual", "desactivada", "idle")
         hl.addWidget(self.sb_receiver)
         hl.addWidget(self.sb_cable)
         hl.addWidget(self.sb_vcam)
@@ -317,11 +335,36 @@ class MainWindow(QMainWindow):
         self._msg_timer.setSingleShot(True)
         self._msg_timer.timeout.connect(lambda: self.sb_message.setText(""))
 
+    @staticmethod
+    def _make_tray_icon(connected: bool) -> QIcon:
+        icon = QIcon()
+        t = PALETTES["light"]
+        for size in (16, 20, 24, 32, 40, 48, 64):
+            pix = QPixmap(size, size)
+            pix.fill(Qt.transparent)
+            p = QPainter(pix)
+            p.setRenderHint(QPainter.Antialiasing, True)
+            paint_seal(p, QRectF(0, 0, size, size), QColor(t["shu"]), QColor(t["on_shu"]))
+            if connected:
+                dot_radius = max(2.5, size * 0.22)
+                cx = size - dot_radius - max(1.0, size * 0.05)
+                cy = size - dot_radius - max(1.0, size * 0.05)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(t["paper"]))   # borde claro para que el punto se vea sobre el sello
+                p.drawEllipse(QPointF(cx, cy), dot_radius + 1.2, dot_radius + 1.2)
+                p.setBrush(theme.state_color("ok", "dot"))
+                p.drawEllipse(QPointF(cx, cy), dot_radius, dot_radius)
+            p.end()
+            icon.addPixmap(pix)
+        return icon
+
     def _build_tray(self):
         self.tray: QSystemTrayIcon | None = None
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
-        self.tray = QSystemTrayIcon(app_icon(), self)
+        self._tray_icon_idle = app_icon()
+        self._tray_icon_connected = self._make_tray_icon(connected=True)
+        self.tray = QSystemTrayIcon(self._tray_icon_idle, self)
         self.tray.setToolTip("Mic Relay")
         menu = QMenu()
         show = QAction("Mostrar ventana", menu)
@@ -346,14 +389,17 @@ class MainWindow(QMainWindow):
 
         self.btn_toggle = ui.button("Iniciar receptor", variant="primary", on_click=self.toggle_receiver)
         self.btn_toggle.setMinimumWidth(170)
+        self.lbl_paired = ui.label("", "fieldLabel")
+        self.lbl_paired.hide()
         self.lbl_phone = ui.status_text("idle", "El receptor está detenido.")
         receiver = ui.Panel("Receptor")
         receiver.add(ui.inline(self.btn_toggle, stretch_end=True))
+        receiver.add(self.lbl_paired)
         receiver.add(self.lbl_phone)
 
         self.ip_box = QVBoxLayout()
         self.ip_box.setSpacing(6)
-        self.lbl_port = ui.label("", "fieldLabel")
+        self.lbl_port = ui.label("", "fieldLabel", wrap=True)
         refresh = ui.button("Actualizar", variant="ghost", size="small", on_click=self.refresh_ips)
         new_key = ui.button("Clave nueva", variant="ghost", size="small", on_click=self._new_pair_key)
         new_key.setToolTip("Desempareja todos los teléfonos: hay que volver a escanear el QR")
@@ -423,10 +469,13 @@ class MainWindow(QMainWindow):
         body, lay = ui.page_body()
 
         self.combo_device = QComboBox()
+        # Crece con la ventana pero no impone su texto entero como ancho mínimo (el nombre completo va en el tooltip)
         self.combo_device.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.combo_device.setMinimumContentsLength(24)
-        self.combo_device.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.combo_device.setMinimumContentsLength(20)
+        self.combo_device.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.combo_device.activated.connect(self._device_changed)
+        self.combo_device.currentIndexChanged.connect(
+            lambda _i: self.combo_device.setToolTip(self.combo_device.currentText()))
         refresh = ui.button("Actualizar lista", variant="ghost", size="small", on_click=self.refresh_devices)
         self.cable_badge = ui.StatusBadge("", "idle")
         self.btn_tone = ui.button("Probar tono", on_click=self.play_tone,
@@ -458,12 +507,13 @@ class MainWindow(QMainWindow):
         latency.add(form2)
 
         install = ui.button("Abrir página de VB-Cable", on_click=lambda: QDesktopServices.openUrl(QUrl(VBCABLE_URL)))
-        help_panel = ui.Panel("¿No tenés cable virtual?")
-        help_panel.add(ui.label("Windows necesita un driver de audio virtual para mostrar un micrófono nuevo. "
-                                "VB-Cable es gratuito y se instala una sola vez.", wrap=True))
-        help_panel.add(ui.inline(install))
+        self.panel_no_cable = ui.Panel("¿No tenés cable virtual?")
+        self.panel_no_cable.add(ui.label("Windows necesita un driver de audio virtual para mostrar un micrófono nuevo. "
+                                         "VB-Cable es gratuito y se instala una sola vez.", wrap=True))
+        self.panel_no_cable.add(ui.inline(install))
 
-        lay.addLayout(ui.columns([output, latency], [help_panel], stretches=[3, 2]))
+        # Una sola columna: la ayuda de VB-Cable solo aparece (arriba) si no se lo detectó
+        lay.addLayout(ui.columns([self.panel_no_cable, output, latency]))
         lay.addStretch(1)
         return body
 
@@ -488,7 +538,7 @@ class MainWindow(QMainWindow):
         self.seg_fps.changed.connect(self._cam_fps_changed)
         form = ui.FormGrid()
         form.add_row("Girar", self.seg_rotation, hint="Se suma al giro automático según cómo sostengas el celular.")
-        form.add_row("Salida", self.seg_out, hint="Tamaño de la webcam virtual. Se aplica al reactivarla.")
+        form.add_row("Salida", self.seg_out, hint="Tamaño de la webcam virtual. Se aplica la próxima vez que el teléfono inicie la cámara.")
         form.add_row("Cuadros/s", self.seg_fps, hint="Poné 60 si el celular manda 60 fps; con 30 se descarta la mitad.")
         form.add_full(self.chk_mirror)
         image = ui.Panel("Imagen")
@@ -569,21 +619,24 @@ class MainWindow(QMainWindow):
         self.chk_spk.setEnabled(ok)
         self.chk_spk.toggled.connect(self._spk_toggled)
         self.combo_spk = QComboBox()
+        # Crece con la ventana pero no impone su texto entero como ancho mínimo (el nombre completo va en el tooltip)
         self.combo_spk.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.combo_spk.setMinimumContentsLength(24)
-        self.combo_spk.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.combo_spk.setMinimumContentsLength(20)
+        self.combo_spk.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.combo_spk.activated.connect(self._spk_source_changed)
+        self.combo_spk.currentIndexChanged.connect(
+            lambda _i: self.combo_spk.setToolTip(self.combo_spk.currentText()))
         refresh = ui.button("Actualizar lista", variant="ghost", size="small", on_click=self.refresh_spk_sources)
         self.spk_badge = ui.StatusBadge("Detenido", "idle")
         self.spk_meter = MeterBar()
         self.lbl_spk_info = ui.label("Sin conexión", "fieldLabel")
 
         form = ui.FormGrid()
+        form.add_full(self.chk_spk)
         form.add_row("Origen", self.combo_spk)
         form.add_row("Estado", self.spk_badge)
         form.add_row("Nivel", self.spk_meter)
         form.add_row("Enlace", self.lbl_spk_info)
-        form.add_full(self.chk_spk)
         panel = ui.Panel("Teléfono como parlante", actions=[refresh])
         panel.add(form)
         if not ok:
@@ -606,15 +659,24 @@ class MainWindow(QMainWindow):
             self.combo_spk.addItem(name, name)
         idx = self.combo_spk.findData(self.settings.speaker_source)
         self.combo_spk.setCurrentIndex(max(idx, 0))
+        for i in range(self.combo_spk.count()):
+            self.combo_spk.setItemData(i, self.combo_spk.itemText(i), Qt.ToolTipRole)
+        self.combo_spk.setToolTip(self.combo_spk.currentText())
 
     def _build_log(self) -> QWidget:
         body, lay = ui.page_body(scroll=False)
         self.log = ui.log_list()
+        copy_btn = ui.button("Copiar", variant="ghost", size="small", on_click=self._copy_log)
         clear = ui.button("Limpiar", variant="ghost", size="small", on_click=lambda: self.log.clear())
-        panel = ui.Panel("Eventos", actions=[clear], grow=True)
+        panel = ui.Panel("Eventos", actions=[copy_btn, clear], grow=True)
         panel.add(self.log, 1)
         lay.addWidget(panel, 1)
         return body
+
+    def _copy_log(self):
+        lines = [self.log.item(i).text() for i in range(self.log.count())]
+        QApplication.clipboard().setText("\n".join(lines))
+        self.message("ok", "Registro copiado al portapapeles")
 
     def _build_settings(self) -> QWidget:
         body, lay = ui.page_body()
@@ -638,6 +700,14 @@ class MainWindow(QMainWindow):
         self.spin_spk_port.setRange(1024, 65535)
         self.spin_spk_port.setValue(self.settings.speaker_port)
         self.spin_spk_port.editingFinished.connect(self._port_changed)
+        self.spin_ctl_port = QSpinBox()
+        self.spin_ctl_port.setRange(1024, 65535)
+        self.spin_ctl_port.setValue(self.settings.control_port)
+        self.spin_ctl_port.editingFinished.connect(self._port_changed)
+        self.spin_obs_port = QSpinBox()
+        self.spin_obs_port.setRange(1024, 65535)
+        self.spin_obs_port.setValue(self.settings.obs_link_port)
+        self.spin_obs_port.editingFinished.connect(self._port_changed)
         self.chk_auto = QCheckBox("Empezar a escuchar al abrir la aplicación")
         self.chk_auto.setChecked(self.settings.auto_listen)
         self.chk_auto.toggled.connect(lambda v: self._set("auto_listen", v))
@@ -651,6 +721,8 @@ class MainWindow(QMainWindow):
         form2.add_row("Puerto del micrófono", self.spin_port, hint="El mismo que en la app del celular. Por defecto 5005.")
         form2.add_row("Puerto de la cámara", self.spin_cam_port, hint="Por defecto 5006.")
         form2.add_row("Puerto del parlante", self.spin_spk_port, hint="Por defecto 5008.")
+        form2.add_row("Puerto de control", self.spin_ctl_port, hint="Por defecto 5009.")
+        form2.add_row("Puerto enlace OBS", self.spin_obs_port, hint="Por defecto 5007.")
         self.chk_discovery = QCheckBox("Permitir que el celular encuentre esta PC en la red")
         self.chk_discovery.setChecked(self.settings.discovery_enabled)
         self.chk_discovery.toggled.connect(self._discovery_toggled)
@@ -703,12 +775,12 @@ class MainWindow(QMainWindow):
                 self.engine.start(self.settings.port, device)
             except OSError as exc:
                 self._mic_error = self._port_error("micrófono", self.settings.port, exc)
-                self.add_log("error", self._mic_error)
+                self.add_log("error", f"Micrófono: no se pudo abrir el puerto {self.settings.port} ({exc})")
         try:
             self.video.start(self.settings.cam_port)
         except OSError as exc:
             self._cam_error = self._port_error("cámara", self.settings.cam_port, exc)
-            self.add_log("error", self._cam_error)
+            self.add_log("error", f"Cámara: no se pudo abrir el puerto {self.settings.cam_port} ({exc})")
         if self.settings.speaker_enabled:
             self._start_speaker()
         if self._mic_error and self._cam_error:
@@ -722,7 +794,7 @@ class MainWindow(QMainWindow):
             self.speaker.start(self.settings.speaker_port)
         except OSError as exc:
             self._spk_error = self._port_error("parlante", self.settings.speaker_port, exc)
-            self.add_log("error", self._spk_error)
+            self.add_log("error", f"Parlante: no se pudo abrir el puerto {self.settings.speaker_port} ({exc})")
 
     def _spk_toggled(self, enabled: bool):
         self._set("speaker_enabled", enabled)
@@ -747,7 +819,7 @@ class MainWindow(QMainWindow):
     def _port_error(what: str, port: int, exc: OSError) -> str:
         busy = getattr(exc, "winerror", None) in (10013, 10048) or getattr(exc, "errno", None) == 98
         return (f"El puerto {port} ({what}) está ocupado por otro programa. Cambialo en Ajustes."
-                if busy else f"No se pudo abrir el puerto {port} ({what}): {exc}")
+                if busy else f"El puerto {port} ({what}) no se pudo abrir. Cambialo en Ajustes.")
 
     def restart_if_running(self):
         if self.running:
@@ -773,8 +845,10 @@ class MainWindow(QMainWindow):
             self.add_log(data["level"], data["text"])
         elif kind == "cstate":
             self.control_page.on_connection(data["state"])
+            self._refresh_state()
         elif kind == "chello":
             self.control_page.on_hello(data["data"])
+            self._refresh_state()
         elif kind == "cphone_state":
             self.control_page.on_phone_state(data["data"])
         elif kind == "cresult":
@@ -789,7 +863,8 @@ class MainWindow(QMainWindow):
         elif kind == "tone_done":
             self.btn_tone.setEnabled(True)
             if data.get("error"):
-                self.message("error", f"No se pudo reproducir: {data['error']}")
+                self.add_log("error", f"Prueba de audio: no se pudo reproducir el tono ({data['error']})")
+                self.message("error", "No se pudo reproducir el tono de prueba. Verificá la salida elegida.")
 
     def _refresh_state(self):
         mic, cam, spk = self.engine.state, self.video.state, self.speaker.state
@@ -799,7 +874,8 @@ class MainWindow(QMainWindow):
         text = names[state]
         light = LIGHT[state]
         self.header_badge.set_state(light, text)
-        self.sb_receiver.set_state(light, text)
+        sb_texts = {"stopped": "detenido", "listening": "escuchando", "connected": "conectado"}
+        self.sb_receiver.set_status(light, sb_texts[state], text)
         self.spk_badge.set_state(LIGHT[spk], names[spk])
 
         running = state != "stopped"
@@ -824,14 +900,31 @@ class MainWindow(QMainWindow):
         else:
             ui.set_status_text(self.lbl_phone, "idle", "El receptor está detenido.")
 
-        peers = [p for p in (self._mic_peer, self._cam_peer, self._spk_peer) if p]
-        self.lbl_side_phone.setText("Teléfono conectado" if peers else "Sin teléfono")
+        peers = [p for p in (self._mic_peer, self._cam_peer, self._spk_peer, self.control.peer) if p]
+        phone_name = self.control.hello.get("name", "").strip() if getattr(self, "control", None) else ""
+        if phone_name:
+            paired_ident = phone_name
+        elif peers:
+            paired_ident = peers[0].split(":")[0]
+        else:
+            paired_ident = ""
+
+        if hasattr(self, "lbl_paired"):
+            if paired_ident:
+                self.lbl_paired.setText(f"Emparejado con {paired_ident}")
+                self.lbl_paired.show()
+            else:
+                self.lbl_paired.setText("")
+                self.lbl_paired.hide()
+
+        self.lbl_side_phone.setText(paired_ident if paired_ident else ("Teléfono conectado" if peers else "Sin teléfono"))
         self.lbl_side_addr.setText(peers[0] if peers else
                                    (f"Escuchando · puertos {self.settings.port}, {self.settings.cam_port} y {self.settings.speaker_port}"
                                     if running else ""))
         if self.tray is not None:
             self.tray_toggle.setText("Detener receptor" if running else "Iniciar receptor")
             self.tray.setToolTip(f"Mic Relay — {text}")
+            self.tray.setIcon(self._tray_icon_connected if state == "connected" else self._tray_icon_idle)
 
     def _tick(self):
         peak = self.engine.take_level()
@@ -892,12 +985,17 @@ class MainWindow(QMainWindow):
             self.combo_device.addItem(f"{self.settings.device.split('|')[0]} (no disponible)", self.settings.device)
             idx = self.combo_device.count() - 1
         self.combo_device.setCurrentIndex(max(idx, 0))
+        for i in range(self.combo_device.count()):
+            self.combo_device.setItemData(i, self.combo_device.itemText(i), Qt.ToolTipRole)
+        self.combo_device.setToolTip(self.combo_device.currentText())
+        if hasattr(self, "panel_no_cable"):
+            self.panel_no_cable.setVisible(cable is None)
         if cable:
             self.cable_badge.set_state("ok", "VB-Cable detectado")
-            self.sb_cable.set_state("ok", "VB-Cable detectado")
+            self.sb_cable.set_status("ok", "detectado", "VB-Cable detectado")
         else:
             self.cable_badge.set_state("warn", "VB-Cable no detectado")
-            self.sb_cable.set_state("warn", "VB-Cable no detectado")
+            self.sb_cable.set_status("warn", "no detectado", "VB-Cable no detectado")
 
     def _device_changed(self, _index: int):
         self._set("device", self.combo_device.currentData() or "")
@@ -976,16 +1074,16 @@ class MainWindow(QMainWindow):
         available, reason = video_core.vcam_available()
         if self.video.vcam_running:
             self.vcam_badge.set_state("ok", "Cámara virtual activa")
-            self.sb_vcam.set_state("ok", "Cámara virtual activa")
+            self.sb_vcam.set_status("ok", "activa", "Cámara virtual activa")
         elif error:
             self.vcam_badge.set_state("error", error[:70])
-            self.sb_vcam.set_state("error", error)
+            self.sb_vcam.set_status("error", "error", error)
         elif available:
             self.vcam_badge.set_state("idle", "Disponible, desactivada")
-            self.sb_vcam.set_state("idle", "Disponible, desactivada")
+            self.sb_vcam.set_status("idle", "desactivada", "Disponible, desactivada")
         else:
             self.vcam_badge.set_state("warn", reason[:70])
-            self.sb_vcam.set_state("warn", reason)
+            self.sb_vcam.set_status("warn", "no disponible", reason)
 
     # ------------------------------------------------------------------ red
     def refresh_ips(self):
@@ -1005,8 +1103,8 @@ class MainWindow(QMainWindow):
         self.qr.set_text(pairing_uri(mic_core.primary_ip(), socket.gethostname(), s.port, s.cam_port, s.speaker_port,
                                      s.control_port, s.pair_key))
         # La huella deja comparar en el teléfono que el QR escaneado es el de esta PC
-        self.lbl_port.setText(f"Puertos: micrófono {self.settings.port} · cámara {self.settings.cam_port} · "
-                              f"huella {auth.fingerprint(self.settings.pair_key)[:8]}")
+        self.lbl_port.setText(f"Puertos: micrófono {s.port} · cámara {s.cam_port} · parlante {s.speaker_port} · "
+                              f"control {s.control_port} · huella {auth.fingerprint(s.pair_key)[:8]}")
 
     # ------------------------------------------------------------------ ajustes
     def _set(self, name: str, value):
@@ -1029,19 +1127,43 @@ class MainWindow(QMainWindow):
 
     def _port_changed(self):
         changed = False
-        for name, spin in (("port", self.spin_port), ("cam_port", self.spin_cam_port), ("speaker_port", self.spin_spk_port)):
+        ctl_changed = False
+        obs_changed = False
+        port_spins = (
+            ("port", self.spin_port),
+            ("cam_port", self.spin_cam_port),
+            ("speaker_port", self.spin_spk_port),
+            ("control_port", self.spin_ctl_port),
+            ("obs_link_port", self.spin_obs_port),
+        )
+        for name, spin in port_spins:
             if spin.value() != getattr(self.settings, name):
                 self._set(name, spin.value())
                 changed = True
+                if name == "control_port":
+                    ctl_changed = True
+                elif name == "obs_link_port":
+                    obs_changed = True
         if changed:
             self._update_port_label()
             self.restart_if_running()
+            if ctl_changed:
+                self.control.stop()
+                try:
+                    self.control.start(self.settings.control_port)
+                except OSError as exc:
+                    self.add_log("error", f"Control: no se pudo abrir el puerto {self.settings.control_port} ({exc})")
+            if obs_changed:
+                if hasattr(self, "link_field"):
+                    self.link_field.setText(f"http://127.0.0.1:{self.settings.obs_link_port}/")
+                self.video.set_http(self.settings.obs_link_enabled, self.settings.obs_link_port)
 
     def _startup_changed(self, enabled: bool):
         try:
             set_windows_startup(enabled)
         except OSError as exc:
-            self.message("error", f"No se pudo cambiar el inicio con Windows: {exc}")
+            self.add_log("error", f"Inicio con Windows: no se pudo actualizar el registro ({exc})")
+            self.message("error", "No se pudo cambiar el inicio con Windows. Revisá los permisos de usuario.")
             self.chk_startup.blockSignals(True)
             self.chk_startup.setChecked(not enabled)
             self.chk_startup.blockSignals(False)
