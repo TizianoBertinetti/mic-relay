@@ -662,6 +662,14 @@ class MainWindow(QMainWindow):
         self.spin_spk_port.setRange(1024, 65535)
         self.spin_spk_port.setValue(self.settings.speaker_port)
         self.spin_spk_port.editingFinished.connect(self._port_changed)
+        self.spin_ctl_port = QSpinBox()
+        self.spin_ctl_port.setRange(1024, 65535)
+        self.spin_ctl_port.setValue(self.settings.control_port)
+        self.spin_ctl_port.editingFinished.connect(self._port_changed)
+        self.spin_obs_port = QSpinBox()
+        self.spin_obs_port.setRange(1024, 65535)
+        self.spin_obs_port.setValue(self.settings.obs_link_port)
+        self.spin_obs_port.editingFinished.connect(self._port_changed)
         self.chk_auto = QCheckBox("Empezar a escuchar al abrir la aplicación")
         self.chk_auto.setChecked(self.settings.auto_listen)
         self.chk_auto.toggled.connect(lambda v: self._set("auto_listen", v))
@@ -675,6 +683,8 @@ class MainWindow(QMainWindow):
         form2.add_row("Puerto del micrófono", self.spin_port, hint="El mismo que en la app del celular. Por defecto 5005.")
         form2.add_row("Puerto de la cámara", self.spin_cam_port, hint="Por defecto 5006.")
         form2.add_row("Puerto del parlante", self.spin_spk_port, hint="Por defecto 5008.")
+        form2.add_row("Puerto de control", self.spin_ctl_port, hint="Por defecto 5009.")
+        form2.add_row("Puerto enlace OBS", self.spin_obs_port, hint="Por defecto 5007.")
         self.chk_discovery = QCheckBox("Permitir que el celular encuentre esta PC en la red")
         self.chk_discovery.setChecked(self.settings.discovery_enabled)
         self.chk_discovery.toggled.connect(self._discovery_toggled)
@@ -1060,13 +1070,36 @@ class MainWindow(QMainWindow):
 
     def _port_changed(self):
         changed = False
-        for name, spin in (("port", self.spin_port), ("cam_port", self.spin_cam_port), ("speaker_port", self.spin_spk_port)):
+        ctl_changed = False
+        obs_changed = False
+        port_spins = (
+            ("port", self.spin_port),
+            ("cam_port", self.spin_cam_port),
+            ("speaker_port", self.spin_spk_port),
+            ("control_port", self.spin_ctl_port),
+            ("obs_link_port", self.spin_obs_port),
+        )
+        for name, spin in port_spins:
             if spin.value() != getattr(self.settings, name):
                 self._set(name, spin.value())
                 changed = True
+                if name == "control_port":
+                    ctl_changed = True
+                elif name == "obs_link_port":
+                    obs_changed = True
         if changed:
             self._update_port_label()
             self.restart_if_running()
+            if ctl_changed:
+                self.control.stop()
+                try:
+                    self.control.start(self.settings.control_port)
+                except OSError as exc:
+                    self.add_log("error", f"Control: no se pudo abrir el puerto {self.settings.control_port} ({exc})")
+            if obs_changed:
+                if hasattr(self, "link_field"):
+                    self.link_field.setText(f"http://127.0.0.1:{self.settings.obs_link_port}/")
+                self.video.set_http(self.settings.obs_link_enabled, self.settings.obs_link_port)
 
     def _startup_changed(self, enabled: bool):
         try:
