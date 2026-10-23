@@ -584,21 +584,21 @@ class MainWindow(QMainWindow):
         self.chk_spk.setEnabled(ok)
         self.chk_spk.toggled.connect(self._spk_toggled)
         self.combo_spk = QComboBox()
-        self.combo_spk.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.combo_spk.setMinimumContentsLength(24)
-        self.combo_spk.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.combo_spk.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.combo_spk.activated.connect(self._spk_source_changed)
+        self.combo_spk.currentIndexChanged.connect(
+            lambda _i: self.combo_spk.setToolTip(self.combo_spk.currentText()))
         refresh = ui.button("Actualizar lista", variant="ghost", size="small", on_click=self.refresh_spk_sources)
         self.spk_badge = ui.StatusBadge("Detenido", "idle")
         self.spk_meter = MeterBar()
         self.lbl_spk_info = ui.label("Sin conexión", "fieldLabel")
 
         form = ui.FormGrid()
+        form.add_full(self.chk_spk)
         form.add_row("Origen", self.combo_spk)
         form.add_row("Estado", self.spk_badge)
         form.add_row("Nivel", self.spk_meter)
         form.add_row("Enlace", self.lbl_spk_info)
-        form.add_full(self.chk_spk)
         panel = ui.Panel("Teléfono como parlante", actions=[refresh])
         panel.add(form)
         if not ok:
@@ -621,6 +621,9 @@ class MainWindow(QMainWindow):
             self.combo_spk.addItem(name, name)
         idx = self.combo_spk.findData(self.settings.speaker_source)
         self.combo_spk.setCurrentIndex(max(idx, 0))
+        for i in range(self.combo_spk.count()):
+            self.combo_spk.setItemData(i, self.combo_spk.itemText(i), Qt.ToolTipRole)
+        self.combo_spk.setToolTip(self.combo_spk.currentText())
 
     def _build_log(self) -> QWidget:
         body, lay = ui.page_body(scroll=False)
