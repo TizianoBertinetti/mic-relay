@@ -103,7 +103,7 @@ private fun MainScreen() {
     var micPort by rememberSaveable { mutableStateOf(prefs.getString("port", "5005") ?: "5005") }
     var camPort by rememberSaveable { mutableStateOf(prefs.getString("cam_port", "5006") ?: "5006") }
     var front by rememberSaveable { mutableStateOf(prefs.getBoolean("front", false)) }
-    var height by rememberSaveable { mutableStateOf(prefs.getInt("height", 1080)) }
+    var height by rememberSaveable { mutableStateOf(prefs.getInt("height", 720)) }
     var fps by rememberSaveable { mutableStateOf(prefs.getInt("fps", 30)) }
     var audioMode by rememberSaveable { mutableStateOf(prefs.getString("audio_mode", "pcm") ?: "pcm") }
     var micKey by rememberSaveable { mutableStateOf(prefs.getString("mic_key", MicDevices.AUTO) ?: MicDevices.AUTO) }
@@ -192,13 +192,18 @@ private fun MainScreen() {
     LaunchedEffect(remoteEnabled, host, ctlPort) {
         val port = ctlPort.toIntOrNull()
         if (remoteEnabled && host.isNotBlank() && port != null && port in 1..65535) {
-            ContextCompat.startForegroundService(
-                context,
-                Intent(context, ControlService::class.java)
-                    .setAction(ControlService.ACTION_START)
-                    .putExtra(ControlService.EXTRA_HOST, host.trim())
-                    .putExtra(ControlService.EXTRA_PORT, port),
-            )
+            // Mientras se escribe la IP o el puerto, cada tecla relanza este efecto: se espera a que pare
+            kotlinx.coroutines.delay(800)
+            if (runCatching { Auth.key(context) }.isFailure) return@LaunchedEffect
+            runCatching {
+                ContextCompat.startForegroundService(
+                    context,
+                    Intent(context, ControlService::class.java)
+                        .setAction(ControlService.ACTION_START)
+                        .putExtra(ControlService.EXTRA_HOST, host.trim())
+                        .putExtra(ControlService.EXTRA_PORT, port),
+                )
+            }
         } else if (ControlService.state.value.phase != Phase.IDLE) {
             context.startService(Intent(context, ControlService::class.java).setAction(ControlService.ACTION_STOP))
         }
@@ -228,10 +233,13 @@ private fun MainScreen() {
             containerColor = c.panel,
             title = { Text("¿Usar esta PC?", color = c.ink) },
             text = {
+                val replacing = Auth.pairedId(context).let { it.isNotEmpty() && it != Auth.fingerprint(pc.key) }
                 Text(
-                    "${pc.name} (${pc.host}). El micrófono, la cámara y el parlante se van a conectar a esta PC. " +
+                    (if (replacing) "Atención: ya estás emparejado con otra PC y esta clave la reemplaza. " else "") +
+                        "${pc.name} (${pc.host}). El micrófono, la cámara y el parlante se van a conectar a esta PC. " +
+                        "Comprobá que la huella ${Auth.fingerprint(pc.key).take(8)} sea la que muestra la PC. " +
                         "Si no escaneaste vos el QR ni abriste el enlace, cancelá.",
-                    color = c.ink2,
+                    color = if (replacing) c.shu else c.ink2,
                 )
             },
             confirmButton = {
@@ -258,10 +266,25 @@ private fun MainScreen() {
         if (host.isBlank() && found.size == 1) applyPc(found[0])
     }
 
+    // N6: sin la clave del QR no se arranca nada (el servicio reintentaría para siempre)
+    fun pairedOrAsk(): Boolean {
+        val paired = runCatching { Auth.key(context) }.isSuccess
+        if (!paired) pairMessage = "Primero escaneá el QR de la PC («Escanear QR de la PC»)"
+        return paired
+    }
+
+    fun launch(intent: Intent) {
+        try {
+            ContextCompat.startForegroundService(context, intent)
+        } catch (e: RuntimeException) {
+            pairMessage = "Android no dejó arrancar la transmisión: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
     fun startMic() {
+        if (!pairedOrAsk()) return
         save()
-        ContextCompat.startForegroundService(
-            context,
+        launch(
             Intent(context, StreamService::class.java)
                 .setAction(StreamService.ACTION_START)
                 .putExtra(StreamService.EXTRA_HOST, host.trim())
@@ -279,9 +302,9 @@ private fun MainScreen() {
     }
 
     fun startSpk() {
+        if (!pairedOrAsk()) return
         save()
-        ContextCompat.startForegroundService(
-            context,
+        launch(
             Intent(context, SpeakerService::class.java)
                 .setAction(SpeakerService.ACTION_START)
                 .putExtra(SpeakerService.EXTRA_HOST, host.trim())
@@ -290,9 +313,9 @@ private fun MainScreen() {
     }
 
     fun startCam() {
+        if (!pairedOrAsk()) return
         save()
-        ContextCompat.startForegroundService(
-            context,
+        launch(
             Intent(context, VideoService::class.java)
                 .setAction(VideoService.ACTION_START)
                 .putExtra(VideoService.EXTRA_HOST, host.trim())
@@ -564,12 +587,18 @@ private fun phaseLabel(phase: Phase): String = when (phase) {
     Phase.RETRYING -> "Sin conexión"
 }
 
+/** Abre la lista de optimización de batería del sistema (o, si este Android no la tiene, los datos de la app). */
 private fun requestIgnoreBatteryOptimizations(context: Context) {
-    val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-    val intent = if (power.isIgnoringBatteryOptimizations(context.packageName)) {
-        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-    } else {
-        Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
+    val intents = listOf(
+        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")),
+    )
+    for (intent in intents) {
+        try {
+            context.startActivity(intent)
+            return
+        } catch (e: android.content.ActivityNotFoundException) {
+            // probar la siguiente
+        }
     }
-    context.startActivity(intent)
 }

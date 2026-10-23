@@ -140,6 +140,11 @@ class ControlService : Service() {
                     session(socket, link)
                 }
             } catch (e: IOException) {
+                // Sin la clave del QR no tiene sentido reintentar: se para y la app pide escanearlo
+                if (e is Auth.NotPaired) {
+                    running = false
+                    stopSelf()
+                }
                 _state.value = StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName)
             } catch (e: RuntimeException) {
                 // Un error del sistema de audio o del códec no debe cerrar la app: se reintenta

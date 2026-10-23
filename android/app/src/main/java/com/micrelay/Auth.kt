@@ -56,13 +56,67 @@ object Auth {
     }
 
     /** Clave guardada al aceptar el emparejamiento; [NotPaired] si todavía no se escaneó el QR. */
-    fun key(context: Context): ByteArray =
-        decodeKey(context.getSharedPreferences("mic", Context.MODE_PRIVATE).getString(PREF_KEY, null))
-            ?: throw NotPaired()
+    fun key(context: Context): ByteArray {
+        val prefs = context.getSharedPreferences("mic", Context.MODE_PRIVATE)
+        val stored = prefs.getString(PREF_KEY, null) ?: throw NotPaired()
+        val text = unseal(stored) ?: throw NotPaired()
+        if (!stored.startsWith(KS_PREFIX)) save(context, text) // guardada en claro por una versión vieja
+        return decodeKey(text) ?: throw NotPaired()
+    }
 
     fun save(context: Context, keyText: String) {
         context.getSharedPreferences("mic", Context.MODE_PRIVATE).edit()
-            .putString(PREF_KEY, keyText).putString(PREF_ID, fingerprint(keyText)).apply()
+            .putString(PREF_KEY, seal(keyText)).putString(PREF_ID, fingerprint(keyText)).apply()
+    }
+
+    // La clave se guarda cifrada con una clave del Keystore de Android, que no sale del teléfono
+    private const val KS_ALIAS = "micrelay_pair"
+    private const val KS_PREFIX = "ks:"
+
+    private fun keystoreKey(): javax.crypto.SecretKey {
+        val store = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (store.getKey(KS_ALIAS, null) as? javax.crypto.SecretKey)?.let { return it }
+        val generator = javax.crypto.KeyGenerator.getInstance(
+            android.security.keystore.KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore",
+        )
+        generator.init(
+            android.security.keystore.KeyGenParameterSpec.Builder(
+                KS_ALIAS,
+                android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or
+                    android.security.keystore.KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build(),
+        )
+        return generator.generateKey()
+    }
+
+    /** Si el Keystore falla (algunos teléfonos), queda como antes, en las preferencias privadas de la app. */
+    private fun seal(text: String): String = try {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, keystoreKey())
+        KS_PREFIX + Base64.getEncoder().encodeToString(cipher.iv + cipher.doFinal(text.toByteArray()))
+    } catch (e: java.security.GeneralSecurityException) {
+        text
+    } catch (e: java.io.IOException) {
+        text
+    }
+
+    private fun unseal(stored: String): String? {
+        if (!stored.startsWith(KS_PREFIX)) return stored
+        return try {
+            val raw = Base64.getDecoder().decode(stored.substring(KS_PREFIX.length))
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, keystoreKey(), GCMParameterSpec(128, raw, 0, 12))
+            String(cipher.doFinal(raw, 12, raw.size - 12))
+        } catch (e: java.security.GeneralSecurityException) {
+            null
+        } catch (e: IllegalArgumentException) {
+            null
+        } catch (e: java.io.IOException) {
+            null
+        }
     }
 
     fun pairedId(context: Context): String =

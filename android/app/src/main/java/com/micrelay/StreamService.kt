@@ -158,7 +158,7 @@ class StreamService : Service() {
         val power = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "micrelay:stream").apply {
             setReferenceCounted(false)
-            acquire()
+            acquire(10 * 60 * 60 * 1000L) // tope de 10 h: si algo falla, no queda tomado para siempre
         }
         val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
@@ -260,6 +260,11 @@ class StreamService : Service() {
                     }
                 }
             } catch (e: IOException) {
+                // Sin la clave del QR no tiene sentido reintentar: se para y la app pide escanearlo
+                if (e is Auth.NotPaired) {
+                    running = false
+                    stopSelf()
+                }
                 _state.value = StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName)
             } catch (e: RuntimeException) {
                 // Un error del sistema de audio o del códec no debe cerrar la app: se reintenta
