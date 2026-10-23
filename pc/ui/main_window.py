@@ -153,6 +153,10 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(920, 600)
         self.resize(1080, 680)
         self._quitting = False
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(500)
+        self._save_timer.timeout.connect(self.settings.save)
         self._level = 0.0
         self._devices: list[OutputDevice] = []
         self._mic_peer = ""
@@ -357,9 +361,17 @@ class MainWindow(QMainWindow):
         address.add(self.ip_box)
         address.add(self.lbl_port)
         self.qr = QrWidget()
+        self.qr.hide()   # lleva la clave: no queda a la vista (ni en una captura del stream)
+        self.btn_qr = ui.button("Mostrar QR para emparejar", on_click=self._toggle_qr)
+        self._qr_timer = QTimer(self)
+        self._qr_timer.setSingleShot(True)
+        self._qr_timer.setInterval(60_000)
+        self._qr_timer.timeout.connect(lambda: self._show_qr(False))
+        address.add(ui.inline(self.btn_qr, stretch_end=True))
         address.add(ui.inline(self.qr))
         address.add(ui.note("Escaneá el QR una vez desde la app («Escanear QR de la PC») o con la cámara del teléfono. "
-                            "Lleva la clave de emparejamiento: sin ella la PC rechaza la conexión."))
+                            "Lleva la clave de emparejamiento: se oculta solo al minuto o cuando el teléfono se "
+                            "conecta. Si alguien lo vio (por ejemplo en el stream), tocá «Clave nueva»."))
         address.add(ui.note("Las dos tienen que estar en la misma red WiFi. El audio y el video viajan cifrados."))
 
         self.meter = MeterBar()
@@ -510,6 +522,17 @@ class MainWindow(QMainWindow):
         s = self.settings
         return {"name": socket.gethostname(), "mic": s.port, "cam": s.cam_port,
                 "spk": s.speaker_port, "ctl": s.control_port, "id": auth.fingerprint(s.pair_key)}
+
+    def _toggle_qr(self):
+        self._show_qr(not self.qr.isVisible())
+
+    def _show_qr(self, visible: bool):
+        self.qr.setVisible(visible)
+        self.btn_qr.setText("Ocultar QR" if visible else "Mostrar QR para emparejar")
+        if visible:
+            self._qr_timer.start()
+        else:
+            self._qr_timer.stop()
 
     def _new_pair_key(self):
         answer = QMessageBox.question(
@@ -738,9 +761,13 @@ class MainWindow(QMainWindow):
             self.add_log(data["level"], data["text"])
         elif kind == "state":
             self._mic_peer = data.get("detail", "") if data["state"] == "connected" else ""
+            if data["state"] == "connected":
+                self._show_qr(False)   # ya se emparejó: el QR no tiene que seguir a la vista
             self._refresh_state()
         elif kind == "vstate":
             self._cam_peer = data.get("detail", "") if data["state"] == "connected" else ""
+            if data["state"] == "connected":
+                self._show_qr(False)
             self._refresh_state()
         elif kind == "clog":
             self.add_log(data["level"], data["text"])
@@ -977,12 +1004,15 @@ class MainWindow(QMainWindow):
         s = self.settings
         self.qr.set_text(pairing_uri(mic_core.primary_ip(), socket.gethostname(), s.port, s.cam_port, s.speaker_port,
                                      s.control_port, s.pair_key))
-        self.lbl_port.setText(f"Puertos: micrófono {self.settings.port} · cámara {self.settings.cam_port}")
+        # La huella deja comparar en el teléfono que el QR escaneado es el de esta PC
+        self.lbl_port.setText(f"Puertos: micrófono {self.settings.port} · cámara {self.settings.cam_port} · "
+                              f"huella {auth.fingerprint(self.settings.pair_key)[:8]}")
 
     # ------------------------------------------------------------------ ajustes
     def _set(self, name: str, value):
+        """Cambia un ajuste y lo guarda medio segundo después (un slider no escribe el disco en cada paso)."""
         setattr(self.settings, name, value)
-        self.settings.save()
+        self._save_timer.start()
 
     def _mute_changed(self, muted: bool):
         self.engine.muted = muted
@@ -1028,6 +1058,10 @@ class MainWindow(QMainWindow):
         self._quitting = True
         self.close()
 
+    def _save_now(self):
+        self._save_timer.stop()
+        self.settings.save()
+
     def closeEvent(self, event):
         if self.settings.close_to_tray and self.tray is not None and not self._quitting:
             event.ignore()
@@ -1035,6 +1069,8 @@ class MainWindow(QMainWindow):
             self.tray.showMessage("Mic Relay", "Sigue funcionando en la bandeja del sistema.",
                                   QSystemTrayIcon.Information, 2500)
             return
+        if self._save_timer.isActive():
+            self._save_now()            # un ajuste recién cambiado no se pierde al cerrar
         self.engine.stop()
         self.video.stop()
         self.speaker.stop()
