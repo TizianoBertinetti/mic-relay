@@ -44,7 +44,7 @@ from video_core import VideoEngine
 from . import ui_kit as ui
 from .control_page import ControlPage
 from .qr_widget import QrWidget, pairing_uri
-from .ui_theme import app_icon, paint_seal, theme
+from .ui_theme import PALETTES, app_icon, paint_seal, theme
 from .voice_page import VoicePage
 
 VBCABLE_URL = "https://vb-audio.com/Cable/"
@@ -62,6 +62,9 @@ class StatusItem(ui.StatusBadge):
         self._status = status
         super().__init__(text=status, state=state, plain=True,
                          label=f"{prefix}: {status}" if status else prefix, parent=parent)
+
+    def _sync_tooltip(self):
+        self.setToolTip(self._text or self._label)
 
     def set_status(self, state: str, status: str, tooltip: str | None = None):
         self._status = status
@@ -335,7 +338,7 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _make_tray_icon(connected: bool) -> QIcon:
         icon = QIcon()
-        t = ui.PALETTES["light"]
+        t = PALETTES["light"]
         for size in (16, 20, 24, 32, 40, 48, 64):
             pix = QPixmap(size, size)
             pix.fill(Qt.transparent)
@@ -347,7 +350,7 @@ class MainWindow(QMainWindow):
                 cx = size - dot_radius - max(1.0, size * 0.05)
                 cy = size - dot_radius - max(1.0, size * 0.05)
                 p.setPen(Qt.NoPen)
-                p.setBrush(QColor(255, 255, 255))
+                p.setBrush(QColor(t["paper"]))   # borde claro para que el punto se vea sobre el sello
                 p.drawEllipse(QPointF(cx, cy), dot_radius + 1.2, dot_radius + 1.2)
                 p.setBrush(theme.state_color("ok", "dot"))
                 p.drawEllipse(QPointF(cx, cy), dot_radius, dot_radius)
@@ -466,6 +469,9 @@ class MainWindow(QMainWindow):
         body, lay = ui.page_body()
 
         self.combo_device = QComboBox()
+        # Crece con la ventana pero no impone su texto entero como ancho mínimo (el nombre completo va en el tooltip)
+        self.combo_device.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_device.setMinimumContentsLength(20)
         self.combo_device.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.combo_device.activated.connect(self._device_changed)
         self.combo_device.currentIndexChanged.connect(
@@ -506,7 +512,8 @@ class MainWindow(QMainWindow):
                                          "VB-Cable es gratuito y se instala una sola vez.", wrap=True))
         self.panel_no_cable.add(ui.inline(install))
 
-        lay.addLayout(ui.columns([output, latency], [self.panel_no_cable], stretches=[3, 2]))
+        # Una sola columna: la ayuda de VB-Cable solo aparece (arriba) si no se lo detectó
+        lay.addLayout(ui.columns([self.panel_no_cable, output, latency]))
         lay.addStretch(1)
         return body
 
@@ -612,6 +619,9 @@ class MainWindow(QMainWindow):
         self.chk_spk.setEnabled(ok)
         self.chk_spk.toggled.connect(self._spk_toggled)
         self.combo_spk = QComboBox()
+        # Crece con la ventana pero no impone su texto entero como ancho mínimo (el nombre completo va en el tooltip)
+        self.combo_spk.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_spk.setMinimumContentsLength(20)
         self.combo_spk.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.combo_spk.activated.connect(self._spk_source_changed)
         self.combo_spk.currentIndexChanged.connect(

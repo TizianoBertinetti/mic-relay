@@ -21,6 +21,7 @@ La interfaz va solo en español: no hay rótulos ni caracteres japoneses.
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 from string import Template
 
@@ -155,6 +156,8 @@ class Theme(QObject):
         self.tokens: dict[str, str] = dict(PALETTES["light"])
         self._families: dict[str, list[str]] | None = None
         self._app_ready = False
+        # Tamaño del texto (accesibilidad): multiplica todas las fuentes, las del QSS incluidas
+        self.text_scale = 1.0
 
     # --- Fuentes ---
     def families(self, role: str) -> list[str]:
@@ -177,12 +180,21 @@ class Theme(QObject):
         if role != "jp":
             families += [fam for fam in self.families("jp") if fam not in families]
         f.setFamilies(families)
-        f.setPixelSize(px)
+        f.setPixelSize(self.scaled(px))
         if weight is not None:
             f.setWeight(weight)
         if letter_spacing:
             f.setLetterSpacing(QFont.AbsoluteSpacing, letter_spacing)
         return f
+
+    def scaled(self, px: float) -> int:
+        return max(6, round(px * self.text_scale))
+
+    def set_text_scale(self, scale: float):
+        """Agranda o achica todo el texto (0,8 a 1,5). Lo ya armado con fuentes fijas toma el tamaño
+        nuevo al reiniciar la app; la hoja de estilos y lo que se dibuja a mano, en el momento."""
+        self.text_scale = min(1.5, max(0.8, float(scale)))
+        self.apply(self.mode)
 
     # --- Colores ---
     def color(self, name: str) -> QColor:
@@ -203,9 +215,9 @@ class Theme(QObject):
             if not self._app_ready:
                 # Fusion es el estilo base que mejor respeta las hojas de estilo
                 app.setStyle("Fusion")
-                app.setFont(self.font("ui", BASE_FONT_PX))
                 app.setWindowIcon(app_icon())
                 self._app_ready = True
+            app.setFont(self.font("ui", BASE_FONT_PX))
             app.setPalette(build_palette(self.tokens))
             # Pasar de una hoja a otra le hace a Qt comparar y repulir cada widget (~3 s con ~4000);
             # vaciarla antes da el mismo resultado en ~0,6 s (medido; las capturas salen idénticas)
@@ -425,6 +437,7 @@ QTabBar::tab:selected {
 /* Tarjetas de la página de inicio */
 #toolCard { background: ${panel}; border: 1px solid ${line}; }
 #toolCard:hover { border-color: ${ink_3}; background: ${field}; }
+#toolCard:focus { border: 2px solid ${ai}; }
 #cardNumber { font-family: "${f_display}"; font-size: 12px; color: ${paper}; background: ${ink}; padding: 1px 6px 2px 6px; }
 #cardTitle { font-family: "${f_display}"; font-size: 19px; color: ${ink}; }
 #cardDesc { color: ${ink_2}; }
@@ -508,6 +521,10 @@ QPushButton[variant="segment"] {
 }
 QPushButton[variant="segment"]:hover { background: ${hover}; color: ${ink}; }
 QPushButton[variant="segment"]:checked { background: ${ink}; color: ${paper}; }
+/* Deshabilitado no puede parecer elegido y activo: queda apagado, con la opción marcada en gris */
+#segmented:disabled { background: ${field_ro}; border-color: ${line}; }
+QPushButton[variant="segment"]:disabled { color: ${ink_off}; }
+QPushButton[variant="segment"]:checked:disabled { background: ${line_strong}; color: ${ink_2}; }
 
 
 /* ---------- Campos ---------- */
@@ -653,4 +670,10 @@ def build_stylesheet(th: Theme) -> str:
         ico_down=icon_path("down", t["ink_2"]),
         ico_up=icon_path("up", t["ink_2"]),
     )
-    return _QSS.substitute(values) + Template(_config["extra_qss"]).substitute(values)
+    qss = _QSS.substitute(values) + Template(_config["extra_qss"]).substitute(values)
+    if th.text_scale != 1.0:
+        qss = _FONT_PX_RE.sub(lambda m: f"font-size: {th.scaled(int(m.group(1)))}px", qss)
+    return qss
+
+
+_FONT_PX_RE = re.compile(r"font-size:\s*(\d+)px")
