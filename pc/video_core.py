@@ -96,6 +96,7 @@ class VideoEngine:
         self._arr: np.ndarray | None = None     # último cuadro listo, (alto, ancho, 3) RGB
         self._qimg: QImage | None = None
         self._qimg_id = -1
+        self._qimg_lock = threading.Lock()
         self._frame_lock = threading.Lock()
         self._idle = self._make_idle_frame()
         self._idle_arr = self._to_array(self._idle)
@@ -159,11 +160,13 @@ class VideoEngine:
             arr, fid = self._arr, self.frame_id
         if arr is None:
             return None
-        if self._qimg_id != fid or self._qimg is None:
-            h, w = arr.shape[:2]
-            self._qimg = QImage(arr.data, w, h, w * 3, QImage.Format_RGB888).copy()
-            self._qimg_id = fid
-        return self._qimg
+        # La vista previa y el enlace MJPEG lo piden desde hilos distintos: imagen e id se cambian juntos
+        with self._qimg_lock:
+            if self._qimg_id != fid or self._qimg is None:
+                h, w = arr.shape[:2]
+                self._qimg = QImage(arr.data, w, h, w * 3, QImage.Format_RGB888).copy()
+                self._qimg_id = fid
+            return self._qimg
 
     def latest_array(self) -> np.ndarray | None:
         with self._frame_lock:

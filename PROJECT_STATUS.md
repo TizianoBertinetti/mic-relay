@@ -1,240 +1,205 @@
 # PROJECT_STATUS — Mic Relay
 
-## Actualización 20/10/2026
+## Actualización 23/10/2026 (después de la auditoría v2)
 
-> **Objetivo del proyecto (decidido por Tiziano el 20/10/2026): publicar las 4 apps** (Streamer Hub, Mic Relay, Castly y Postulaciones). Este informe se escribió con la idea de que eran herramientas personales; donde dice "no publicar" o "solo uso privado", leer "falta para publicar".
->
-> **Plan de corrección**, en el orden de la auditoría: 1) limpieza y status al día; 2) arreglos urgentes en los cuatro; 3) CI y kit de UI común; 4) camino a publicar, proyecto por proyecto.
+Arreglado desde el informe de abajo (PRs #10, #11 y #12):
 
-- **Se publicará.** Antes de sumar funciones: emparejamiento con confirmación, cifrado, tests y targetSdk 36 (pasos 2 y 4 del plan).
-- **Basura:** `pc.rar` se borra del disco (ya estaba ignorado por `*.rar`).
-- En GitHub hay una rama `claude/portfolio-polish` del 20/10 con README, pruebas y CI. Cuando se integre, la sección "Testing y CI" de este informe queda desactualizada.
+- **Seguridad:** protocolo `MRA3` con autenticación mutua; la sesión se reemplaza recién con un registro válido
+  (N3); el UDP del micrófono usa la clave de su sesión TCP, contador con ventana anti-replay e IP fijada (N1);
+  «Clave nueva» corta las sesiones (N4); tope de handshakes y registro agrupado (N7); línea de control acotada.
+  Los ataques F1-F6 y F9 quedaron como tests de regresión.
+- **PC:** QR oculto detrás de un botón (N5), config atómica y validada (C9), clave cifrada con DPAPI (N9),
+  guardado diferido (P1), grabación de prueba con tope (C5), huella visible.
+- **Android:** parlante vuelve a descartar el atraso (N2); sin emparejar no arranca nada (N6, N11); aviso y
+  huella al reemplazar la clave (N8); clave en el Keystore (N9); C4, C6, C8, C12, P4 y `targetSdk 36` (D1).
+- **Docs y CI:** protocolo en el README, política de privacidad, aviso de licencias y CI también en Windows.
+
+Sigue pendiente: release firmado y R8 (D2, necesita la clave de firma), instalador de PC, carrera al reiniciar
+servicios (C2), `join` en el hilo principal (P2), duplicación de servicios y motores (A1-A3), capturas reales del
+README y probar todo de punta a punta con un teléfono.
 
 ---
-
-*Última actualización: 2026-10-20 · Fuente: auditoría (`AUDITORIA_CODIGO.md`, `AUDITORIA_UI.md`) · Estado auditado: working tree con cambios sin commitear (se está quitando la feature "Perfiles").*
+*Última actualización: 2026-10-21 · Fuente: auditoría v2 (`AUDITORIA_CODIGO.md`, `AUDITORIA_UI.md`), `main` en `452dab3`, árbol limpio · Objetivo declarado (20/10): **publicar**.*
 
 ---
 
 ## 1. Resumen
 
-Mic Relay convierte un celular Android en **micrófono, webcam y parlante inalámbricos de una PC con Windows**, sin límite de tiempo y gratis. La app Android (Kotlin/Compose) transmite por WiFi (o por USB con `adb reverse`) el micrófono (PCM u Opus, por TCP o UDP) y la cámara (H.264 por hardware o JPEG). El cliente de PC (Python/PySide6) recibe y redirige: el audio a **VB-Cable** (aparece como micrófono "CABLE Output" en Discord, OBS o juegos) y el video a **OBS Virtual Camera** o a un enlace MJPEG para OBS. Además, el teléfono puede reproducir el audio de la PC, la PC puede controlar el teléfono a distancia, y hay efectos de voz al estilo SteelSeries Sonar. Está pensado para streamers, gamers y gente que hace videollamadas y tiene un celular mejor que su webcam o su micrófono. Resuelve el "no tengo micrófono o webcam decentes" sin pagar suscripciones ni instalar drivers propietarios.
+Mic Relay convierte un celular Android en **micrófono, webcam y parlante inalámbricos de una PC con Windows**, gratis y sin límite de tiempo. La app Android (Kotlin/Compose) manda el micrófono (PCM u Opus, por TCP o UDP) y la cámara (H.264 por hardware o JPEG) por WiFi, o por USB con `adb reverse`. El cliente de PC (Python/PySide6) pasa el audio a VB-Cable y el video a OBS Virtual Camera o a un enlace MJPEG para OBS. Además hay parlante (audio de la PC en el teléfono), control remoto desde la PC y efectos de voz estilo Sonar. Desde el 20/10, el teléfono se **empareja con una clave del QR** y el tráfico va **cifrado con AES-256-GCM**. Es para streamers, gamers y gente que hace videollamadas con un celular mejor que su webcam o su micrófono.
 
 ## 2. Estado actual
 
-**Etapa: MVP de uso personal** (funciona para el autor en su red de casa; **no es publicable**).
+**Etapa: MVP con seguridad base** (v1: MVP de uso personal). Todavía **no publicable**: `targetSdk 35`, sin release firmado, sin instalador de PC y sin política de privacidad.
 
-**Completitud estimada: ~48 %** respecto de "app competente y distribuible". Criterio explícito, ponderado:
+**Completitud: ~48 % → ~65 %** respecto de "app competente y distribuible". Criterio explícito, con los mismos pesos que en la v1:
 
-| Dimensión | Peso | Avance | Aporte | Por qué |
-|---|---|---|---|---|
-| Funcionalidades núcleo (mic, cámara, parlante, control, FX, descubrimiento, QR) | 40 % | 85 % | 34 | Todo implementado; falta USB automático, controles de cámara y sincronía A/V. |
-| Robustez y correctitud | 15 % | 50 % | 7,5 | Crash en Android 8.x, carreras al reiniciar, hilos sin `catch` de runtime. |
-| Seguridad y privacidad | 15 % | 10 % | 1,5 | Sin autenticación ni cifrado; deep link explotable. |
-| Testing y CI | 10 % | 0 % | 0 | No hay tests ni CI. |
-| Distribución (instalador, release firmado, store) | 10 % | 15 % | 1,5 | APK debug, `.bat` con `pip install`, targetSdk no publicable. |
-| Documentación y legal | 10 % | 35 % | 3,5 | README bueno pero desactualizado; sin licencia ni política de privacidad. |
-| **Total** | | | **≈ 48 %** | |
+| Dimensión | Peso | v1 | v2 | Aporte v2 | Por qué |
+|---|---|---|---|---|---|
+| Funcionalidades núcleo | 40 % | 85 % | 85 % | 34 | Sin features nuevas; "Perfiles" quitado (no era núcleo). |
+| Robustez y correctitud | 15 % | 50 % | 60 % | 9 | Se fueron el crash en API 26-27 y los cierres por excepciones de runtime. Quedan las carreras de reinicio, la batería, la grabación trabada y la regresión de atraso del parlante (N2). |
+| Seguridad y privacidad | 15 % | 10 % | 65 % | 9,75 | TCP autenticado y cifrado, probado con ataques; confirmación del deep link. Falla el UDP (replay y secuestro, N1); la clave nueva no revoca; el QR queda expuesto. |
+| Testing y CI | 10 % | 0 % | 60 % | 6 | 64 pytest + 18 JUnit, vectores comunes, CI verde con lint. Faltan video, parlante, servicios Android, CI en Windows y cobertura. |
+| Distribución | 10 % | 15 % | 20 % | 2 | El CI produce un APK debug. Nada más. |
+| Documentación y legal | 10 % | 35 % | 55 % | 5,5 | README profesional y LICENSE MIT. Faltan privacidad, `PROTOCOL.md` y capturas; el status del repo está viejo. |
+| **Total** | | **≈48 %** | | **≈66 % (~65 %)** | |
 
-Puntajes de la auditoría: **Código 4,7/10 · UI 6,5/10** (PC 6,7 · Android 6,3).
+Puntajes: **Código 4,7 → 6,1 · UI 6,5 → 6,7** (PC 6,7 → 6,9 · Android 6,3 → 6,4).
+Hallazgos v1 (código + UI, 72): **✅ 9 · 🟡 14 · ❌ 47 · ⚠️ 2**. Nuevos: 13 de código (1 Alto, 5 Medios) y 6 de UI.
 
 ## 3. Qué funciona hoy (con evidencia)
 
-> **Importante:** no hubo teléfono ni emulador disponible, así que **ninguna transmisión de punta a punta se verificó**. "Verificado" acá significa que compila, importa o renderiza, y que el código está completo.
+> Sigue sin haber teléfono ni emulador: **ninguna transmisión de punta a punta con un dispositivo se verificó**. Lo que sí se verificó ahora es la interop real Kotlin ↔ Python por sockets.
 
 | Feature | Evidencia |
 |---|---|
-| La app Android compila | `gradlew assembleDebug` OK en 41 s, 0 warnings de Kotlin, APK de 11,5 MB (sobre una copia del working tree actual). |
-| El cliente de PC arranca y renderiza sus 8 secciones en tema claro y oscuro | `MainWindow` instanciada y capturada sin errores; los 13 módulos importan; `ast` 16/16. |
-| Detección de VB-Cable | La captura muestra "VB-Cable detectado" en la máquina auditada (`main_window.py:845-850`). |
-| Detección de OBS Virtual Camera | Badge "Disponible, desactivada" en la captura (`video_core.py:45-57`). |
-| Micrófono PCM/Opus por TCP/UDP con jitter buffer adaptativo | Código completo en ambos extremos: `StreamService.kt:181-294`, `mic_core.py:151-586`. |
-| Cámara H.264 por hardware o JPEG con bitrate y calidad adaptativos, hasta 4K | `VideoService.kt:231-476`, `video_core.py:383-474`. |
-| Webcam virtual (pyvirtualcam) y enlace MJPEG para OBS en `127.0.0.1` | `video_core.py:171-265`. |
-| Teléfono como parlante (loopback WASAPI) | `spk_core.py`, `SpeakerService.kt`. |
-| Control remoto desde la PC | `control_core.py`, `ControlService.kt`, `ui/control_page.py`. |
-| Efectos de voz (EQ de 5 bandas, HP/LP, reducción de ruido, puerta, compresor, preajustes, favoritos, prueba A/B) | `voice_fx.py`, `ui/voice_page.py`; la página renderiza. |
-| Descubrimiento por UDP broadcast y QR de emparejamiento | `discovery.py`, `Discovery.kt`, `qr_widget.py`, `Pairing.kt`. |
-| Bandeja, instancia única, inicio con Windows y configuración persistente | `mic_hub.pyw`, `settings.py`, `main_window.py:310-331`. |
-| Repo sin secretos | Revisión del código y de `git log -p --all` (6 commits). |
+| Compila, pasa el lint y los tests en Android | `testDebugUnitTest` 18/18, `lintDebug` 0 errores, `assembleDebug` OK (copia local); CI verde en `main` (run 39681276319). |
+| Tests de PC | 64/64 en 3,2 s; `ruff` limpio. |
+| Emparejamiento por QR con clave + confirmación | `Pairing.kt:18-34`, `MainActivity.kt:207-254`; `PairingTest`. |
+| Reto HMAC y cifrado AES-GCM en TCP (mic, cam, spk, ctl) | Resistió downgrade, replay, reflexión y confusión de canal (`evidencia\test_ataques.py` A1-A6). |
+| **Interop real teléfono ↔ PC** del handshake y los registros | `evidencia\InteropTest.kt` contra los motores reales: control en los dos sentidos y PCM `MIC2` intacto. |
+| Micrófono PCM/Opus por TCP/UDP con jitter buffer adaptativo | `test_audio_engine.py` (13), `test_jitter_buffer.py` (7). |
+| Efectos de voz | `test_voice_fx.py` (14); la página renderiza (`capturas\pc_voice_*.png`). |
+| UI de PC en las 8 secciones y los 2 temas, con el kit común | 22 capturas nuevas en `capturas\`. |
+| Detección de VB-Cable | Badge "VB-Cable detectado" en `pc_audio_light.png`. |
+| Cámara, webcam virtual, enlace OBS y parlante | Código completo, sin cambios desde la v1; sin tests de punta a punta. |
 
 ## 4. Qué está roto o incompleto
 
-**Bugs conocidos** (detalle en `AUDITORIA_CODIGO.md`):
-- **Crash al abrir en Android 8.0/8.1**: `AudioDeviceInfo.getAddress()` es API 28 y `minSdk` es 26 (`MicDevices.kt:15`; error de lint `NewApi`).
-- **Un deep link `micrelay://pair` cambia la PC destino sin confirmación**; con el control remoto activo, eso permite redirigir cámara y micrófono a un tercero (`MainActivity.kt:204-210`, `AndroidManifest.xml:32-37`).
-- El botón "Evitar que Android corte la transmisión" no surte efecto: falta el permiso `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` (`MainActivity.kt:523-531`).
-- Carreras al reiniciar servicios: pueden quedar dos hilos transmitiendo (`StreamService.kt:140-152` y equivalentes).
-- `RuntimeException` en los hilos de trabajo tiran la app entera (`SpeakerService.kt:158-182`, `StreamService.kt:297-307`).
-- La grabación de prueba de voz puede quedar trabada si se corta el audio (`mic_core.py:340-351`).
-- Con el control remoto activo, cada tecla del campo IP reinicia el servicio de control (`MainActivity.kt:186-199`).
-- Error de lint `MissingPermission` en `StreamService.kt:263`; `lintDebug` falla.
+**Bugs y fallas confirmados:**
+- **UDP del micrófono:** replay de audio capturado, secuestro del audio en vivo con un datagrama y mezcla con el TCP en vivo (probado; N1).
+- **Parlante:** el descarte de atraso dejó de funcionar con el cifrado; la demora puede crecer sin techo (probado; N2).
+- **"Clave nueva"** no corta las sesiones abiertas (probado; N4).
+- Una PC falsa en el medio puede cortar la sesión del teléfono real (relay; N3).
+- El camino "escribí la IP" ya no funciona y la ayuda sigue proponiéndolo (N6).
+- Config corrupta → clave nueva generada en silencio → teléfono desemparejado (C9 empeorado).
+- Siguen de la v1: carreras al reiniciar servicios (C2), botón de batería que no funciona (C4), grabación de prueba trabada (C5), `ControlService` reiniciado en cada tecla (C6), defaults 1080/720 (C8).
 
-**Incompleto o a medias:**
-- La feature "Perfiles" se está quitando (`Profiles.kt` borrado sin commitear), pero el último commit la anuncia.
-- Los puertos de control (5009) y del enlace OBS (5007) no se pueden configurar en la UI, aunque el README lo dice (`README.md:34`).
-- La sección de protocolo del README está desactualizada (`MIC1`/`CAM1` contra `MIC2`/`CAM2` reales, `README.md:70-76`).
-- USB solo de forma manual (`adb reverse` a mano).
-- Sin vista previa de la cámara en el teléfono, sin controles de enfoque, zoom, exposición ni linterna.
-- Los rótulos japoneses del sistema de diseño están vacíos (`ui_theme.py:135-144`).
+**Incompleto:** `targetSdk 36`, release firmado, instalador de PC, política de privacidad, `PROTOCOL.md`, puertos de control y OBS en Ajustes de la PC, permisos denegados en Android, vista previa de cámara, controles de cámara, USB automático e i18n.
 
-**TODO/FIXME en el código:** ninguno (0 marcadores). La deuda no está anotada en el código: está en este documento.
+**TODO/FIXME:** 0 en el código.
 
 ## 5. Deuda técnica priorizada
 
 | Prioridad | Deuda | Esfuerzo |
 |---|---|---|
-| P0 | Autenticación + cifrado de los 5 canales (token en el QR, HMAC de desafío, TLS-PSK o DTLS) | L |
-| P0 | Confirmación al emparejar + validación de host y de cabeceras de red | S |
-| P0 | Fix de API 28 en `MicDevices` y `catch` de `Exception` en todos los bucles de trabajo | S |
-| P1 | Cero tests: suite mínima (jitter buffer, parsers de protocolo, voice_fx, settings, `Pairing.parse`) + CI | M |
-| P1 | Protocolo especificado en `PROTOCOL.md` con vectores de prueba compartidos Kotlin/Python | M |
-| P1 | Ciclo de vida de los servicios Android: token de generación o coroutines con cancelación; sin `join` en el hilo principal | M |
-| P2 | Clase base para los 4 servicios Android y servidor TCP común en Python (hoy hay 4 copias de cada uno) | M |
-| P2 | `ViewModel` + DataStore con claves tipadas en Android; partir `main_window.py` (1.024 líneas) | M |
-| P2 | Empaquetado: `pyproject` + lock, Python ≥ 3.12 declarado, PyInstaller + instalador; release Android firmado + R8 | M |
-| P3 | Kit de UI forkeado de Streamer Hub (142/94 líneas de diferencia, código muerto): extraer a un paquete común | M |
-| P3 | Guardado de configuración con debounce y escritura atómica | S |
+| P0 | **UDP con clave por sesión, contador con ventana anti-replay, emisor fijado** y exclusión TCP/UDP simultáneos (N1, C11) | M |
+| P0 | Reemplazar la sesión solo tras el primer registro válido + autenticación mutua; "Clave nueva" que corte todo (N3, N4) | S |
+| P0 | Arreglar `available()` de `SecureLink` o la medición de atraso del parlante, con test de regresión (N2) | S |
+| P1 | QR oculto por defecto + ayudas y flujo de IP manual coherentes con el emparejamiento (N5, N6, N11) | S |
+| P1 | Ciclo de vida de los servicios (token de generación o coroutines) y sacar los `join` del hilo principal (C2, P2) | M |
+| P1 | `targetSdk 36` + release firmado + R8 + ícono (D1, D2) | M |
+| P1 | Escritura atómica y validación de `Settings`; clave en DPAPI/Keystore (C9, N9) | S |
+| P2 | CI en Windows, cobertura y los ataques de la auditoría como tests de regresión (N10) | S |
+| P2 | `pyproject` con `requires-python` + lock + PyInstaller + instalador (D3) | M |
+| P2 | Clase base de servicios Android, servidor TCP común, ViewModel, partir `main_window.py` (A1-A3) | M |
+| P3 | Debounce de guardado, MJPEG compartido, wakelocks con timeout (P1, P3, P4) | S |
 
 ## 6. Mapa de funcionalidades
 
-| Feature | Estado | Notas |
-|---|---|---|
-| Micrófono PCM por TCP | ✅ | E2E no verificado. |
-| Micrófono Opus por TCP/UDP + ocultamiento de pérdidas | ✅ | Requiere Android 10+ con encoder Opus; si no hay, cae a PCM. |
-| Selección de micrófono (interno, cable, USB, Bluetooth) | 🟡 | Crashea en Android 8.x (API 28). |
-| Jitter buffer adaptativo y latencia configurable | ✅ | |
-| Salida a VB-Cable con selección de dispositivo y tono de prueba | ✅ | Depende de que el usuario instale VB-Cable. |
-| Cámara H.264 (hasta 2160p) / JPEG (hasta 1440p) | ✅ | Resoluciones y fps según las capacidades reales de la cámara. |
-| Bitrate y calidad adaptativos según la red | ✅ | |
-| Webcam virtual (OBS Virtual Camera) | ✅ | Depende de que el usuario instale OBS. |
-| Enlace MJPEG para OBS | ✅ | Solo `127.0.0.1`; puerto no configurable en la UI. |
-| Rotación y espejo en la PC | ✅ | |
-| Teléfono como parlante | ✅ | Solo Windows (WASAPI loopback). |
-| Control remoto desde la PC | 🟡 | Funciona por diseño, pero sin autenticación (riesgo crítico combinado con el deep link). |
-| Efectos de voz (EQ, NR, puerta, compresor, preajustes, favoritos, A/B) | 🟡 | Completo; bug de grabación trabada; guarda a disco en cada tick. |
-| Descubrimiento automático en la LAN | 🟡 | Funciona; se puede falsificar. |
-| Emparejamiento por QR / deep link | 🟡 | Sin secreto ni confirmación. |
-| Reconexión automática | ✅ | Backoff de 1-5 s en todos los canales. |
-| Excepción de batería | ❌ | El botón no funciona sin el permiso. |
-| Modo USB | 🟡 | Manual (`adb reverse`), sin detección ni UI. |
-| Bandeja, instancia única, inicio con Windows | ✅ | |
-| Tema claro/oscuro (PC y Android) | ✅ | |
-| Perfiles de calidad en la app | ❌ | Se están quitando (cambio sin commitear). |
-| Vista previa de la cámara en el teléfono | ❌ | |
-| Controles de cámara (enfoque, zoom, exposición, linterna, balance de blancos) | ❌ | |
-| Sincronía audio/video | ❌ | Canales independientes; no hay timestamps compartidos. |
-| Autenticación / cifrado | ❌ | |
-| Tests / CI | ❌ | |
-| Instalador de PC / APK firmado / Play Store | ❌ | |
-| Clientes macOS / Linux, app iOS | ❌ | `spk_core` y la detección de vcam son específicos de Windows. |
-| i18n | ❌ | Strings hardcodeados en español en ambos clientes. |
+| Feature | v1 | v2 | Notas |
+|---|---|---|---|
+| Micrófono PCM/Opus por TCP | ✅ | ✅ | Cifrado; probado contra la PC real desde Kotlin (PCM). |
+| Micrófono Opus por UDP | ✅ | 🟡 | Funciona y va cifrado, pero sin anti-replay (N1). |
+| Selección de micrófono | 🟡 | ✅ | Crash en API 26-27 arreglado. |
+| Jitter buffer adaptativo | ✅ | ✅ | Con tests. |
+| VB-Cable y tono de prueba | ✅ | ✅ | |
+| Cámara H.264/JPEG, bitrate adaptativo | ✅ | ✅ | Cifrada; sin tests de `video_core`. |
+| Webcam virtual / enlace OBS | ✅ | ✅ | El puerto OBS no se configura en la UI. |
+| Teléfono como parlante | ✅ | 🟡 | Regresión de atraso (N2). |
+| Control remoto | 🟡 | 🟡 | Autenticado; sin lista blanca y con la carrera de reinicio. |
+| Efectos de voz | 🟡 | 🟡 | Con tests; siguen la grabación trabada y el guardado por tick. |
+| Descubrimiento en la LAN | 🟡 | 🟡 | Muestra la huella; el anuncio no está firmado. |
+| Emparejamiento por QR / deep link | 🟡 | ✅ | Clave + confirmación; QR siempre visible (N5). |
+| Autenticación | ❌ | 🟡 | TCP ✅; relay y revocación pendientes. |
+| Cifrado | ❌ | 🟡 | TCP ✅; UDP débil. |
+| Reconexión automática | ✅ | ✅ | Sin pareo reintenta para siempre (N11). |
+| Excepción de batería | ❌ | ❌ | |
+| Modo USB | 🟡 | 🟡 | Manual. |
+| Bandeja, instancia única, inicio con Windows | ✅ | ✅ | |
+| Tema claro/oscuro con kit común | ✅ | ✅ | `uplifto-ui`, contraste AA. |
+| Perfiles de calidad | ❌ | — | Quitados a propósito (PR #7). |
+| Tests / CI | ❌ | ✅ | 82 tests, CI verde; hay huecos. |
+| Licencia | ❌ | ✅ | MIT. |
+| Vista previa y controles de cámara, sincronía A/V | ❌ | ❌ | |
+| Instalador PC / APK firmado / Play | ❌ | ❌ | |
+| i18n, macOS/Linux, iOS | ❌ | ❌ | |
 
 ## 7. Brecha para ser una app competente
 
-### 7.1 Qué hace el mercado
+### 7.1 Mercado
+Sin cambios respecto de la v1 (detalle y fuentes en `_auditoria\Microfono APP\PROJECT_STATUS.md`, sección 7.1): **DroidCam** (driver propio, freemium), **Iriun Webcam** (hasta 4K, freemium), **Camo** (controles pro, suscripción), **WO Mic** (micrófono virtual propio), **AudioRelay** (parlante y micrófono) y **Phone Link de Windows 11** (cámara gratis integrada). Mic Relay sigue siendo el único que junta mic + cámara + parlante + control + FX de voz gratis. Ahora además cifra el tráfico, algo que estos competidores no suelen destacar; es un punto de venta si se cierra el UDP.
 
-| Competidor | Qué ofrece (resumen) | Modelo |
-|---|---|---|
-| **DroidCam** (Dev47Apps) | Android (y un cliente iOS nuevo) → Windows/Linux; WiFi o USB; **instala su propio driver** de webcam ("DroidCam Webcam") y su audio; uso gratis ilimitado en definición estándar. | Freemium (HD pago). |
-| **Iriun Webcam** | Webcam inalámbrica o USB para Windows y macOS, hasta 4K. | Freemium. |
-| **Camo** (Reincubate) | Webcam "pro" con controles de lente, exposición, encuadre, efectos y overlays; iOS/Android → Windows/macOS. *(Por conocimiento general; no se consultó la fuente oficial.)* | Suscripción. |
-| **WO Mic** | Teléfono como micrófono por WiFi, USB o Bluetooth, con **driver de micrófono virtual propio**. | Gratis con funciones limitadas + suscripción (~USD 1/mes según reseñas). |
-| **AudioRelay** | El teléfono como **parlante y como micrófono** de la PC por WiFi o USB, varios dispositivos a la vez. | Freemium (precio no publicado en la home). |
-| **Windows 11 Phone Link — "cámara conectada"** | Integrado en Windows 11 (24H2): el Android aparece como webcam en Zoom, Teams o Meet, cambio de lente, gratis. Solo video. | Gratis, del sistema operativo. |
-| Referencia para FX de voz: **NVIDIA Broadcast / SteelSeries Sonar** | Supresión de ruido con IA, ecualizador con preajustes. *(Conocimiento general.)* | Gratis, atado a su hardware o ecosistema. |
+### 7.2 Brechas (actualizadas)
 
-**Posicionamiento real:** Mic Relay es el único de la lista que junta **mic + cámara + parlante + control remoto + FX de voz, gratis y sin drivers propios**. Ese "sin drivers propios" es a la vez su ventaja (cero código de kernel) y su principal fricción: el usuario tiene que instalar VB-Cable y OBS aparte, mientras DroidCam y WO Mic lo resuelven en un instalador. Además, Phone Link ya cubre gratis el caso "solo webcam", así que el valor de Mic Relay está en el **combo** y en la **calidad de audio**.
+| Área | Brecha | Clasificación | Estado v2 |
+|---|---|---|---|
+| Seguridad | Emparejamiento autenticado + cifrado | Imprescindible | 🟡 TCP hecho; UDP, revocación y relay pendientes |
+| Estabilidad | Sin crashes en API 26-36, sin carreras, permisos denegados manejados | Imprescindible | 🟡 crashes conocidos fuera; carreras y permisos pendientes |
+| Distribución | Instalador de Windows con venv embebido y guía de VB-Cable/OBS | Imprescindible | ❌ |
+| Distribución | APK firmado, `targetSdk 36`, Play o GitHub Releases con actualizaciones | Imprescindible | ❌ (solo un APK debug en el CI) |
+| Funcionalidad | USB automático | Imprescindible | ❌ |
+| Funcionalidad | Controles de cámara | Imprescindible para competir como webcam | ❌ |
+| Funcionalidad | Sincronía A/V | Diferenciador | ❌ |
+| Funcionalidad | Supresión de ruido con ML; webcam y micrófono virtuales propios; multicámara | Diferenciador / Nice-to-have | ❌ |
+| UX | Onboarding coherente con el QR, errores humanos, vista previa, a11y | Imprescindible | 🟡 contraste ✅; el resto pendiente |
+| Soporte | Exportar el registro, diagnóstico, FAQ | Imprescindible | ❌ |
+| Legal | Licencia, privacidad, GPLv2 de `pyvirtualcam`, justificación de `specialUse` | Imprescindible para publicar | 🟡 solo la licencia |
+| Monetización | Freemium o donaciones | Nice-to-have | ❌ |
 
-### 7.2 Brechas
-
-| Área | Brecha | Clasificación |
-|---|---|---|
-| Seguridad | Emparejamiento autenticado + cifrado; confirmación de deep link | **Imprescindible** |
-| Estabilidad | Sin crashes en API 26-36, sin carreras, manejo de permisos denegados | **Imprescindible** |
-| Distribución | Instalador de Windows de un clic (con el venv embebido) que guíe o incluya la instalación de VB-Cable (respetando su licencia) y de la cámara virtual | **Imprescindible** |
-| Distribución | APK firmado, targetSdk 36, ficha en Play o al menos releases en GitHub, actualizaciones automáticas | **Imprescindible** |
-| Funcionalidad | Modo USB automático (detectar `adb` y hacer `reverse` solo, o AOA) | **Imprescindible** (todos los competidores lo tienen) |
-| Funcionalidad | Controles de cámara: enfoque/tap-to-focus, zoom, exposición, linterna, lente gran angular o tele | **Imprescindible** para competir como webcam |
-| Funcionalidad | Sincronía A/V cuando se usan cámara y micrófono juntos (OBS/Discord) | Diferenciador → imprescindible para streamers |
-| Funcionalidad | Supresión de ruido con ML (RNNoise o DeepFilterNet) además de `afftdn` | **Diferenciador** |
-| Funcionalidad | Webcam virtual propia (sin depender de OBS), por ejemplo con la Media Foundation Virtual Camera API de Windows 11 | **Diferenciador** |
-| Funcionalidad | Varios teléfonos a la vez (multicámara) | Nice-to-have |
-| Funcionalidad | Fondos y desenfoque, encuadre automático | Nice-to-have (Camo y Broadcast ya lo hacen) |
-| Plataformas | Cliente macOS/Linux; app iOS | Nice-to-have |
-| UX | Onboarding (asistente de primera vez), mensajes de error humanos, vista previa en el teléfono, a11y (contraste, teclado, TalkBack) | **Imprescindible** |
-| Soporte | Exportar registro y diagnóstico, reporte de crashes opt-in, FAQ (firewall, Bluetooth, batería por fabricante) | Imprescindible |
-| Legal | Licencia del repo, política de privacidad, revisión de GPLv2 (`pyvirtualcam`), justificación del FGS `specialUse` | **Imprescindible** para publicar |
-| Monetización | Si aplica: freemium (por ejemplo, gratis hasta 1080p/PCM y Pro con 4K, FX con ML y multicámara), o donaciones. Hoy no hay nada. | Nice-to-have |
-
-## 8. Roadmap recomendado
+## 8. Roadmap recomendado (actualizado)
 
 ### Fase 0 — Arreglos críticos (1-2 semanas)
 
-| Tarea | Esfuerzo | Depende de |
-|---|---|---|
-| Fix de `getAddress()` (API 28) y pasar `lintDebug` a verde | S | — |
-| Confirmación al aplicar un QR o deep link; rechazar hosts no privados; ignorar emparejamientos durante transmisiones | S | — |
-| `catch (e: Exception)` en todos los bucles de trabajo y validación de cabeceras (`rate`, `channels`, `codec`) | S | — |
-| Token de generación en los servicios (carrera de reinicio) y quitar los `join` del hilo principal | M | — |
-| Arreglar el botón de batería (pantalla de ajustes general) y el timeout de la grabación de prueba | S | — |
-| Commitear o descartar el retiro de "Perfiles"; borrar `pc.rar` y los `__pycache__` | S | — |
+| Tarea | Esfuerzo | Depende de | Estado |
+|---|---|---|---|
+| ~~Fix de `getAddress()` (API 28) y `lintDebug` en verde~~ | S | — | ✅ hecho |
+| ~~Confirmación al aplicar un QR o deep link, solo IPs privadas, bloqueado al transmitir~~ | S | — | ✅ hecho |
+| ~~`catch (Exception)` en los bucles y validación de cabeceras~~ | S | — | ✅ hecho |
+| ~~Commitear o descartar "Perfiles"~~ | S | — | ✅ hecho (PR #7) |
+| **UDP seguro:** clave por sesión, contador anti-replay, emisor fijado, sin TCP+UDP a la vez | M | — | **nuevo, P0** |
+| **Sesiones:** reemplazar solo tras un registro válido, "Clave nueva" que corte todo, tope de handshakes | S | — | **nuevo** |
+| **Atraso del parlante** (`available()`) con test de regresión | S | — | **nuevo** |
+| Token de generación en los servicios y sin `join` en el hilo principal | M | — | pendiente |
+| Botón de batería (pantalla de ajustes general) y timeout de la grabación | S | — | pendiente |
+| Borrar `pc.rar` y los `__pycache__` del disco | S | — | pendiente (el status decía "se borra") |
 
 ### Fase 1 — MVP sólido (3-5 semanas)
 
-| Tarea | Esfuerzo | Depende de |
-|---|---|---|
-| Emparejamiento autenticado: token aleatorio en el QR, HMAC de desafío en cada canal, peer fijado | M | Fase 0 |
-| Cifrado (TLS-PSK con el token, o Noise) para TCP; definir la política para UDP | L | Emparejamiento |
-| `PROTOCOL.md` versionado + tests de protocolo en Kotlin y Python + suite `pytest` (jitter, FX, settings) + CI (ruff, pytest, `gradlew lint test`) | M | — |
-| Manejo de permisos denegados, errores de red legibles, ícono adaptativo, splash | S | — |
-| targetSdk 36, release firmado, R8 | S | — |
-| `pyproject` + lock + PyInstaller + instalador (Inno Setup) con chequeo de VB-Cable/OBS | M | — |
-| Completar Ajustes (puertos de control y OBS), README actualizado, LICENSE, política de privacidad | S | — |
+| Tarea | Esfuerzo | Depende de | Estado |
+|---|---|---|---|
+| ~~Emparejamiento autenticado: clave en el QR + HMAC por canal~~ | M | — | ✅ hecho |
+| ~~Cifrado de TCP~~ | L | — | ✅ hecho |
+| ~~Suite de pytest/JUnit + CI~~ | M | — | ✅ hecho (falta ampliar) |
+| ~~LICENSE y README~~ | S | — | ✅ hecho |
+| QR oculto por defecto, ayudas y flujo de IP manual coherentes, "Olvidar teléfono" | S | Fase 0 | **nuevo** |
+| `PROTOCOL.md` con el handshake y los formatos; capturas reales en el README; reemplazar el status del repo | S | — | pendiente |
+| CI en `windows-latest`, cobertura, ataques como regresión, tests de `video_core`/`spk_core` | S | Fase 0 | pendiente |
+| Permisos denegados, errores de red legibles, ícono adaptativo, splash | S | — | pendiente |
+| `targetSdk 36`, edge-to-edge, release firmado, R8 | S | — | pendiente |
+| `pyproject` + lock + PyInstaller + instalador con chequeo de VB-Cable/OBS | M | — | pendiente |
+| Puertos de control y OBS en Ajustes de la PC, política de privacidad, clave en DPAPI/Keystore | S | — | pendiente |
 
 ### Fase 2 — Competitividad (1-2 meses)
-
-| Tarea | Esfuerzo | Depende de |
-|---|---|---|
-| Modo USB automático (`adb reverse` gestionado desde la PC) | M | Fase 1 |
-| Controles de cámara (tap-to-focus, zoom, exposición, linterna, selección de lente) desde el teléfono y desde la página Control | M | Fase 1 |
-| Vista previa local en el teléfono | S | — |
-| Sincronía A/V (timestamps comunes y compensación configurable) | M | `PROTOCOL.md` |
-| Onboarding en ambos clientes; a11y (contraste, teclado, TalkBack, 48 dp) | M | — |
-| Refactor: base común de servicios, `ViewModel`, partir `main_window.py` | M | Tests de Fase 1 |
-| Publicación (Play o releases en GitHub con actualizador) | M | Fase 1 |
+USB automático (M) · controles de cámara desde el teléfono y la PC (M) · vista previa local (S) · sincronía A/V (M, depende de `PROTOCOL.md`) · onboarding y a11y en los dos clientes (M) · refactor de servicios, ViewModel y `main_window.py` (M, con la red de tests de la Fase 1) · publicación en Play o GitHub Releases con actualizador (M).
 
 ### Fase 3 — Diferenciación (2-4 meses)
-
-| Tarea | Esfuerzo | Depende de |
-|---|---|---|
-| Supresión de ruido con ML (RNNoise o DeepFilterNet) en la cadena de voz | M | — |
-| Webcam virtual propia (Media Foundation, Windows 11) y micrófono virtual propio o guiado, para no depender de OBS ni de VB-Cable | L | Fase 2 |
-| Multicámara (varios teléfonos) | L | Emparejamiento |
-| Integración con Streamer Hub (kit de UI compartido, control desde el hub) | M | Kit extraído |
-| Cliente macOS | L | Core desacoplado de WASAPI |
+Supresión de ruido con ML (M) · webcam y micrófono virtuales propios (L) · multicámara (L, depende de la clave por dispositivo) · integración con Streamer Hub (M; el kit común ya está) · cliente macOS (L).
 
 ## 9. Riesgos y bloqueos
 
 | Tipo | Riesgo | Mitigación |
 |---|---|---|
-| Seguridad / privacidad | Espionaje de cámara y micrófono vía deep link + control remoto; inyección de audio y video en la LAN. Es el riesgo reputacional más grave si se publica así. | Fase 0 y Fase 1 (confirmación + autenticación + cifrado). |
-| Plataforma (Android) | Restricciones de servicios en primer plano (Android 14-16): `specialUse` revisado por Play, inicio desde segundo plano prohibido, optimizaciones de batería de cada fabricante. | Rediseñar el control remoto dentro de los FGS de mic y cámara; FAQ por fabricante. |
-| Plataforma (Play) | targetSdk 35 bloquea publicar; hace falta política de privacidad; la ficha de seguridad de los datos tiene que declarar transmisión de A/V. | Fase 1. |
-| Dependencia de terceros | VB-Cable (donationware, licencia propia) y OBS Virtual Camera instalados aparte; si cambian o no están, la feature principal no anda. Phone Link de Windows compite gratis en video. | Drivers o APIs propias a futuro (Fase 3); concentrar el valor en el audio y el combo. |
-| Legal / licencias | `pyvirtualcam` es GPLv2: distribuir un binario que la incluya condiciona la licencia del conjunto. El repo no tiene licencia. | Elegir una licencia compatible o aislar la vcam. *Esto no es asesoramiento legal: consultar si se va a distribuir comercialmente.* |
-| Técnico | Python + GIL para decodificar 4K y procesar audio en tiempo real: posible contención (no medida). | Medir; si hace falta, mover la decodificación a un proceso aparte o usar hwaccel en PyAV. |
-| Técnico | Python ≥ 3.12 requerido sin declarar; el `.bat` instala paquetes en el Python global en cada arranque. | Empaquetado en Fase 1. |
-| Proceso | Cero tests y desarrollo muy rápido (5 commits grandes en un día): alta probabilidad de regresiones. | CI en Fase 1. |
+| Seguridad | Inyección o secuestro del audio por UDP en redes compartidas; clave filtrada en un stream (QR visible); revocación que no revoca. El README promete más de lo que hay en UDP. | Fase 0 y 1 (N1, N3-N5). |
+| Plataforma Android | `targetSdk 35` bloquea la publicación en Play; `specialUse` revisado; batería según el fabricante. | Fase 1; rediseñar el control dentro de los FGS de mic y cámara. |
+| Calidad | Regresiones que los tests no ven: N2 entró con el cifrado porque nada prueba el parlante; el CI no corre en Windows. | Tests del parlante y de video, job en Windows. |
+| Dependencias de terceros | VB-Cable y OBS instalados aparte; Phone Link compite gratis en video. | Concentrar el valor en audio + combo; drivers propios en la Fase 3. |
+| Legal | GPLv2 de `pyvirtualcam` frente a una distribución binaria con licencia MIT; falta la política de privacidad. *No es asesoramiento legal.* | Nota de licencias de terceros; aislar la vcam o elegir una licencia compatible antes de distribuir binarios. |
+| Proceso | 7 PRs en un día, con merges seguidos que cancelaron 5 corridas del CI en `main`. | Mergear de a uno o desactivar `cancel-in-progress` en `main`. |
 
-## 10. Próximos 5 pasos (ordenados por impacto/esfuerzo)
+## 10. Próximos 5 pasos (por impacto/esfuerzo)
 
-1. **Confirmación obligatoria al aplicar un emparejamiento** (diálogo con nombre e IP, solo IPs privadas, bloqueado durante transmisiones). Cierra la cadena de espionaje más barata. *S*
-2. **Fix de API 28 en `MicDevices.kt:15` + `catch (Exception)` en los bucles de los 4 servicios + validar cabeceras de red**, y dejar `lintDebug` en verde. Elimina los crashes conocidos. *S*
-3. **Token de emparejamiento en el QR + autenticación HMAC en los 5 canales** (y fijar el peer en el UDP). Sin esto no hay forma responsable de distribuir la app. *M*
-4. **Suite de tests mínima + CI** (jitter buffer, parsers de `MIC2`/`CAM2`/`SPK1`, voice_fx, settings, `Pairing.parse`) y `PROTOCOL.md`. Protege los pasos siguientes. *M*
-5. **Empaquetado**: `pyproject` + lock + PyInstaller/instalador para la PC y release Android firmado con targetSdk 36, ícono propio y manejo de permisos denegados. Pasa de "funciona en mi PC" a "lo puede instalar otro". *M*
-
----
-
-<sub>Fuentes de la investigación de competidores: [DroidCam (dev47apps.com)](https://www.dev47apps.com/), [AudioRelay (audiorelay.net)](https://audiorelay.net/), [AlternativeTo: WO Mic](https://alternativeto.net/software/wo-mic), [Techjockey: AudioRelay](https://www.techjockey.com/detail/audiorelay), [Android Authority: Phone Link webcam](https://www.androidauthority.com/android-phone-webcam-phone-link-3421537/), [9to5Mac: Windows 11 Android webcam](https://9to5mac.com/2024/02/29/windows-11-borrowing-apples-iphone-as-a-webcam-feature-for-android/), [Android Developers: requisito de target SDK](https://developer.android.com/google/play/requirements/target-sdk). Los datos de Camo, Iriun, NVIDIA Broadcast y SteelSeries Sonar salen de conocimiento general y listados de terceros; no se verificaron en sus sitios oficiales.</sub>
+1. **Cerrar el UDP**: clave por sesión derivada de un handshake, contador de 64 bits con ventana anti-replay, emisor fijado y rechazo de UDP con TCP activo. Convertir `test_F5/F6/F9` en tests del proyecto. *M*
+2. **Sesiones bien cerradas**: reemplazar solo tras el primer registro válido, que "Clave nueva" corte las 4 sesiones, tope de handshakes en curso (`test_F1/F2/F3`). *S*
+3. **Arreglar el atraso del parlante** (`SecureLink.available()` o medición propia) con su test JUnit. *S*
+4. **Emparejamiento coherente en la UI**: QR oculto por defecto, ayudas sin "escribí la IP", `NotPaired` como error terminal con CTA, aviso si cambia la clave. *S*
+5. **Camino a publicar**: `targetSdk 36` + firma + R8 + ícono, política de privacidad, y el instalador de PC (`pyproject` + lock + PyInstaller). *M*
