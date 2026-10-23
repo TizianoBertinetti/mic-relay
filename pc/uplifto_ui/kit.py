@@ -29,6 +29,7 @@ from PySide6.QtGui import QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
+    QBoxLayout,
     QButtonGroup,
     QDialog,
     QFrame,
@@ -147,6 +148,7 @@ def button(text: str, variant: str | None = None, size: str | None = None, on_cl
         btn.setProperty("buttonSize", size)
     if tooltip:
         btn.setToolTip(tooltip)
+        btn.setAccessibleDescription(tooltip)   # el lector de pantalla también la lee
     if checkable:
         btn.setCheckable(True)
     if on_click is not None:
@@ -478,9 +480,46 @@ def column(*items, stretch_end: bool = True, spacing: int = GAP) -> QVBoxLayout:
     return col
 
 
-def columns(*cols, stretches: Sequence[int] | None = None, spacing: int = GAP) -> QHBoxLayout:
-    """Fila de columnas. Cada columna puede ser un layout, un widget o una lista de ellos."""
-    row = QHBoxLayout()
+class ColumnsLayout(QBoxLayout):
+    """Columnas lado a lado que pasan a ir una debajo de la otra si no entran en el ancho.
+
+    Sin esto, con la ventana chica (1080×680) la columna de la derecha quedaba cortada: la página
+    no tiene scroll horizontal y el contenido se salía por el costado."""
+
+    def __init__(self):
+        super().__init__(QBoxLayout.LeftToRight)
+
+    def _items(self):
+        return [self.itemAt(i) for i in range(self.count()) if not self.itemAt(i).isEmpty()]
+
+    def side_by_side_width(self) -> int:
+        """Ancho mínimo para que entren todas las columnas una al lado de la otra."""
+        items = self._items()
+        m = self.contentsMargins()
+        return (sum(it.minimumSize().width() for it in items) + self.spacing() * max(0, len(items) - 1)
+                + m.left() + m.right())
+
+    def setGeometry(self, rect):
+        wanted = (QBoxLayout.LeftToRight if rect.width() >= self.side_by_side_width()
+                  else QBoxLayout.TopToBottom)
+        if wanted != self.direction():
+            self.setDirection(wanted)
+        super().setGeometry(rect)
+
+    def minimumSize(self):
+        size = super().minimumSize()
+        if self.direction() == QBoxLayout.LeftToRight:
+            # Puede achicarse hasta la columna más ancha: ahí pasa a una debajo de la otra
+            m = self.contentsMargins()
+            widest = max((it.minimumSize().width() for it in self._items()), default=0)
+            size.setWidth(widest + m.left() + m.right())
+        return size
+
+
+def columns(*cols, stretches: Sequence[int] | None = None, spacing: int = GAP) -> ColumnsLayout:
+    """Fila de columnas. Cada columna puede ser un layout, un widget o una lista de ellos.
+    Si la ventana es angosta y no entran, van una debajo de la otra."""
+    row = ColumnsLayout()
     row.setContentsMargins(0, 0, 0, 0)
     row.setSpacing(spacing)
     for i, col in enumerate(cols):
@@ -513,6 +552,7 @@ class Panel(QFrame):
         mark.setObjectName("panelMark")
         mark.setFixedSize(6, 6)
         self._header_layout.addWidget(mark, 0, Qt.AlignVCenter)
+        self.setAccessibleName(title)
         self.title_label = QLabel(title.upper())
         self.title_label.setObjectName("panelTitle")
         self.title_label.setFont(theme.font("ui", 11, QFont.Bold, letter_spacing=0.9))
@@ -578,6 +618,11 @@ class FormGrid(QGridLayout):
             self.addLayout(field, self._row, 1)
         else:
             self.addWidget(field, self._row, 1)
+            # La etiqueta nombra al campo para el lector de pantalla
+            if isinstance(lbl, QLabel):
+                lbl.setBuddy(field)
+                if not field.accessibleName():
+                    field.setAccessibleName(lbl.text())
         self._row += 1
         if hint:
             self.addWidget(label(hint, "note", wrap=True), self._row, 1)
@@ -878,6 +923,10 @@ class ToolCard(QFrame):
         self.setObjectName("toolCard")
         self.setAttribute(Qt.WA_Hover, True)
         self.setCursor(Qt.PointingHandCursor)
+        # Con teclado también: Tab llega a la tarjeta y Enter o Espacio la abren (antes solo el mouse)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setAccessibleName(title)
+        self.setAccessibleDescription(description)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 13, 16, 14)
@@ -909,6 +958,12 @@ class ToolCard(QFrame):
         if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
             self.clicked.emit()
         super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.clicked.emit()
+            return
+        super().keyPressEvent(event)
 
 
 # ---------------------------------------------------------------------------
