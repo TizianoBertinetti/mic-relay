@@ -368,7 +368,7 @@ class MainWindow(QMainWindow):
 
         self.ip_box = QVBoxLayout()
         self.ip_box.setSpacing(6)
-        self.lbl_port = ui.label("", "fieldLabel")
+        self.lbl_port = ui.label("", "fieldLabel", wrap=True)
         refresh = ui.button("Actualizar", variant="ghost", size="small", on_click=self.refresh_ips)
         new_key = ui.button("Clave nueva", variant="ghost", size="small", on_click=self._new_pair_key)
         new_key.setToolTip("Desempareja todos los teléfonos: hay que volver a escanear el QR")
@@ -1022,8 +1022,8 @@ class MainWindow(QMainWindow):
         self.qr.set_text(pairing_uri(mic_core.primary_ip(), socket.gethostname(), s.port, s.cam_port, s.speaker_port,
                                      s.control_port, s.pair_key))
         # La huella deja comparar en el teléfono que el QR escaneado es el de esta PC
-        self.lbl_port.setText(f"Puertos: micrófono {self.settings.port} · cámara {self.settings.cam_port} · "
-                              f"huella {auth.fingerprint(self.settings.pair_key)[:8]}")
+        self.lbl_port.setText(f"Puertos: micrófono {s.port} · cámara {s.cam_port} · parlante {s.speaker_port} · "
+                              f"control {s.control_port} · huella {auth.fingerprint(s.pair_key)[:8]}")
 
     # ------------------------------------------------------------------ ajustes
     def _set(self, name: str, value):
