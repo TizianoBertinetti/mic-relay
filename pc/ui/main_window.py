@@ -718,12 +718,12 @@ class MainWindow(QMainWindow):
                 self.engine.start(self.settings.port, device)
             except OSError as exc:
                 self._mic_error = self._port_error("micrófono", self.settings.port, exc)
-                self.add_log("error", self._mic_error)
+                self.add_log("error", f"Micrófono: no se pudo abrir el puerto {self.settings.port} ({exc})")
         try:
             self.video.start(self.settings.cam_port)
         except OSError as exc:
             self._cam_error = self._port_error("cámara", self.settings.cam_port, exc)
-            self.add_log("error", self._cam_error)
+            self.add_log("error", f"Cámara: no se pudo abrir el puerto {self.settings.cam_port} ({exc})")
         if self.settings.speaker_enabled:
             self._start_speaker()
         if self._mic_error and self._cam_error:
@@ -737,7 +737,7 @@ class MainWindow(QMainWindow):
             self.speaker.start(self.settings.speaker_port)
         except OSError as exc:
             self._spk_error = self._port_error("parlante", self.settings.speaker_port, exc)
-            self.add_log("error", self._spk_error)
+            self.add_log("error", f"Parlante: no se pudo abrir el puerto {self.settings.speaker_port} ({exc})")
 
     def _spk_toggled(self, enabled: bool):
         self._set("speaker_enabled", enabled)
@@ -762,7 +762,7 @@ class MainWindow(QMainWindow):
     def _port_error(what: str, port: int, exc: OSError) -> str:
         busy = getattr(exc, "winerror", None) in (10013, 10048) or getattr(exc, "errno", None) == 98
         return (f"El puerto {port} ({what}) está ocupado por otro programa. Cambialo en Ajustes."
-                if busy else f"No se pudo abrir el puerto {port} ({what}): {exc}")
+                if busy else f"El puerto {port} ({what}) no se pudo abrir. Cambialo en Ajustes.")
 
     def restart_if_running(self):
         if self.running:
@@ -804,7 +804,8 @@ class MainWindow(QMainWindow):
         elif kind == "tone_done":
             self.btn_tone.setEnabled(True)
             if data.get("error"):
-                self.message("error", f"No se pudo reproducir: {data['error']}")
+                self.add_log("error", f"Prueba de audio: no se pudo reproducir el tono ({data['error']})")
+                self.message("error", "No se pudo reproducir el tono de prueba. Verificá la salida elegida.")
 
     def _refresh_state(self):
         mic, cam, spk = self.engine.state, self.video.state, self.speaker.state
@@ -1057,7 +1058,8 @@ class MainWindow(QMainWindow):
         try:
             set_windows_startup(enabled)
         except OSError as exc:
-            self.message("error", f"No se pudo cambiar el inicio con Windows: {exc}")
+            self.add_log("error", f"Inicio con Windows: no se pudo actualizar el registro ({exc})")
+            self.message("error", "No se pudo cambiar el inicio con Windows. Revisá los permisos de usuario.")
             self.chk_startup.blockSignals(True)
             self.chk_startup.setChecked(not enabled)
             self.chk_startup.blockSignals(False)
