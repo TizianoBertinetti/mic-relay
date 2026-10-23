@@ -628,11 +628,17 @@ class MainWindow(QMainWindow):
     def _build_log(self) -> QWidget:
         body, lay = ui.page_body(scroll=False)
         self.log = ui.log_list()
+        copy_btn = ui.button("Copiar", variant="ghost", size="small", on_click=self._copy_log)
         clear = ui.button("Limpiar", variant="ghost", size="small", on_click=lambda: self.log.clear())
-        panel = ui.Panel("Eventos", actions=[clear], grow=True)
+        panel = ui.Panel("Eventos", actions=[copy_btn, clear], grow=True)
         panel.add(self.log, 1)
         lay.addWidget(panel, 1)
         return body
+
+    def _copy_log(self):
+        lines = [self.log.item(i).text() for i in range(self.log.count())]
+        QApplication.clipboard().setText("\n".join(lines))
+        self.message("ok", "Registro copiado al portapapeles")
 
     def _build_settings(self) -> QWidget:
         body, lay = ui.page_body()
