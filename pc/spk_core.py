@@ -146,6 +146,13 @@ class SpeakerEngine:
                 break
             auth.accept_async(conn, addr, "spk", self._start_session, self._auth_failed)
 
+    def drop_sessions(self) -> None:
+        """Corta la sesión del teléfono (al cambiar la clave): tiene que volver a emparejarse."""
+        with self._session_lock:
+            session, self._session = self._session, None
+        if session is not None:
+            session.close()
+
     def _start_session(self, conn: socket.socket, addr) -> None:
         with self._session_lock:
             if self._stop.is_set():
