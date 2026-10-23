@@ -438,10 +438,10 @@ class MainWindow(QMainWindow):
         body, lay = ui.page_body()
 
         self.combo_device = QComboBox()
-        self.combo_device.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.combo_device.setMinimumContentsLength(24)
-        self.combo_device.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.combo_device.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.combo_device.activated.connect(self._device_changed)
+        self.combo_device.currentIndexChanged.connect(
+            lambda _i: self.combo_device.setToolTip(self.combo_device.currentText()))
         refresh = ui.button("Actualizar lista", variant="ghost", size="small", on_click=self.refresh_devices)
         self.cable_badge = ui.StatusBadge("", "idle")
         self.btn_tone = ui.button("Probar tono", on_click=self.play_tone,
@@ -473,12 +473,12 @@ class MainWindow(QMainWindow):
         latency.add(form2)
 
         install = ui.button("Abrir página de VB-Cable", on_click=lambda: QDesktopServices.openUrl(QUrl(VBCABLE_URL)))
-        help_panel = ui.Panel("¿No tenés cable virtual?")
-        help_panel.add(ui.label("Windows necesita un driver de audio virtual para mostrar un micrófono nuevo. "
-                                "VB-Cable es gratuito y se instala una sola vez.", wrap=True))
-        help_panel.add(ui.inline(install))
+        self.panel_no_cable = ui.Panel("¿No tenés cable virtual?")
+        self.panel_no_cable.add(ui.label("Windows necesita un driver de audio virtual para mostrar un micrófono nuevo. "
+                                         "VB-Cable es gratuito y se instala una sola vez.", wrap=True))
+        self.panel_no_cable.add(ui.inline(install))
 
-        lay.addLayout(ui.columns([output, latency], [help_panel], stretches=[3, 2]))
+        lay.addLayout(ui.columns([output, latency], [self.panel_no_cable], stretches=[3, 2]))
         lay.addStretch(1)
         return body
 
@@ -909,6 +909,11 @@ class MainWindow(QMainWindow):
             self.combo_device.addItem(f"{self.settings.device.split('|')[0]} (no disponible)", self.settings.device)
             idx = self.combo_device.count() - 1
         self.combo_device.setCurrentIndex(max(idx, 0))
+        for i in range(self.combo_device.count()):
+            self.combo_device.setItemData(i, self.combo_device.itemText(i), Qt.ToolTipRole)
+        self.combo_device.setToolTip(self.combo_device.currentText())
+        if hasattr(self, "panel_no_cable"):
+            self.panel_no_cable.setVisible(cable is None)
         if cable:
             self.cable_badge.set_state("ok", "VB-Cable detectado")
             self.sb_cable.set_status("ok", "detectado", "VB-Cable detectado")
