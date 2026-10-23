@@ -19,14 +19,18 @@ import javax.crypto.spec.SecretKeySpec
 /**
  * Emparejamiento autenticado y cifrado (ver pc/auth.py): la clave llega solo en el QR de la PC.
  *
- * TCP: la PC manda "MRA2" + reto (16 bytes); el teléfono responde HMAC-SHA256(clave, "micrelay|canal|" + reto)
- * y su propio reto (16 bytes). Desde ahí todo va en registros AES-256-GCM ([SecureLink]).
- * UDP: cada datagrama es nonce (12 bytes al azar) + AES-256-GCM con la clave de [udpKey].
+ * TCP ("MRA3"): la PC manda "MRA3" + su reto (16 bytes); el teléfono responde
+ * HMAC-SHA256(clave, "micrelay3|phone|canal|" + reto PC + reto teléfono) y su reto (16 bytes); la PC prueba
+ * que también tiene la clave con HMAC-SHA256(clave, "micrelay3|pc|canal|" + los dos retos), y el teléfono
+ * abre con un primer registro cifrado "MRA3 ok". Desde ahí todo va en registros AES-256-GCM ([SecureLink]).
+ * UDP: la clave es de la sesión TCP del micrófono ([SecureLink.udpKey]); cada datagrama es nonce (4 bytes en
+ * cero + contador de 8 bytes) + AES-256-GCM. La PC descarta los contadores repetidos.
  */
 object Auth {
     const val PREF_KEY = "pair_key"
     const val PREF_ID = "pair_id"
-    private const val MAGIC = "MRA2"
+    private const val MAGIC = "MRA3"
+    private val CONFIRM = "MRA3 ok".toByteArray()
     private const val NONCE_SIZE = 16
     const val UDP_NONCE_SIZE = 12
     const val GCM_TAG_SIZE = 16
@@ -71,13 +75,15 @@ object Auth {
         return mac.doFinal()
     }
 
-    fun response(key: ByteArray, channel: String, nonce: ByteArray): ByteArray =
-        hmac(key, "micrelay|$channel|".toByteArray(), nonce)
+    /** Prueba de que [who] ("phone" o "pc") tiene la clave, atada al canal y a los dos retos. */
+    fun response(key: ByteArray, who: String, channel: String, noncePc: ByteArray, noncePhone: ByteArray): ByteArray =
+        hmac(key, "micrelay3|$who|$channel|".toByteArray(), noncePc, noncePhone)
 
     fun sessionKey(key: ByteArray, channel: String, sender: String, noncePc: ByteArray, noncePhone: ByteArray): ByteArray =
         hmac(key, "micrelay|enc|$channel|$sender|".toByteArray(), noncePc, noncePhone)
 
-    fun udpKey(key: ByteArray): ByteArray = hmac(key, "micrelay|enc|mic-udp".toByteArray())
+    fun udpKey(key: ByteArray, noncePc: ByteArray, noncePhone: ByteArray): ByteArray =
+        hmac(key, "micrelay3|enc|mic-udp|".toByteArray(), noncePc, noncePhone)
 
     /**
      * Responde el reto de la PC y devuelve la conexión cifrada. Va justo después de conectar, antes de
@@ -95,23 +101,40 @@ object Auth {
             socket.soTimeout = previous
         }
         if (String(head, 0, MAGIC.length, Charsets.US_ASCII) != MAGIC) {
-            throw IOException("La PC usa otra versión del emparejamiento: actualizá Mic Relay en la PC")
+            throw IOException("La PC usa otra versión del emparejamiento: actualizá Mic Relay en la PC y en el teléfono")
         }
         val noncePc = head.copyOfRange(MAGIC.length, head.size)
         val noncePhone = ByteArray(NONCE_SIZE).also { random.nextBytes(it) }
         val out = socket.getOutputStream()
-        out.write(response(key, channel, noncePc) + noncePhone)
+        out.write(response(key, "phone", channel, noncePc, noncePhone) + noncePhone)
         out.flush()
-        return SecureLink(
+        val proof = ByteArray(32)
+        try {
+            socket.soTimeout = 5_000
+            DataInputStream(socket.getInputStream()).readFully(proof)
+        } catch (e: java.net.SocketTimeoutException) {
+            throw IOException("La PC no confirmó el emparejamiento")
+        } finally {
+            socket.soTimeout = previous
+        }
+        // Una PC que no tiene la clave no puede probarlo: no se le manda nada
+        if (!MessageDigest.isEqual(proof, response(key, "pc", channel, noncePc, noncePhone))) {
+            throw IOException("Esa PC no tiene la clave de este emparejamiento: escaneá su QR")
+        }
+        val link = SecureLink(
             socket.getInputStream(), out,
             sendKey = sessionKey(key, channel, "phone", noncePc, noncePhone),
             recvKey = sessionKey(key, channel, "pc", noncePc, noncePhone),
+            udpKey = udpKey(key, noncePc, noncePhone),
         )
+        link.output.write(CONFIRM)
+        link.output.flush()
+        return link
     }
 
-    /** Cifra un datagrama del micrófono; [nonce] fijo solo en los tests. */
-    fun udpSeal(udpKey: ByteArray, packet: ByteArray, length: Int, nonce: ByteArray? = null): ByteArray {
-        val iv = nonce ?: ByteArray(UDP_NONCE_SIZE).also { random.nextBytes(it) }
+    /** Cifra un datagrama del micrófono con la clave UDP de la sesión; [counter] no se repite nunca. */
+    fun udpSeal(udpKey: ByteArray, packet: ByteArray, length: Int, counter: Long): ByteArray {
+        val iv = ByteArray(UDP_NONCE_SIZE).also { for (i in 0 until 8) it[4 + i] = (counter shr (56 - 8 * i)).toByte() }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(udpKey, "AES"), GCMParameterSpec(128, iv))
         return iv + cipher.doFinal(packet, 0, length)
@@ -123,7 +146,14 @@ object Auth {
  * como nonce. [output] junta lo escrito y lo manda como un registro en cada `flush()`; [input] entrega el
  * texto descifrado. Un registro alterado o fuera de orden tira IOException y corta la conexión.
  */
-class SecureLink(rawIn: InputStream, private val rawOut: OutputStream, sendKey: ByteArray, recvKey: ByteArray) {
+class SecureLink(
+    rawIn: InputStream,
+    private val rawOut: OutputStream,
+    sendKey: ByteArray,
+    recvKey: ByteArray,
+    /** Clave del UDP de esta sesión (solo la usa el micrófono en modo UDP). */
+    val udpKey: ByteArray = ByteArray(0),
+) {
     private val sendSpec = SecretKeySpec(sendKey, "AES")
     private val recvSpec = SecretKeySpec(recvKey, "AES")
     private val sendCipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -203,7 +233,11 @@ class SecureLink(rawIn: InputStream, private val rawOut: OutputStream, sendKey: 
             n
         }
 
-        override fun available(): Int = synchronized(this) { plain.size - pos }
+        /**
+         * Lo ya descifrado más lo que espera en el socket (cifrado, con unos pocos bytes de cabecera y etiqueta
+         * por registro): sirve para medir el atraso, como el parlante, que tira audio viejo si se acumula.
+         */
+        override fun available(): Int = synchronized(this) { plain.size - pos + raw.available() }
 
         override fun close() = raw.close()
     }

@@ -66,6 +66,7 @@ class StreamService : Service() {
         private const val CHANNEL_ID = "mic_stream"
         private const val NOTIFICATION_ID = 1
         private const val MAX_BACKOFF_MS = 5_000L
+        private const val CODEC_OPUS_UDP = 2 // en la cabecera: el audio va por UDP con la clave de esta sesión
 
         private val _state = MutableStateFlow(StreamState())
         val state: StateFlow<StreamState> = _state
@@ -200,23 +201,43 @@ class StreamService : Service() {
             try {
                 val key = Auth.key(this)
                 if (effective == MODE_OPUS_UDP) {
-                    DatagramSocket().use { socket ->
-                        socket.connect(InetSocketAddress(host, port))
-                        connected = true
-                        var seq = 0
-                        val udpKey = Auth.udpKey(key)
-                        capture("$target · $label", effective) { data, len ->
-                            val packet = ByteArray(4 + len)
-                            packet[0] = 'M'.code.toByte()
-                            packet[1] = 'U'.code.toByte()
-                            packet[2] = (seq shr 8).toByte()
-                            packet[3] = seq.toByte()
-                            seq = (seq + 1) and 0xFFFF
-                            System.arraycopy(data, 0, packet, 4, len)
-                            // Cifrado: la PC descarta lo que no viene del teléfono emparejado
-                            val sealed = Auth.udpSeal(udpKey, packet, packet.size)
-                            socket.send(DatagramPacket(sealed, sealed.size))
+                    // El UDP va con la clave de una sesión TCP del micrófono, que queda abierta mientras dura:
+                    // si se corta, la PC deja de aceptar el audio y acá se reconecta.
+                    Socket().use { control ->
+                        control.keepAlive = true
+                        control.connect(InetSocketAddress(host, port), 4_000)
+                        val link = Auth.handshake(control, "mic", key)
+                        link.output.write(header(CODEC_OPUS_UDP))
+                        link.output.flush()
+                        val alive = java.util.concurrent.atomic.AtomicBoolean(true)
+                        val watcher = Thread({
+                            try {
+                                while (link.input.read() >= 0) { /* la PC no manda nada: solo se espera el cierre */ }
+                            } catch (e: IOException) {
+                                // cerrada o cortada: igual que el final
+                            }
+                            alive.set(false)
+                        }, "mic-udp-watch").apply { isDaemon = true; start() }
+                        DatagramSocket().use { socket ->
+                            socket.connect(InetSocketAddress(host, port))
+                            connected = true
+                            var seq = 0
+                            var counter = 0L
+                            capture("$target · $label", effective) { data, len ->
+                                if (!alive.get()) throw IOException("La PC cerró la sesión")
+                                val packet = ByteArray(4 + len)
+                                packet[0] = 'M'.code.toByte()
+                                packet[1] = 'U'.code.toByte()
+                                packet[2] = (seq shr 8).toByte()
+                                packet[3] = seq.toByte()
+                                seq = (seq + 1) and 0xFFFF
+                                System.arraycopy(data, 0, packet, 4, len)
+                                // Cifrado con la clave de la sesión y un contador que la PC no acepta dos veces
+                                val sealed = Auth.udpSeal(link.udpKey, packet, packet.size, counter++)
+                                socket.send(DatagramPacket(sealed, sealed.size))
+                            }
                         }
+                        watcher.interrupt()
                     }
                 } else {
                     Socket().use { socket ->

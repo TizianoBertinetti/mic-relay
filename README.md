@@ -59,7 +59,7 @@ micrófono y una cámara más, que Discord, OBS, Zoom, Meet o cualquier juego pu
 - **Descubrimiento automático:** la PC se anuncia en la red y el teléfono la encuentra sin escribir la IP.
 - **Emparejamiento por QR** (`micrelay://pair?...`), leído desde la app o con la cámara del sistema. El QR lleva una
   clave secreta: los cinco canales piden un reto HMAC con esa clave y la PC rechaza a cualquier otro teléfono
-  (ver `pc/auth.py`). Después todo viaja cifrado con AES-256-GCM (claves por sesión y por sentido); el UDP del micrófono también.
+  (ver `pc/auth.py`); la PC también prueba que tiene la clave. Después todo viaja cifrado con AES-256-GCM (claves por sesión y por sentido). El UDP del micrófono usa la clave de una sesión TCP que queda abierta mientras dura el audio, con un contador que la PC no acepta dos veces.
 - **Control remoto:** desde la PC se inicia/detiene la cámara, el micrófono y el parlante del teléfono y se
   cambia lente, resolución, fps, códec y modo de audio.
 - Reconexión automática, servicio en primer plano para sesiones largas, bandeja del sistema e inicio con Windows.
@@ -187,16 +187,21 @@ y en la app usá la IP `127.0.0.1`.
 
 Todos los enteros van en *big endian*; el audio es PCM 16-bit *little endian* mono.
 
+Cada conexión TCP empieza con el emparejamiento `MRA3` (detalle en `pc/auth.py`): la PC manda `MRA3` + su reto
+(16 bytes), el teléfono contesta HMAC-SHA256 de la clave sobre el canal y los dos retos (32 bytes) + su reto, la PC
+contesta su propia prueba (32 bytes) y el teléfono abre con un registro cifrado `MRA3 ok`. Desde ahí, lo que
+dice la tabla viaja dentro de registros AES-256-GCM: largo (u32) + cifrado + etiqueta (16 bytes).
+
 | Canal | Puerto | Transporte | Formato |
 |---|---|---|---|
 | Micrófono | 5005 | TCP | `MIC1` + rate (u32) + canales (u8) + bits (u8), luego PCM sin fin |
-| | | TCP | `MIC2` + lo mismo + códec (u8: 0 = PCM, 1 = Opus); con Opus, cada paquete va precedido de su largo (u16) |
-| | | UDP | datagramas `MU` + seq (u16) + paquete Opus de 20 ms a 48 kHz |
+| | | TCP | `MIC2` + lo mismo + códec (u8: 0 = PCM, 1 = Opus, 2 = Opus por UDP); con Opus, cada paquete va precedido de su largo (u16) |
+| | | UDP | con el códec 2: nonce (4 bytes en cero + contador u64) + AES-256-GCM de `MU` + seq (u16) + paquete Opus de 20 ms a 48 kHz, con la clave UDP de esa sesión TCP |
 | Cámara | 5006 | TCP | `CAM2` + códec (u8: 0 = JPEG, 1 = H.264); por paquete `>IHB` (largo, rotación, flags) + datos |
 | Enlace OBS | 5007 | HTTP | MJPEG en `http://127.0.0.1:5007/` |
 | Parlante | 5008 | TCP | `SPK1` + rate (u32) + canales (u8) + bits (u8), luego PCM entrelazado |
 | Control | 5009 | TCP | JSON, un mensaje por línea (`hello`, `state`, `result` / `camera`, `mic`, `speaker`, `get_state`) |
-| Descubrimiento | 5010 | UDP broadcast | `{"app": "micrelay", "v": 1, "name": ..., "mic": ..., "cam": ..., "spk": ..., "ctl": ...}` cada 2 s |
+| Descubrimiento | 5010 | UDP broadcast | `{"app": "micrelay", "v": 1, "name": ..., "mic": ..., "cam": ..., "spk": ..., "ctl": ..., "id": huella}` cada 2 s |
 
 Los detalles están documentados al principio de cada módulo de `pc/`.
 

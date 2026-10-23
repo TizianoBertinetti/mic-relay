@@ -32,7 +32,7 @@ MAGIC_V1 = b"MIC1"
 AUTH_FAIL = "no está emparejado (escaneá el QR de esta PC en el teléfono), descartado"
 MAGIC_V2 = b"MIC2"
 HEADER = struct.Struct(">4sIBB")
-CODEC_PCM, CODEC_OPUS = 0, 1
+CODEC_PCM, CODEC_OPUS, CODEC_OPUS_UDP = 0, 1, 2   # 2: Opus por UDP, con la clave de esta sesión TCP
 UDP_MAGIC = b"MU"
 DEFAULT_PORT = 5005
 DEAD_PEER_TIMEOUT_S = 10.0
@@ -309,6 +309,7 @@ class Engine:
         self._accept_thread: threading.Thread | None = None
         self._udp_thread: threading.Thread | None = None
         self._session: _Session | None = None
+        self._udp_bind: _UdpBinding | None = None   # la sesión TCP que habilitó el UDP (y su clave)
         self._stop = threading.Event()
         self._session_lock = threading.Lock()
         self._peak = 0.0
@@ -448,6 +449,14 @@ class Engine:
                 break
             auth.accept_async(conn, addr, "mic", lambda c, a: self._start_session(c, a, device), self._auth_failed)
 
+    def drop_sessions(self) -> None:
+        """Corta la sesión del teléfono (al cambiar la clave): tiene que volver a emparejarse."""
+        with self._session_lock:
+            session, self._session = self._session, None
+            self._udp_bind = None
+        if session is not None:
+            session.close()
+
     def _start_session(self, conn: socket.socket, addr, device: OutputDevice) -> None:
         with self._session_lock:
             if self._stop.is_set():
@@ -464,35 +473,41 @@ class Engine:
         self._log("warn", f"{peer}: {AUTH_FAIL}")
 
     def _udp_loop(self, sock: socket.socket, device: OutputDevice) -> None:
+        """Solo acepta datagramas de la sesión TCP que pidió el UDP: su clave, su IP y contadores nuevos."""
         playback: _Playback | None = None
         decoder: _OpusDecoder | None = None
+        owner: _UdpBinding | None = None
         last_seq: int | None = None
-        last_rx = 0.0
-        peer = ""
 
         def close_stream():
-            nonlocal playback, decoder, last_seq
+            nonlocal playback, decoder, last_seq, owner
             if playback is not None:
                 playback.close()
-            playback, decoder, last_seq = None, None, None
+            playback, decoder, last_seq, owner = None, None, None, None
 
         try:
             while not self._stop.is_set():
                 try:
                     data, addr = sock.recvfrom(4096)
                 except socket.timeout:
-                    if playback is not None and time.monotonic() - last_rx > UDP_IDLE_TIMEOUT_S:
-                        self._log("warn", f"{peer} dejó de enviar audio (UDP)")
+                    bind = self._udp_bind
+                    if playback is not None and (bind is not owner or
+                                                 time.monotonic() - owner.last_rx > UDP_IDLE_TIMEOUT_S):
                         close_stream()
-                        self._set_state("listening", "")
                     continue
                 except OSError:
                     break
-                data = auth.udp_open(data)
-                if data is None or len(data) < 5 or data[:2] != UDP_MAGIC:
-                    continue  # ajeno o sin la etiqueta del teléfono emparejado
-                now = time.monotonic()
-                if playback is None:
+                bind = self._udp_bind
+                if bind is None or addr[0] != bind.ip:
+                    continue  # sin sesión que lo habilite, o de otra compu
+                opened = auth.udp_open(data, bind.key)
+                if opened is None or not bind.window.accept(opened[0]):
+                    continue  # ajeno, de otra sesión, repetido o muy viejo
+                data = opened[1]
+                if len(data) < 5 or data[:2] != UDP_MAGIC:
+                    continue
+                if owner is not bind:
+                    close_stream()
                     try:
                         playback = _Playback(self, device, OPUS_RATE)
                         decoder = _OpusDecoder()
@@ -500,11 +515,8 @@ class Engine:
                         self._log("error", f"Error de audio: {exc}")
                         time.sleep(1.0)
                         continue
-                    peer = addr[0]
-                    self.mode_name = "Opus · UDP"
-                    self._set_state("connected", peer)
-                    self._log("ok", f"{peer} conectado (Opus por UDP)")
-                last_rx = now
+                    owner = bind
+                bind.last_rx = time.monotonic()
                 self._bytes += len(data)
                 seq = struct.unpack(">H", data[2:4])[0]
                 pcm = b""
@@ -523,6 +535,15 @@ class Engine:
                 playback.push(pcm)
         finally:
             close_stream()
+
+
+class _UdpBinding:
+    """Lo que habilita una sesión TCP para el UDP: su clave, la IP del teléfono y la ventana anti-replay."""
+
+    def __init__(self, session: _Session, key: bytes, ip: str) -> None:
+        self.session, self.key, self.ip = session, key, ip
+        self.window = auth.ReplayWindow()
+        self.last_rx = time.monotonic()
 
 
 class _Session(threading.Thread):
@@ -552,8 +573,12 @@ class _Session(threading.Thread):
             elif magic != MAGIC_V1:
                 eng._log("warn", f"{peer}: cabecera no válida, descartado")
                 return
-            if channels != 1 or bits != 16 or codec not in (CODEC_PCM, CODEC_OPUS):
+            if channels != 1 or bits != 16 or codec not in (CODEC_PCM, CODEC_OPUS, CODEC_OPUS_UDP):
                 eng._log("warn", f"{peer}: formato de audio no soportado, descartado")
+                return
+            if codec == CODEC_OPUS_UDP:
+                connected = True
+                self._hold_udp(peer)
                 return
             playback = _Playback(eng, self.device, rate)
             connected = True
@@ -575,6 +600,31 @@ class _Session(threading.Thread):
                 playback.close()
             if connected and eng._session is self and not eng._stop.is_set():
                 eng._set_state("listening", "")
+
+    def _hold_udp(self, peer: str) -> None:
+        """El audio llega por UDP con la clave de esta sesión; la conexión TCP queda abierta como señal de
+        vida (al cerrarse, o si el UDP se corta, se deja de aceptar)."""
+        eng = self.engine
+        key = getattr(self.conn, "udp_key", b"")
+        if not key:
+            raise ConnectionError("sesión sin clave UDP")
+        bind = _UdpBinding(self, key, peer)
+        eng.mode_name = "Opus · UDP"
+        eng._udp_bind = bind
+        eng._set_state("connected", peer)
+        eng._log("ok", f"{peer} conectado (Opus por UDP)")
+        try:
+            self.conn.settimeout(1.0)
+            while not eng._stop.is_set():
+                try:
+                    if not self.conn.recv(64):
+                        raise ConnectionError("el teléfono cerró la conexión")
+                except socket.timeout:
+                    if time.monotonic() - bind.last_rx > DEAD_PEER_TIMEOUT_S:
+                        raise ConnectionError("dejó de enviar audio por UDP") from None
+        finally:
+            if eng._udp_bind is bind:
+                eng._udp_bind = None
 
     def _stream_pcm(self, playback: _Playback) -> None:
         eng = self.engine
