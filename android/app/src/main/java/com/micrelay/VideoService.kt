@@ -569,7 +569,7 @@ class VideoService : LifecycleService() {
                     running = false
                     stopSelf()
                 }
-                _state.value = StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName)
+                _state.value = StreamState(Phase.RETRYING, Errors.human(e))
             } catch (e: RuntimeException) {
                 // Un error del sistema no debe cerrar la app: se reintenta
                 _state.value = StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName)
