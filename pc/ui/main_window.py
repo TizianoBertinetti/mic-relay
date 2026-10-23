@@ -7,8 +7,8 @@ import socket
 import threading
 import time
 
-from PySide6.QtCore import QObject, QRectF, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QDesktopServices, QPainter, QPixmap
+from PySide6.QtCore import QObject, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -44,7 +44,7 @@ from video_core import VideoEngine
 from . import ui_kit as ui
 from .control_page import ControlPage
 from .qr_widget import QrWidget, pairing_uri
-from .ui_theme import app_icon, theme
+from .ui_theme import app_icon, paint_seal, theme
 from .voice_page import VoicePage
 
 VBCABLE_URL = "https://vb-audio.com/Cable/"
@@ -332,11 +332,36 @@ class MainWindow(QMainWindow):
         self._msg_timer.setSingleShot(True)
         self._msg_timer.timeout.connect(lambda: self.sb_message.setText(""))
 
+    @staticmethod
+    def _make_tray_icon(connected: bool) -> QIcon:
+        icon = QIcon()
+        t = ui.PALETTES["light"]
+        for size in (16, 20, 24, 32, 40, 48, 64):
+            pix = QPixmap(size, size)
+            pix.fill(Qt.transparent)
+            p = QPainter(pix)
+            p.setRenderHint(QPainter.Antialiasing, True)
+            paint_seal(p, QRectF(0, 0, size, size), QColor(t["shu"]), QColor(t["on_shu"]))
+            if connected:
+                dot_radius = max(2.5, size * 0.22)
+                cx = size - dot_radius - max(1.0, size * 0.05)
+                cy = size - dot_radius - max(1.0, size * 0.05)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(255, 255, 255))
+                p.drawEllipse(QPointF(cx, cy), dot_radius + 1.2, dot_radius + 1.2)
+                p.setBrush(theme.state_color("ok", "dot"))
+                p.drawEllipse(QPointF(cx, cy), dot_radius, dot_radius)
+            p.end()
+            icon.addPixmap(pix)
+        return icon
+
     def _build_tray(self):
         self.tray: QSystemTrayIcon | None = None
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
-        self.tray = QSystemTrayIcon(app_icon(), self)
+        self._tray_icon_idle = app_icon()
+        self._tray_icon_connected = self._make_tray_icon(connected=True)
+        self.tray = QSystemTrayIcon(self._tray_icon_idle, self)
         self.tray.setToolTip("Mic Relay")
         menu = QMenu()
         show = QAction("Mostrar ventana", menu)
@@ -868,6 +893,7 @@ class MainWindow(QMainWindow):
         if self.tray is not None:
             self.tray_toggle.setText("Detener receptor" if running else "Iniciar receptor")
             self.tray.setToolTip(f"Mic Relay — {text}")
+            self.tray.setIcon(self._tray_icon_connected if state == "connected" else self._tray_icon_idle)
 
     def _tick(self):
         peak = self.engine.take_level()
