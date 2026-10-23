@@ -48,3 +48,29 @@ def test_mutable_defaults_are_not_shared():
 def test_startup_command_points_to_hub():
     cmd = settings._startup_command()
     assert "mic_hub.pyw" in cmd and cmd.endswith("--minimized")
+
+
+def test_corrupt_file_is_kept_aside(config):
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text("{no es json", encoding="utf-8")
+    Settings.load()
+    assert config.with_suffix(".json.corrupto").read_text(encoding="utf-8") == "{no es json"
+
+
+def test_wrong_types_and_ports_fall_back(config):
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({"port": "5005", "cam_port": 80, "gain_pct": 150, "muted": "si"}), encoding="utf-8")
+    s = Settings.load()
+    assert (s.port, s.cam_port, s.gain_pct, s.muted) == (5005, 5006, 150, False)
+
+
+def test_pair_key_is_not_saved_in_clear(config):
+    import sys
+
+    s = Settings(pair_key="q" * 43)
+    s.save()
+    raw = json.loads(config.read_text(encoding="utf-8"))
+    if sys.platform == "win32":
+        assert raw["pair_key"].startswith("dpapi:") and "q" * 43 not in raw["pair_key"]
+    assert Settings.load().pair_key == "q" * 43
+    assert not config.with_suffix(".json.tmp").exists()
