@@ -31,3 +31,4 @@ backups/
 .coverage
 htmlcov/
 .vscode/
+keystore.properties
