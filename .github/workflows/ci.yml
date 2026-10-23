@@ -15,8 +15,8 @@ jobs:
     name: PC (Python)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -30,6 +30,22 @@ jobs:
       - name: Pruebas (pytest)
         run: pytest
 
+  pc-windows:
+    # La app de PC es solo para Windows (WASAPI, DPAPI, registro): las pruebas también corren ahí
+    name: PC (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: pc/requirements-dev.txt
+      - name: Dependencias
+        run: pip install -r pc/requirements-dev.txt
+      - name: Pruebas (pytest)
+        run: pytest
+
   android:
     name: Android (Kotlin)
     runs-on: ubuntu-latest
@@ -37,8 +53,8 @@ jobs:
       run:
         working-directory: android
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
