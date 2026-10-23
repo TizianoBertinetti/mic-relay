@@ -520,6 +520,8 @@ class MainWindow(QMainWindow):
         self.settings.pair_key = auth.new_key()
         self.settings.save()
         auth.set_key(self.settings.pair_key)
+        for engine in (self.engine, self.video, self.speaker, self.control):
+            engine.drop_sessions()      # quien estaba conectado con la clave vieja queda afuera
         self._update_port_label()
         self.add_log("warn", "Clave de emparejamiento nueva: escaneá el QR otra vez en el teléfono")
 

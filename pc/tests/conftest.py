@@ -43,10 +43,11 @@ def phone_connect(port: int, channel: str):
     return auth.client_handshake(sock, channel, auth.decode_key(TEST_KEY))
 
 
-def udp_packet(body: bytes) -> bytes:
+def udp_packet(body: bytes, key: bytes, counter: int) -> bytes:
+    """Un datagrama del micrófono como lo arma el teléfono, con la clave UDP de su sesión."""
     import auth
 
-    return auth.udp_seal(body, auth.decode_key(TEST_KEY))
+    return auth.udp_seal(body, key, counter)
 
 
 @pytest.fixture

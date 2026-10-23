@@ -132,17 +132,83 @@ def test_receives_opus_over_tcp(engine):
         assert engine.mode_name == "Opus · TCP"
 
 
+def udp_session(engine: Engine):
+    """Como el teléfono en modo UDP: abre la sesión TCP del micrófono, pide el UDP y espera que la PC lo habilite."""
+    previous = engine._udp_bind
+    sock = connect(engine.port)
+    sock.sendall(HEADER.pack(b"MIC2", 48_000, 1, 16) + bytes([mic_core.CODEC_OPUS_UDP]))
+    assert wait_for(lambda: engine._udp_bind is not None and engine._udp_bind is not previous)
+    return sock
+
+
+def send_udp(port: int, key: bytes, counter: int, seq: int, payload: bytes) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.sendto(udp_packet(b"MU" + struct.pack(">H", seq) + payload, key, counter), ("127.0.0.1", port))
+
+
 def test_receives_opus_over_udp_and_counts_losses(engine):
     packets = opus_packets(6)
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+    with udp_session(engine) as sock:
+        assert wait_for(lambda: engine.mode_name == "Opus · UDP")
         for seq in (0, 1, 4, 5):  # faltan el 2 y el 3
-            udp.sendto(udp_packet(b"MU" + struct.pack(">H", seq) + packets[seq]), ("127.0.0.1", engine.port))
-        udp.sendto(udp_packet(b"MU" + struct.pack(">H", 1) + packets[1]), ("127.0.0.1", engine.port))  # repetido
-        udp.sendto(b"basura", ("127.0.0.1", engine.port))
-        udp.sendto(b"MU" + struct.pack(">H", 9) + packets[0], ("127.0.0.1", engine.port))  # sin etiqueta
+            send_udp(engine.port, sock.udp_key, seq, seq, packets[seq])
+        send_udp(engine.port, sock.udp_key, 1, 1, packets[1])  # repetido: lo descarta la ventana
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.sendto(b"basura", ("127.0.0.1", engine.port))
+            udp.sendto(b"MU" + struct.pack(">H", 9) + packets[0], ("127.0.0.1", engine.port))  # sin cifrar
         assert wait_for(lambda: engine.lost == 2)
-    assert engine.state == "connected"
-    assert engine.mode_name == "Opus · UDP"
+        assert engine.state == "connected"
+    assert wait_for(lambda: engine.state == "listening")
+
+
+def test_udp_without_its_tcp_session_is_ignored(engine):
+    """F5: los datagramas de una sesión anterior (o sin sesión) no suenan, aunque sean auténticos."""
+    packets = opus_packets(3)
+    with udp_session(engine) as sock:
+        old_key = sock.udp_key
+        send_udp(engine.port, old_key, 0, 0, packets[0])
+        assert wait_for(lambda: playback() is not None and playback().data)
+    assert wait_for(lambda: engine.state == "listening")
+    before = len(FakePlayback.instances)
+    send_udp(engine.port, old_key, 1, 1, packets[1])        # replay sin sesión
+    with udp_session(engine) as sock:
+        assert wait_for(lambda: engine.mode_name == "Opus · UDP" and engine._udp_bind is not None)
+        send_udp(engine.port, old_key, 2, 2, packets[2])    # replay de la sesión vieja dentro de la nueva
+        import time
+        time.sleep(0.3)
+        assert len(FakePlayback.instances) == before        # nada abrió una salida de audio
+        send_udp(engine.port, sock.udp_key, 0, 0, packets[0])
+        assert wait_for(lambda: len(FakePlayback.instances) == before + 1)
+
+
+def test_one_captured_datagram_cannot_hijack_the_stream(engine):
+    """F6: un contador altísimo de otra sesión no hace descartar el audio legítimo."""
+    packets = opus_packets(4)
+    with udp_session(engine) as first:
+        stolen = first.udp_key
+    assert wait_for(lambda: engine.state == "listening")
+    with udp_session(engine) as sock:
+        assert wait_for(lambda: engine._udp_bind is not None)
+        send_udp(engine.port, stolen, 10**9, 60000, packets[0])
+        for n in range(4):
+            send_udp(engine.port, sock.udp_key, n, n, packets[n])
+        assert wait_for(lambda: playback() is not None and len(playback().data) >= 960 * 2 * 3)
+        assert engine.lost == 0
+
+
+def test_udp_is_refused_while_audio_goes_by_tcp(engine):
+    """F9: con el micrófono por TCP no se abre una segunda salida por UDP."""
+    packets = opus_packets(2)
+    with udp_session(engine) as old:
+        old_key = old.udp_key
+    assert wait_for(lambda: engine.state == "listening")
+    with connect(engine.port) as sock:
+        sock.sendall(HEADER.pack(b"MIC1", 48_000, 1, 16) + b"\x01\x00")
+        assert wait_for(lambda: len(FakePlayback.instances) == 1)
+        send_udp(engine.port, old_key, 5, 5, packets[0])
+        import time
+        time.sleep(0.3)
+        assert len(FakePlayback.instances) == 1
 
 
 def test_new_connection_replaces_previous(engine):
