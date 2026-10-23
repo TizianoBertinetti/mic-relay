@@ -54,6 +54,21 @@ LIGHT = {"stopped": "idle", "listening": "warn", "connected": "ok"}
 LOG_MARK = {"ok": ui.MARK_OK, "warn": ui.MARK_WARN, "error": ui.MARK_ERROR, "idle": "-"}
 
 
+class StatusItem(ui.StatusBadge):
+    """Elemento de la barra de estado: luz + prefijo y estado en texto."""
+
+    def __init__(self, prefix: str, status: str = "", state: str = "idle", parent=None):
+        self._prefix = prefix
+        self._status = status
+        super().__init__(text=status, state=state, plain=True,
+                         label=f"{prefix}: {status}" if status else prefix, parent=parent)
+
+    def set_status(self, state: str, status: str, tooltip: str | None = None):
+        self._status = status
+        self._label = f"{self._prefix}: {status}" if status else self._prefix
+        self.set_state(state, tooltip if tooltip is not None else status)
+
+
 class Bridge(QObject):
     """Pasa los eventos de los motores (otros hilos) al hilo de la interfaz."""
 
@@ -302,9 +317,9 @@ class MainWindow(QMainWindow):
         hl = QHBoxLayout(holder)
         hl.setContentsMargins(12, 0, 0, 0)
         hl.setSpacing(18)
-        self.sb_receiver = ui.StatusBadge("Detenido", "idle", plain=True, label="Receptor")
-        self.sb_cable = ui.StatusBadge("", "idle", plain=True, label="Cable virtual")
-        self.sb_vcam = ui.StatusBadge("", "idle", plain=True, label="Cámara virtual")
+        self.sb_receiver = StatusItem("Receptor", "detenido", "idle")
+        self.sb_cable = StatusItem("Cable virtual", "no detectado", "idle")
+        self.sb_vcam = StatusItem("Cámara virtual", "desactivada", "idle")
         hl.addWidget(self.sb_receiver)
         hl.addWidget(self.sb_cable)
         hl.addWidget(self.sb_vcam)
@@ -799,7 +814,8 @@ class MainWindow(QMainWindow):
         text = names[state]
         light = LIGHT[state]
         self.header_badge.set_state(light, text)
-        self.sb_receiver.set_state(light, text)
+        sb_texts = {"stopped": "detenido", "listening": "escuchando", "connected": "conectado"}
+        self.sb_receiver.set_status(light, sb_texts[state], text)
         self.spk_badge.set_state(LIGHT[spk], names[spk])
 
         running = state != "stopped"
@@ -894,10 +910,10 @@ class MainWindow(QMainWindow):
         self.combo_device.setCurrentIndex(max(idx, 0))
         if cable:
             self.cable_badge.set_state("ok", "VB-Cable detectado")
-            self.sb_cable.set_state("ok", "VB-Cable detectado")
+            self.sb_cable.set_status("ok", "detectado", "VB-Cable detectado")
         else:
             self.cable_badge.set_state("warn", "VB-Cable no detectado")
-            self.sb_cable.set_state("warn", "VB-Cable no detectado")
+            self.sb_cable.set_status("warn", "no detectado", "VB-Cable no detectado")
 
     def _device_changed(self, _index: int):
         self._set("device", self.combo_device.currentData() or "")
@@ -976,16 +992,16 @@ class MainWindow(QMainWindow):
         available, reason = video_core.vcam_available()
         if self.video.vcam_running:
             self.vcam_badge.set_state("ok", "Cámara virtual activa")
-            self.sb_vcam.set_state("ok", "Cámara virtual activa")
+            self.sb_vcam.set_status("ok", "activa", "Cámara virtual activa")
         elif error:
             self.vcam_badge.set_state("error", error[:70])
-            self.sb_vcam.set_state("error", error)
+            self.sb_vcam.set_status("error", "error", error)
         elif available:
             self.vcam_badge.set_state("idle", "Disponible, desactivada")
-            self.sb_vcam.set_state("idle", "Disponible, desactivada")
+            self.sb_vcam.set_status("idle", "desactivada", "Disponible, desactivada")
         else:
             self.vcam_badge.set_state("warn", reason[:70])
-            self.sb_vcam.set_state("warn", reason)
+            self.sb_vcam.set_status("warn", "no disponible", reason)
 
     # ------------------------------------------------------------------ red
     def refresh_ips(self):
