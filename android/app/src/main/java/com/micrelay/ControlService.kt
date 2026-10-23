@@ -256,6 +256,15 @@ class ControlService : Service() {
     private fun handle(cmd: JSONObject): JSONObject? {
         val prefs = getSharedPreferences("mic", Context.MODE_PRIVATE)
         val action = cmd.optString("action")
+        // Lista blanca de valores: aunque la PC esté autenticada, no se guarda cualquier cosa en las preferencias
+        ControlCommands.problem(
+            height = if (cmd.has("height")) cmd.optInt("height", -1) else null,
+            fps = if (cmd.has("fps")) cmd.optInt("fps", -1) else null,
+            codec = if (cmd.has("codec")) cmd.optString("codec") else null,
+            mode = if (cmd.has("mode")) cmd.optString("mode") else null,
+            mic = if (cmd.has("mic")) cmd.optString("mic") else null,
+            action = action,
+        )?.let { return result(false, it) }
         return when (cmd.optString("cmd")) {
             "get_state" -> null
             "camera" -> {
