@@ -7,6 +7,9 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.Socket
 
 /** Mismos vectores que pc/auth.py: si cambian de un lado, falla acá. */
@@ -27,10 +30,15 @@ class AuthTest {
 
     @Test
     fun challengeResponseMatchesThePc() {
-        val nonce = ByteArray(16) { it.toByte() }
+        val noncePc = ByteArray(16) { it.toByte() }
+        val noncePhone = ByteArray(16) { (it + 16).toByte() }
         assertEquals(
-            "86c5fa9002e3805c2c7daadc93e12c48b6a58d60f38c5d6ceec088c6b3e3f13e",
-            hex(Auth.response(key, "mic", nonce)),
+            "b120c09f791a8c91ce303470c76df61eccb22a4bfbc8a44026261c9802edec62",
+            hex(Auth.response(key, "phone", "mic", noncePc, noncePhone)),
+        )
+        assertEquals(
+            "6a587c069b06b4d658b8ca537db9574140dfd50fa61ef0d77e61da81b399d64a",
+            hex(Auth.response(key, "pc", "mic", noncePc, noncePhone)),
         )
     }
 
@@ -40,10 +48,12 @@ class AuthTest {
         val noncePhone = ByteArray(16) { (it + 16).toByte() }
         val sessionKey = Auth.sessionKey(key, "cam", "phone", noncePc, noncePhone)
         assertEquals("558ea7a51473a42a8594c24f075ac10f9a6b27341d9bc3c6999cd0c4c005cc29", hex(sessionKey))
+        val udpKey = Auth.udpKey(key, noncePc, noncePhone)
+        assertEquals("ea6efbfa529a104c897f98442d7468f91e27aaf06651881b8c5e868d101bb94e", hex(udpKey))
         val packet = "MU".toByteArray() + byteArrayOf(0, 1) + "opus".toByteArray()
         assertEquals(
-            "00000000000000000000000046b1ee4c8d8e2b3e8547e6f25b0ed71642a1ccf928ab4fdd",
-            hex(Auth.udpSeal(Auth.udpKey(key), packet, packet.size, ByteArray(12))),
+            "0000000000000000000000078576dcbaa0ec27a4d4d387ecb187d1c0d60b9d27a2fc1009",
+            hex(Auth.udpSeal(udpKey, packet, packet.size, 7)),
         )
         // segundo registro (contador 1): mismo cable que arma la PC
         val wire = ByteArrayOutputStream()
@@ -82,20 +92,61 @@ class AuthTest {
     }
 
     @Test
-    fun handshakeAnswersTheChallenge() {
-        val nonce = ByteArray(16) { (it * 3).toByte() }
-        val sent = ByteArrayOutputStream()
-        val socket = object : Socket() {
-            private var timeout = 0
-            private val input = ByteArrayInputStream("MRA2".toByteArray() + nonce)
-            override fun getInputStream() = input
-            override fun getOutputStream() = sent
-            override fun getSoTimeout() = timeout
-            override fun setSoTimeout(t: Int) { timeout = t }
+    fun availableCountsAudioStillWaitingInTheSocket() {
+        // N2: el parlante mide el atraso con available(); tiene que ver los registros que todavía no se leyeron
+        val a = ByteArray(32) { 1 }
+        val b = ByteArray(32) { 2 }
+        val wire = ByteArrayOutputStream()
+        val sender = SecureLink(ByteArrayInputStream(ByteArray(0)), wire, a, b)
+        repeat(25) { sender.output.write(ByteArray(3840)); sender.output.flush() }   // 500 ms de 48 kHz estéreo
+        val receiver = SecureLink(ByteArrayInputStream(wire.toByteArray()), ByteArrayOutputStream(), b, a)
+        receiver.input.read()
+        assert(receiver.input.available() >= 24 * 3840) { "available() = ${receiver.input.available()}" }
+    }
+
+    /** Una PC de prueba en otro hilo: reta, verifica, prueba (o no) que tiene la clave y lee el primer registro. */
+    private fun fakePc(pcKey: ByteArray, channel: String, result: java.util.concurrent.atomic.AtomicReference<String>): ServerSocket {
+        val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        Thread {
+            server.accept().use { conn ->
+                val noncePc = ByteArray(16) { (it * 3).toByte() }
+                conn.getOutputStream().write("MRA3".toByteArray() + noncePc)
+                val answer = ByteArray(48).also { DataInputStream(conn.getInputStream()).readFully(it) }
+                val noncePhone = answer.copyOfRange(32, 48)
+                val phoneOk = answer.copyOf(32).contentEquals(Auth.response(pcKey, "phone", channel, noncePc, noncePhone))
+                conn.getOutputStream().write(Auth.response(pcKey, "pc", channel, noncePc, noncePhone))
+                val link = SecureLink(
+                    conn.getInputStream(), conn.getOutputStream(),
+                    Auth.sessionKey(pcKey, channel, "pc", noncePc, noncePhone),
+                    Auth.sessionKey(pcKey, channel, "phone", noncePc, noncePhone),
+                )
+                val first = runCatching { ByteArray(7).also { DataInputStream(link.input).readFully(it) } }.getOrNull()
+                result.set("$phoneOk ${first?.let { String(it) }}")
+            }
+        }.start()
+        return server
+    }
+
+    @Test
+    fun handshakeIsMutualAndConfirmed() {
+        val result = java.util.concurrent.atomic.AtomicReference<String>()
+        fakePc(key, "cam", result).use { server ->
+            Socket(InetAddress.getLoopbackAddress(), server.localPort).use { Auth.handshake(it, "cam", key) }
         }
-        Auth.handshake(socket, "cam", key)
-        val answer = sent.toByteArray()
-        assertEquals(48, answer.size) // respuesta + reto del teléfono
-        assertArrayEquals(Auth.response(key, "cam", nonce), answer.copyOf(32))
+        repeat(50) { if (result.get() == null) Thread.sleep(20) }
+        assertEquals("true MRA3 ok", result.get())
+    }
+
+    @Test
+    fun aPcWithoutTheKeyIsRefused() {
+        val result = java.util.concurrent.atomic.AtomicReference<String>()
+        val otherKey = ByteArray(32) { 7 }
+        fakePc(otherKey, "cam", result).use { server ->
+            Socket(InetAddress.getLoopbackAddress(), server.localPort).use { socket ->
+                assertThrows(java.io.IOException::class.java) { Auth.handshake(socket, "cam", key) }
+            }
+        }
+        repeat(50) { if (result.get() == null) Thread.sleep(20) }
+        assertEquals("false null", result.get())   // no recibió ningún registro del teléfono
     }
 }

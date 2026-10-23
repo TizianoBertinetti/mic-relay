@@ -26,6 +26,7 @@ import auth
 from mic_core import AUTH_FAIL, Emit
 
 DEFAULT_CONTROL_PORT = 5009
+MAX_LINE = 64 * 1024   # una orden JSON nunca llega a esto; más es un abuso
 
 
 class ControlServer:
@@ -110,6 +111,11 @@ class ControlServer:
                 break
             auth.accept_async(conn, addr, "ctl", self._start_session, self._auth_failed)
 
+    def drop_sessions(self) -> None:
+        """Corta la conexión del teléfono (al cambiar la clave): tiene que volver a emparejarse."""
+        with self._session_lock:
+            self._drop(self._conn)
+
     def _start_session(self, conn: socket.socket, addr) -> None:
         with self._session_lock:
             if self._stop.is_set():
@@ -132,6 +138,8 @@ class ControlServer:
                 if not chunk:
                     break
                 buffer += chunk
+                if len(buffer) > MAX_LINE and b"\n" not in buffer:
+                    break  # una orden no puede ser tan larga: se corta la conexión
                 while b"\n" in buffer:
                     line, buffer = buffer.split(b"\n", 1)
                     if line.strip():
