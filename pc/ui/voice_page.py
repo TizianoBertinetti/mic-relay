@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QInputDialog,
     QLineEdit,
+    QMessageBox,
     QSizePolicy,
     QSlider,
     QSpinBox,
@@ -102,6 +103,8 @@ class PresetCard(QAbstractButton):
         super().__init__(parent)
         self.voice, self._active, self._fav = voice, active, fav
         self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAccessibleName(f"Preajuste {voice.name}")
         self.setFixedHeight(58)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         theme.changed.connect(self.update)
@@ -111,6 +114,13 @@ class PresetCard(QAbstractButton):
             self.favToggled.emit(self.voice.id)
         else:
             self.chosen.emit(self.voice.id)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.chosen.emit(self.voice.id)
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def enterEvent(self, event):
         self.update()
@@ -124,8 +134,11 @@ class PresetCard(QAbstractButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        p.fillRect(r, theme.color("hover" if self.underMouse() else "field"))
-        p.setPen(QPen(theme.color("shu") if self._active else theme.color("line_strong"), 2 if self._active else 1))
+        has_focus = self.hasFocus()
+        p.fillRect(r, theme.color("hover" if (self.underMouse() or has_focus) else "field"))
+        border_color = theme.color("shu") if (self._active or has_focus) else theme.color("line_strong")
+        border_width = 2 if (self._active or has_focus) else 1
+        p.setPen(QPen(border_color, border_width))
         p.drawRect(r)
         # ícono: tres barras (onda de sonido)
         icon = QRectF(10, 9, 40, 40)
@@ -395,6 +408,15 @@ class VoicePage(QObject):
     def _delete_preset(self):
         voice = self.active
         if voice.group != "user":
+            return
+        res = QMessageBox.question(
+            self.win,
+            "Eliminar preajuste",
+            f"¿Querés eliminar el preajuste «{voice.name}»?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if res != QMessageBox.Yes:
             return
         self.users = [v for v in self.users if v.id != voice.id]
         self.settings.voice_favorites = [f for f in self.settings.voice_favorites if f != voice.id]
