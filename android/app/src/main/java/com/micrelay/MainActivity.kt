@@ -329,10 +329,20 @@ private fun MainScreen() {
 
     val micPermissions = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { granted -> if (granted[Manifest.permission.RECORD_AUDIO] == true) startMic() }
+    ) { granted ->
+        if (granted[Manifest.permission.RECORD_AUDIO] == true) startMic()
+        else pairMessage = "Sin permiso del micrófono no se puede transmitir. Activalo en Ajustes › Apps › Mic Relay › Permisos."
+    }
     val camPermissions = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { granted -> if (granted[Manifest.permission.CAMERA] == true) startCam() }
+    ) { granted ->
+        if (granted[Manifest.permission.CAMERA] == true) startCam()
+        else pairMessage = "Sin permiso de la cámara no se puede transmitir. Activalo en Ajustes › Apps › Mic Relay › Permisos."
+    }
+    // El parlante no necesita permisos propios, pero sí la notificación (Android 13+) para poder detenerlo
+    val spkPermissions = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { startSpk() }
 
     fun requestThen(permission: String, launcher: ActivityResultLauncher<Array<String>>, start: () -> Unit) {
         val needed = buildList {
@@ -392,6 +402,8 @@ private fun MainScreen() {
                     }
                     LinkButton("Cambiar", { editingPc = true }, enabled = !busy)
                 }
+                if (busy) Note("Para cambiar de PC, detené las transmisiones.")
+                pairMessage?.let { Note(it) }
             } else {
                 FormRow("IP de la PC") {
                     MicField(
@@ -444,14 +456,15 @@ private fun MainScreen() {
             Note("Con auriculares Bluetooth conectados, elegí «Micrófono del teléfono» para seguir usando el del celular.")
             FormRow("Modo") {
                 OptionGrid(
-                    listOf("pcm" to "PCM · TCP", "opus" to "Opus · TCP", "udp" to "Opus · UDP"),
+                    listOf("pcm" to "Calidad máxima", "opus" to "Liviano", "udp" to "Menos demora"),
                     selected = audioMode,
                     onSelect = { audioMode = it },
                     enabled = !micActive,
                     perRow = 2,
                 )
             }
-            Note("PCM: máxima calidad. Opus usa ~10 veces menos datos. UDP: menos demora, tolera peor las pérdidas.")
+            Note("Calidad máxima manda el audio sin comprimir (PCM). Liviano usa Opus: unas 10 veces menos datos. " +
+                "Menos demora es Opus por UDP: responde más rápido pero tolera peor un WiFi con cortes.")
         }
 
         // ---- Cámara
@@ -487,20 +500,26 @@ private fun MainScreen() {
             }
             FormRow("Códec") {
                 Segmented(
-                    listOf("h264" to "H.264", "jpeg" to "JPEG"),
+                    listOf("h264" to "Eficiente", "jpeg" to "Compatible"),
                     selected = codec,
                     onSelect = { codec = it },
                     enabled = !camActive,
                 )
             }
-            Note("Solo se ofrece lo que esta cámara soporta. H.264 usa mucho menos WiFi y batería; JPEG es el modo de compatibilidad.")
+            Note("Solo se ofrece lo que esta cámara soporta. Eficiente (H.264) usa mucho menos WiFi y batería; " +
+                "Compatible (JPEG) sirve si la imagen no llega bien.")
         }
 
         // ---- Parlante
         ServiceCard(
             title = "Parlante", state = spkState, active = spkActive, canStart = canStartSpk,
             startLabel = "Iniciar parlante", stopLabel = "Detener parlante",
-            onStart = ::startSpk,
+            onStart = {
+                val notify = Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(
+                    context, Manifest.permission.POST_NOTIFICATIONS,
+                ) != PackageManager.PERMISSION_GRANTED
+                if (notify) spkPermissions.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) else startSpk()
+            },
             onStop = { context.startService(Intent(context, SpeakerService::class.java).setAction(SpeakerService.ACTION_STOP)) },
             detailPrefix = "Reproduciendo el audio de la PC · ",
         )
