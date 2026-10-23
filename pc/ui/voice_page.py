@@ -7,7 +7,7 @@ import threading
 
 import numpy as np
 import sounddevice as sd
-from PySide6.QtCore import QObject, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -468,6 +468,13 @@ class VoicePage(QObject):
         self.btn_fx.setEnabled(False)
         self.btn_raw.setEnabled(False)
         ui.set_status_text(self.lbl_test, "warn", "● Grabando 5 segundos… hablá ahora.")
+        # Si el audio se corta en medio, la grabación no termina sola: se cierra a los 7 s igual
+        QTimer.singleShot(7000, self._record_timeout)
+
+    def _record_timeout(self):
+        if self.engine.rec_active:
+            self.engine.rec_active = False
+            self.on_record_done()
 
     def on_record_done(self):
         self.btn_rec.setEnabled(True)
