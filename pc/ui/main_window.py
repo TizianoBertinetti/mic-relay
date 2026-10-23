@@ -386,9 +386,12 @@ class MainWindow(QMainWindow):
 
         self.btn_toggle = ui.button("Iniciar receptor", variant="primary", on_click=self.toggle_receiver)
         self.btn_toggle.setMinimumWidth(170)
+        self.lbl_paired = ui.label("", "fieldLabel")
+        self.lbl_paired.hide()
         self.lbl_phone = ui.status_text("idle", "El receptor está detenido.")
         receiver = ui.Panel("Receptor")
         receiver.add(ui.inline(self.btn_toggle, stretch_end=True))
+        receiver.add(self.lbl_paired)
         receiver.add(self.lbl_phone)
 
         self.ip_box = QVBoxLayout()
@@ -832,8 +835,10 @@ class MainWindow(QMainWindow):
             self.add_log(data["level"], data["text"])
         elif kind == "cstate":
             self.control_page.on_connection(data["state"])
+            self._refresh_state()
         elif kind == "chello":
             self.control_page.on_hello(data["data"])
+            self._refresh_state()
         elif kind == "cphone_state":
             self.control_page.on_phone_state(data["data"])
         elif kind == "cresult":
@@ -885,8 +890,24 @@ class MainWindow(QMainWindow):
         else:
             ui.set_status_text(self.lbl_phone, "idle", "El receptor está detenido.")
 
-        peers = [p for p in (self._mic_peer, self._cam_peer, self._spk_peer) if p]
-        self.lbl_side_phone.setText("Teléfono conectado" if peers else "Sin teléfono")
+        peers = [p for p in (self._mic_peer, self._cam_peer, self._spk_peer, self.control.peer) if p]
+        phone_name = self.control.hello.get("name", "").strip() if getattr(self, "control", None) else ""
+        if phone_name:
+            paired_ident = phone_name
+        elif peers:
+            paired_ident = peers[0].split(":")[0]
+        else:
+            paired_ident = ""
+
+        if hasattr(self, "lbl_paired"):
+            if paired_ident:
+                self.lbl_paired.setText(f"Emparejado con {paired_ident}")
+                self.lbl_paired.show()
+            else:
+                self.lbl_paired.setText("")
+                self.lbl_paired.hide()
+
+        self.lbl_side_phone.setText(paired_ident if paired_ident else ("Teléfono conectado" if peers else "Sin teléfono"))
         self.lbl_side_addr.setText(peers[0] if peers else
                                    (f"Escuchando · puertos {self.settings.port}, {self.settings.cam_port} y {self.settings.speaker_port}"
                                     if running else ""))
