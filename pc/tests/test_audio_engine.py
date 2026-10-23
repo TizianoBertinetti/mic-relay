@@ -132,10 +132,12 @@ def test_receives_opus_over_tcp(engine):
         assert engine.mode_name == "Opus · TCP"
 
 
-def udp_session(port: int):
-    """Como el teléfono en modo UDP: abre la sesión TCP del micrófono y pide el UDP con su clave."""
-    sock = connect(port)
+def udp_session(engine: Engine):
+    """Como el teléfono en modo UDP: abre la sesión TCP del micrófono, pide el UDP y espera que la PC lo habilite."""
+    previous = engine._udp_bind
+    sock = connect(engine.port)
     sock.sendall(HEADER.pack(b"MIC2", 48_000, 1, 16) + bytes([mic_core.CODEC_OPUS_UDP]))
+    assert wait_for(lambda: engine._udp_bind is not None and engine._udp_bind is not previous)
     return sock
 
 
@@ -146,7 +148,7 @@ def send_udp(port: int, key: bytes, counter: int, seq: int, payload: bytes) -> N
 
 def test_receives_opus_over_udp_and_counts_losses(engine):
     packets = opus_packets(6)
-    with udp_session(engine.port) as sock:
+    with udp_session(engine) as sock:
         assert wait_for(lambda: engine.mode_name == "Opus · UDP")
         for seq in (0, 1, 4, 5):  # faltan el 2 y el 3
             send_udp(engine.port, sock.udp_key, seq, seq, packets[seq])
@@ -162,14 +164,14 @@ def test_receives_opus_over_udp_and_counts_losses(engine):
 def test_udp_without_its_tcp_session_is_ignored(engine):
     """F5: los datagramas de una sesión anterior (o sin sesión) no suenan, aunque sean auténticos."""
     packets = opus_packets(3)
-    with udp_session(engine.port) as sock:
+    with udp_session(engine) as sock:
         old_key = sock.udp_key
         send_udp(engine.port, old_key, 0, 0, packets[0])
         assert wait_for(lambda: playback() is not None and playback().data)
     assert wait_for(lambda: engine.state == "listening")
     before = len(FakePlayback.instances)
     send_udp(engine.port, old_key, 1, 1, packets[1])        # replay sin sesión
-    with udp_session(engine.port) as sock:
+    with udp_session(engine) as sock:
         assert wait_for(lambda: engine.mode_name == "Opus · UDP" and engine._udp_bind is not None)
         send_udp(engine.port, old_key, 2, 2, packets[2])    # replay de la sesión vieja dentro de la nueva
         import time
@@ -182,10 +184,10 @@ def test_udp_without_its_tcp_session_is_ignored(engine):
 def test_one_captured_datagram_cannot_hijack_the_stream(engine):
     """F6: un contador altísimo de otra sesión no hace descartar el audio legítimo."""
     packets = opus_packets(4)
-    with udp_session(engine.port) as first:
+    with udp_session(engine) as first:
         stolen = first.udp_key
     assert wait_for(lambda: engine.state == "listening")
-    with udp_session(engine.port) as sock:
+    with udp_session(engine) as sock:
         assert wait_for(lambda: engine._udp_bind is not None)
         send_udp(engine.port, stolen, 10**9, 60000, packets[0])
         for n in range(4):
@@ -197,7 +199,7 @@ def test_one_captured_datagram_cannot_hijack_the_stream(engine):
 def test_udp_is_refused_while_audio_goes_by_tcp(engine):
     """F9: con el micrófono por TCP no se abre una segunda salida por UDP."""
     packets = opus_packets(2)
-    with udp_session(engine.port) as old:
+    with udp_session(engine) as old:
         old_key = old.udp_key
     assert wait_for(lambda: engine.state == "listening")
     with connect(engine.port) as sock:
