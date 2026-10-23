@@ -503,7 +503,7 @@ class MainWindow(QMainWindow):
         self.seg_fps.changed.connect(self._cam_fps_changed)
         form = ui.FormGrid()
         form.add_row("Girar", self.seg_rotation, hint="Se suma al giro automático según cómo sostengas el celular.")
-        form.add_row("Salida", self.seg_out, hint="Tamaño de la webcam virtual. Se aplica al reactivarla.")
+        form.add_row("Salida", self.seg_out, hint="Tamaño de la webcam virtual. Se aplica la próxima vez que el teléfono inicie la cámara.")
         form.add_row("Cuadros/s", self.seg_fps, hint="Poné 60 si el celular manda 60 fps; con 30 se descarta la mitad.")
         form.add_full(self.chk_mirror)
         image = ui.Panel("Imagen")
