@@ -281,3 +281,5 @@ mic-relay/
 ## Licencia
 
 [MIT](LICENSE) © Tiziano Bertinetti
+
+Las bibliotecas que usa tienen sus propias licencias: ver [LICENCIAS_DE_TERCEROS.md](LICENCIAS_DE_TERCEROS.md). Qué datos maneja la app: [POLITICA_DE_PRIVACIDAD.md](POLITICA_DE_PRIVACIDAD.md).
