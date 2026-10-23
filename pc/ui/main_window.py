@@ -1004,7 +1004,9 @@ class MainWindow(QMainWindow):
         s = self.settings
         self.qr.set_text(pairing_uri(mic_core.primary_ip(), socket.gethostname(), s.port, s.cam_port, s.speaker_port,
                                      s.control_port, s.pair_key))
-        self.lbl_port.setText(f"Puertos: micrófono {self.settings.port} · cámara {self.settings.cam_port}")
+        # La huella deja comparar en el teléfono que el QR escaneado es el de esta PC
+        self.lbl_port.setText(f"Puertos: micrófono {self.settings.port} · cámara {self.settings.cam_port} · "
+                              f"huella {auth.fingerprint(self.settings.pair_key)[:8]}")
 
     # ------------------------------------------------------------------ ajustes
     def _set(self, name: str, value):
