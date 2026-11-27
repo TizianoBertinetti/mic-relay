@@ -8,27 +8,19 @@ android/local.properties
 *.aab
 *.keystore
 *.jks
+keystore.properties
 
-# Python
-__pycache__/
-*.pyc
-.venv/
+# Rust / Cargo
+target/
+pc-rust/target/
 
 # IDE y archivos sueltos
 .idea/
+.vscode/
 *.rar
 *.zip
-
-# Basura que no se versiona (limpieza del 20/10/2026)
 *.hprof
 *.log
 _archive/
 .agents/
 backups/
-# Pruebas y herramientas
-.pytest_cache/
-.ruff_cache/
-.coverage
-htmlcov/
-.vscode/
-keystore.properties

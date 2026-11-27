@@ -65,6 +65,20 @@ object CameraCaps {
         FALLBACK
     }
 
+    /** Rango de zoom óptico/digital soportado (API 30+: incluye 0.5x ultra gran angular si existe). */
+    fun zoomRange(context: Context, front: Boolean): Pair<Float, Float> = try {
+        val chars = characteristics(context, front)
+        if (android.os.Build.VERSION.SDK_INT >= 30 && chars != null) {
+            val r = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            if (r != null) r.lower to r.upper else 1f to 4f
+        } else {
+            val max = chars?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4f
+            1f to max.coerceAtLeast(1f)
+        }
+    } catch (e: Exception) {
+        1f to 4f
+    }
+
     /** Rango de AE para pedir `fps`: el fijo [fps, fps] si existe; si no, el de mayor mínimo que llegue a `fps`. */
     fun fpsRange(context: Context, front: Boolean, fps: Int): Range<Int>? = try {
         val ranges = characteristics(context, front)

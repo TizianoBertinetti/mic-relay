@@ -5,7 +5,7 @@ object ControlCommands {
     /** Las alturas y los fps los ofrece la cámara (CameraCaps): se acota el rango, no una lista fija. */
     val HEIGHTS = 144..4320
     val FPS = 1..240
-    val CODECS = setOf("h264", "jpeg")
+    val CODECS = setOf("h264", "hevc", "jpeg")
     val MODES = setOf("pcm", "opus", "udp")
     val ACTIONS = setOf("", "start", "stop", "set")
     private const val MAX_MIC_KEY = 120

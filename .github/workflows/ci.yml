@@ -11,40 +11,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  pc:
-    name: PC (Python)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pc/requirements-dev.txt
-      - name: PortAudio (para sounddevice)
-        run: sudo apt-get update -q && sudo apt-get install -y -q libportaudio2
-      - name: Dependencias
-        run: pip install -r pc/requirements-dev.txt
-      - name: Lint (ruff)
-        run: ruff check pc
-      - name: Pruebas (pytest)
-        run: pytest
-
-  pc-windows:
-    # La app de PC es solo para Windows (WASAPI, DPAPI, registro): las pruebas también corren ahí
-    name: PC (Windows)
+  pc-rust:
+    name: PC (Rust · Windows)
     runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: pc-rust
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          python-version: "3.14"
-          cache: pip
-          cache-dependency-path: pc/requirements-dev.txt
-      - name: Dependencias
-        run: pip install -r pc/requirements-dev.txt
-      - name: Pruebas (pytest)
-        run: pytest
+          workspaces: pc-rust -> target
+      - name: Pruebas unitarias
+        run: cargo test
 
   android:
     name: Android (Kotlin)

@@ -1,7 +1,11 @@
 package com.micrelay.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.painterResource
+import com.micrelay.R
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -283,19 +287,14 @@ fun Note(text: String, modifier: Modifier = Modifier) {
     Text(text, color = Mic.colors.ink2, modifier = modifier, style = TextStyle(fontSize = 12.sp, lineHeight = 17.sp))
 }
 
-/** Sello de la app: cuadrado bermellón con borde interior y una M. */
+/** Logo de la app (estilo *washi* / sello bermellón). */
 @Composable
 fun Seal(modifier: Modifier = Modifier) {
-    val c = Mic.colors
-    Box(modifier.size(42.dp).background(c.shu), contentAlignment = Alignment.Center) {
-        Box(Modifier.size(34.dp).border(1.5.dp, c.onShu), contentAlignment = Alignment.Center) {
-            Text(
-                "M",
-                color = c.onShu,
-                style = TextStyle(fontSize = 20.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Serif),
-            )
-        }
-    }
+    Image(
+        painter = painterResource(R.drawable.ic_logo),
+        contentDescription = "Mic Relay",
+        modifier = modifier.size(42.dp).clip(RoundedCornerShape(8.dp)),
+    )
 }
 
 /** Texto tocable, sin recuadro (acciones secundarias: «Cambiar», «Listo»). */

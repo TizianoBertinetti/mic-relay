@@ -7,7 +7,9 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -27,6 +29,7 @@ import java.net.Socket
 /** Dice si la app está a la vista: Android solo deja iniciar cámara/micrófono desde cero en ese caso. */
 object AppState {
     @Volatile var visible = false
+    val blackScreen = MutableStateFlow(false)
 }
 
 /**
@@ -211,12 +214,37 @@ class ControlService : Service() {
 
     // ------------------------------------------------------------------ mensajes
 
+    private var lastBattCheckMs = 0L
+    private var cachedBattery: JSONObject = JSONObject()
+
+    private fun readBattery(): JSONObject {
+        val now = System.currentTimeMillis()
+        if (now - lastBattCheckMs < 5_000 && cachedBattery.length() > 0) return cachedBattery
+        lastBattCheckMs = now
+        val intent = runCatching { registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) }.getOrNull()
+            ?: return cachedBattery
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val tempTenths = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
+        val pct = if (level >= 0) (level * 100) / scale else -1
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        cachedBattery = JSONObject()
+            .put("pct", pct)
+            .put("charging", charging)
+            .put("temp_c", tempTenths / 10.0)
+        return cachedBattery
+    }
+
     private fun hello(): JSONObject {
         fun lens(front: Boolean): JSONObject {
             val caps = CameraCaps.query(this, front)
+            val (minZ, maxZ) = CameraCaps.zoomRange(this, front)
             return JSONObject()
                 .put("sizes", JSONArray(caps.sizes.map { JSONArray(listOf(it.width, it.height, it.maxFps)) }))
                 .put("fps", JSONArray(caps.fpsValues))
+                .put("has_flash", !front)
+                .put("zoom_range", JSONArray(listOf(minZ.toDouble(), maxZ.toDouble())))
         }
         return JSONObject()
             .put("evt", "hello")
@@ -244,8 +272,17 @@ class ControlService : Service() {
                     .put("fps", prefs.getInt("fps", 30))
                     .put("codec", prefs.getString("codec", "h264"))
                     .put("audio_mode", prefs.getString("audio_mode", "pcm"))
-                    .put("mic_key", prefs.getString("mic_key", "")),
+                    .put("mic_key", prefs.getString("mic_key", ""))
+                    .put("zoom", prefs.getFloat("cam_zoom", 0f).toDouble())
+                    .put("torch", prefs.getBoolean("cam_torch", false))
+                    .put("ae_lock", prefs.getBoolean("cam_ae_lock", false))
+                    .put("ev", prefs.getInt("cam_ev", 0))
+                    .put("wb", prefs.getString("cam_wb", "auto"))
+                    .put("stab", prefs.getBoolean("cam_stab", true))
+                    .put("bitrate_profile", prefs.getString("cam_bitrate_profile", "balanced"))
+                    .put("black_screen", AppState.blackScreen.value),
             )
+            .put("battery", readBattery())
             .put("visible", AppState.visible)
     }
 
@@ -267,16 +304,62 @@ class ControlService : Service() {
         )?.let { return result(false, it) }
         return when (cmd.optString("cmd")) {
             "get_state" -> null
+            "display" -> {
+                if (cmd.has("black_screen")) {
+                    AppState.blackScreen.value = cmd.getBoolean("black_screen")
+                }
+                result(true, if (AppState.blackScreen.value) "Pantalla negra activada" else "Pantalla restaurada")
+            }
             "camera" -> {
                 if (action == "stop") return stop(VideoService::class.java, VideoService.ACTION_STOP, "la cámara")
+                val hasStreamChange = cmd.has("front") || cmd.has("height") || cmd.has("fps") || cmd.has("codec")
+                val prevFront = prefs.getBoolean("front", false)
+                val prevHeight = prefs.getInt("height", 720)
+                val prevFps = prefs.getInt("fps", 30)
+                val prevCodec = prefs.getString("codec", "h264")
                 val edit = prefs.edit()
                 if (cmd.has("front")) edit.putBoolean("front", cmd.getBoolean("front"))
                 if (cmd.has("height")) edit.putInt("height", cmd.getInt("height"))
                 if (cmd.has("fps")) edit.putInt("fps", cmd.getInt("fps"))
                 if (cmd.has("codec")) edit.putString("codec", cmd.getString("codec"))
+                if (cmd.has("zoom")) edit.putFloat("cam_zoom", cmd.getDouble("zoom").toFloat().coerceIn(0f, 1f))
+                if (cmd.has("torch")) edit.putBoolean("cam_torch", cmd.getBoolean("torch"))
+                if (cmd.has("ae_lock")) edit.putBoolean("cam_ae_lock", cmd.getBoolean("ae_lock"))
+                if (cmd.has("ev")) edit.putInt("cam_ev", cmd.getInt("ev").coerceIn(-12, 12))
+                if (cmd.has("wb")) edit.putString("cam_wb", cmd.getString("wb"))
+                if (cmd.has("stab")) edit.putBoolean("cam_stab", cmd.getBoolean("stab"))
+                if (cmd.has("bitrate_profile")) edit.putString("cam_bitrate_profile", cmd.getString("bitrate_profile"))
                 edit.apply()
                 val running = VideoService.state.value.phase != Phase.IDLE
                 if (action == "set" && !running) return result(true, "Ajustes guardados")
+                val streamChanged = hasStreamChange && (
+                    prefs.getBoolean("front", false) != prevFront ||
+                    prefs.getInt("height", 720) != prevHeight ||
+                    prefs.getInt("fps", 30) != prevFps ||
+                    prefs.getString("codec", "h264") != prevCodec
+                )
+                if (action == "set" && running && !streamChanged) {
+                    val adj = Intent(this, VideoService::class.java)
+                        .setAction(VideoService.ACTION_ADJUST)
+                        .putExtra(VideoService.EXTRA_TORCH, prefs.getBoolean("cam_torch", false))
+                        .putExtra(VideoService.EXTRA_AE_LOCK, prefs.getBoolean("cam_ae_lock", false))
+                        .putExtra(VideoService.EXTRA_EV, prefs.getInt("cam_ev", 0))
+                        .putExtra(VideoService.EXTRA_WB, prefs.getString("cam_wb", "auto"))
+                        .putExtra(VideoService.EXTRA_STAB, prefs.getBoolean("cam_stab", true))
+                        .putExtra(VideoService.EXTRA_BITRATE_PROFILE, prefs.getString("cam_bitrate_profile", "balanced"))
+                    if (cmd.has("zoom_ratio")) {
+                        adj.putExtra(VideoService.EXTRA_ZOOM_RATIO, cmd.getDouble("zoom_ratio").toFloat())
+                    } else if (cmd.has("zoom")) {
+                        adj.putExtra(VideoService.EXTRA_ZOOM, prefs.getFloat("cam_zoom", 0f))
+                    }
+                    startService(adj)
+                    return result(true, "Controles aplicados")
+                }
+                val codecCode = when (prefs.getString("codec", "h264")) {
+                    "jpeg" -> VideoService.CODEC_JPEG
+                    "hevc" -> VideoService.CODEC_HEVC
+                    else -> VideoService.CODEC_H264
+                }
                 val intent = Intent(this, VideoService::class.java)
                     .setAction(VideoService.ACTION_START)
                     .putExtra(VideoService.EXTRA_HOST, host)
@@ -284,10 +367,14 @@ class ControlService : Service() {
                     .putExtra(VideoService.EXTRA_FRONT, prefs.getBoolean("front", false))
                     .putExtra(VideoService.EXTRA_HEIGHT, prefs.getInt("height", 720))
                     .putExtra(VideoService.EXTRA_FPS, prefs.getInt("fps", 30))
-                    .putExtra(
-                        VideoService.EXTRA_CODEC,
-                        if (prefs.getString("codec", "h264") == "jpeg") VideoService.CODEC_JPEG else VideoService.CODEC_H264,
-                    )
+                    .putExtra(VideoService.EXTRA_CODEC, codecCode)
+                    .putExtra(VideoService.EXTRA_ZOOM, prefs.getFloat("cam_zoom", 0f))
+                    .putExtra(VideoService.EXTRA_TORCH, prefs.getBoolean("cam_torch", false))
+                    .putExtra(VideoService.EXTRA_AE_LOCK, prefs.getBoolean("cam_ae_lock", false))
+                    .putExtra(VideoService.EXTRA_EV, prefs.getInt("cam_ev", 0))
+                    .putExtra(VideoService.EXTRA_WB, prefs.getString("cam_wb", "auto"))
+                    .putExtra(VideoService.EXTRA_STAB, prefs.getBoolean("cam_stab", true))
+                    .putExtra(VideoService.EXTRA_BITRATE_PROFILE, prefs.getString("cam_bitrate_profile", "balanced"))
                 launch(intent, running, "la cámara")
             }
             "mic" -> {

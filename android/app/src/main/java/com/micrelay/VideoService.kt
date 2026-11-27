@@ -20,9 +20,12 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.util.Size
 import android.view.Surface
+import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -59,6 +62,7 @@ class VideoService : LifecycleService() {
 
     companion object {
         const val ACTION_START = "com.micrelay.CAM_START"
+        const val ACTION_ADJUST = "com.micrelay.CAM_ADJUST"
         const val ACTION_STOP = "com.micrelay.CAM_STOP"
         const val EXTRA_HOST = "host"
         const val EXTRA_PORT = "port"
@@ -66,9 +70,18 @@ class VideoService : LifecycleService() {
         const val EXTRA_HEIGHT = "height"
         const val EXTRA_FPS = "fps"
         const val EXTRA_CODEC = "codec"
+        const val EXTRA_ZOOM = "zoom"
+        const val EXTRA_ZOOM_RATIO = "zoom_ratio"
+        const val EXTRA_TORCH = "torch"
+        const val EXTRA_AE_LOCK = "ae_lock"
+        const val EXTRA_EV = "ev"
+        const val EXTRA_WB = "wb"
+        const val EXTRA_STAB = "stab"
+        const val EXTRA_BITRATE_PROFILE = "bitrate_profile"
 
         const val CODEC_JPEG = 0
         const val CODEC_H264 = 1
+        const val CODEC_HEVC = 2
 
         private const val FLAG_FRONT = 1
         private const val FLAG_KEY = 2
@@ -99,6 +112,7 @@ class VideoService : LifecycleService() {
     private var worker: Thread? = null
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private var cameraProvider: ProcessCameraProvider? = null
+    private var boundCamera: Camera? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
@@ -107,6 +121,14 @@ class VideoService : LifecycleService() {
     private var targetFps = 30
     private var targetHeight = 720
     @Volatile private var codec = CODEC_H264
+    @Volatile private var zoomRatio = 0f
+    @Volatile private var zoomRatioExact = 0f
+    @Volatile private var torchEnabled = false
+    @Volatile private var aeLockEnabled = false
+    @Volatile private var evIndex = 0
+    @Volatile private var wbMode = "auto"
+    @Volatile private var stabEnabled = true
+    @Volatile private var bitrateProfile = "balanced"
     private var target = ""
     @Volatile private var rotation = 0
 
@@ -144,6 +166,35 @@ class VideoService : LifecycleService() {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_ADJUST) {
+            if (intent.hasExtra(EXTRA_ZOOM)) {
+                zoomRatio = intent.getFloatExtra(EXTRA_ZOOM, zoomRatio)
+                zoomRatioExact = 0f
+            }
+            if (intent.hasExtra(EXTRA_ZOOM_RATIO)) {
+                zoomRatioExact = intent.getFloatExtra(EXTRA_ZOOM_RATIO, 0f)
+            }
+            if (intent.hasExtra(EXTRA_TORCH)) torchEnabled = intent.getBooleanExtra(EXTRA_TORCH, torchEnabled)
+            if (intent.hasExtra(EXTRA_AE_LOCK)) aeLockEnabled = intent.getBooleanExtra(EXTRA_AE_LOCK, aeLockEnabled)
+            if (intent.hasExtra(EXTRA_EV)) evIndex = intent.getIntExtra(EXTRA_EV, evIndex)
+            if (intent.hasExtra(EXTRA_WB)) wbMode = intent.getStringExtra(EXTRA_WB) ?: wbMode
+            if (intent.hasExtra(EXTRA_STAB)) stabEnabled = intent.getBooleanExtra(EXTRA_STAB, stabEnabled)
+            if (intent.hasExtra(EXTRA_BITRATE_PROFILE)) {
+                val bp = intent.getStringExtra(EXTRA_BITRATE_PROFILE) ?: bitrateProfile
+                if (bp != bitrateProfile) {
+                    bitrateProfile = bp
+                    if (outW > 0 && outH > 0) {
+                        targetBitrate = bitrateFor(outW, outH)
+                        currentBitrate = targetBitrate
+                        runCatching {
+                            encoder?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, targetBitrate) })
+                        }
+                    }
+                }
+            }
+            ContextCompat.getMainExecutor(this).execute { applyCameraControls() }
+            return START_NOT_STICKY
+        }
         val host = intent?.getStringExtra(EXTRA_HOST)
         val port = intent?.getIntExtra(EXTRA_PORT, 0) ?: 0
         if (host.isNullOrBlank() || port !in 1..65535) {
@@ -164,6 +215,14 @@ class VideoService : LifecycleService() {
         targetHeight = intent?.getIntExtra(EXTRA_HEIGHT, 720) ?: 720
         targetFps = intent?.getIntExtra(EXTRA_FPS, 30) ?: 30
         codec = intent?.getIntExtra(EXTRA_CODEC, CODEC_H264) ?: CODEC_H264
+        zoomRatio = intent?.getFloatExtra(EXTRA_ZOOM, 0f) ?: 0f
+        zoomRatioExact = intent?.getFloatExtra(EXTRA_ZOOM_RATIO, 0f) ?: 0f
+        torchEnabled = intent?.getBooleanExtra(EXTRA_TORCH, false) ?: false
+        aeLockEnabled = intent?.getBooleanExtra(EXTRA_AE_LOCK, false) ?: false
+        evIndex = intent?.getIntExtra(EXTRA_EV, 0) ?: 0
+        wbMode = intent?.getStringExtra(EXTRA_WB) ?: "auto"
+        stabEnabled = intent?.getBooleanExtra(EXTRA_STAB, true) ?: true
+        bitrateProfile = intent?.getStringExtra(EXTRA_BITRATE_PROFILE) ?: "balanced"
         startStreaming(host.trim(), port)
         return START_NOT_STICKY
     }
@@ -218,6 +277,7 @@ class VideoService : LifecycleService() {
         worker = null
         sink = null
         ContextCompat.getMainExecutor(this).execute {
+            boundCamera = null
             cameraProvider?.unbindAll()
             cameraProvider = null
             stopEncoder()
@@ -244,14 +304,14 @@ class VideoService : LifecycleService() {
             val camera = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
             try {
                 provider.unbindAll()
-                if (codec == CODEC_H264) {
+                if (codec == CODEC_H264 || codec == CODEC_HEVC) {
                     val builder = Preview.Builder().setResolutionSelector(selector)
                     range?.let {
                         Camera2Interop.Extender(builder).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
                     }
                     val preview = builder.build()
                     preview.setSurfaceProvider(analysisExecutor, ::onSurfaceRequest)
-                    provider.bindToLifecycle(this, camera, preview)
+                    boundCamera = provider.bindToLifecycle(this, camera, preview)
                 } else {
                     val builder = ImageAnalysis.Builder()
                         .setResolutionSelector(selector)
@@ -261,12 +321,60 @@ class VideoService : LifecycleService() {
                     }
                     val analysis = builder.build()
                     analysis.setAnalyzer(analysisExecutor, ::onJpegFrame)
-                    provider.bindToLifecycle(this, camera, analysis)
+                    boundCamera = provider.bindToLifecycle(this, camera, analysis)
                 }
+                applyCameraControls()
             } catch (e: Exception) {
                 _state.value = StreamState(Phase.RETRYING, e.message ?: "No se pudo abrir la cámara")
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun applyCameraControls() {
+        val cam = boundCamera ?: return
+        runCatching {
+            if (zoomRatioExact > 0f) {
+                val zs = cam.cameraInfo.zoomState.value
+                val minZ = zs?.minZoomRatio ?: 1f
+                val maxZ = zs?.maxZoomRatio ?: 4f
+                cam.cameraControl.setZoomRatio(zoomRatioExact.coerceIn(minZ, maxZ))
+            } else {
+                cam.cameraControl.setLinearZoom(zoomRatio.coerceIn(0f, 1f))
+            }
+        }
+        runCatching {
+            if (cam.cameraInfo.hasFlashUnit()) {
+                cam.cameraControl.enableTorch(torchEnabled)
+            }
+        }
+        runCatching {
+            val exp = cam.cameraInfo.exposureState
+            if (exp.isExposureCompensationSupported) {
+                val r = exp.exposureCompensationRange
+                cam.cameraControl.setExposureCompensationIndex(evIndex.coerceIn(r.lower, r.upper))
+            }
+        }
+        runCatching {
+            val awb = when (wbMode) {
+                "daylight" -> CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT
+                "cloudy" -> CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT
+                "incandescent" -> CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT
+                "fluorescent" -> CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT
+                else -> CaptureRequest.CONTROL_AWB_MODE_AUTO
+            }
+            val stab = if (stabEnabled) {
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+            } else {
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            }
+            val opts = CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, aeLockEnabled)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, aeLockEnabled)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, awb)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, stab)
+                .build()
+            Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(opts)
+        }
     }
 
     // ------------------------------------------------------------------ H.264
@@ -292,10 +400,16 @@ class VideoService : LifecycleService() {
         request.provideSurface(surface, analysisExecutor) { if (encId == myId) stopEncoder() }
     }
 
-    /** ~10 Mbps a 1080p30, proporcional a píxeles y fps. */
+    /** ~10 Mbps a 1080p30 en modo equilibrado, proporcional a píxeles, fps y perfil de bitrate. */
     private fun bitrateFor(w: Int, h: Int): Int {
-        val scaled = 10_000_000.0 * (w.toLong() * h) / (1920.0 * 1080.0) * (targetFps / 30.0)
-        return scaled.toInt().coerceIn(1_500_000, 30_000_000)
+        val mult = when (bitrateProfile) {
+            "eco" -> 0.55
+            "high" -> 1.45
+            else -> 1.0
+        }
+        val hevcMult = if (codec == CODEC_HEVC) 0.72 else 1.0
+        val scaled = 10_000_000.0 * (w.toLong() * h) / (1920.0 * 1080.0) * (targetFps / 30.0) * mult * hevcMult
+        return scaled.toInt().coerceIn(900_000, 35_000_000)
     }
 
     @Synchronized
@@ -303,17 +417,18 @@ class VideoService : LifecycleService() {
         stopEncoder()
         targetBitrate = bitrateFor(w, h)
         currentBitrate = targetBitrate
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+        val mime = if (codec == CODEC_HEVC) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        val format = MediaFormat.createVideoFormat(mime, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
             setInteger(MediaFormat.KEY_PRIORITY, 0)  // tiempo real
             if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LATENCY, 1)
             if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
         }
-        val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        val c = MediaCodec.createEncoderByType(mime)
         try {
             c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             val surface = c.createInputSurface()
@@ -347,7 +462,7 @@ class VideoService : LifecycleService() {
     }
 
     private fun requestKeyFrame() {
-        if (codec != CODEC_H264) return
+        if (codec != CODEC_H264 && codec != CODEC_HEVC) return
         runCatching {
             encoder?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
         }

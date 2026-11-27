@@ -19,7 +19,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -44,6 +46,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -73,7 +77,37 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         Pairing.parse(intent?.data)?.let { Pairing.requests.value = it }
-        setContent { MicTheme { MainScreen() } }
+        setContent {
+            MicTheme {
+                val blackScreen by AppState.blackScreen.collectAsState()
+                LaunchedEffect(blackScreen) {
+                    val lp = window.attributes
+                    lp.screenBrightness = if (blackScreen) 0.01f else -1f
+                    window.attributes = lp
+                }
+                Box(Modifier.fillMaxSize()) {
+                    MainScreen()
+                    if (blackScreen) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .background(Color.Black)
+                                .pointerInput(Unit) {
+                                    detectTapGestures(onDoubleTap = { AppState.blackScreen.value = false })
+                                },
+                            contentAlignment = Alignment.BottomCenter,
+                        ) {
+                            Text(
+                                "Ahorro OLED activo · doble toque para salir",
+                                color = Color(0xFF333333),
+                                style = TextStyle(fontSize = 12.sp),
+                                modifier = Modifier.padding(bottom = 28.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -323,7 +357,15 @@ private fun MainScreen() {
                 .putExtra(VideoService.EXTRA_FRONT, front)
                 .putExtra(VideoService.EXTRA_HEIGHT, shownHeight)
                 .putExtra(VideoService.EXTRA_FPS, shownFps)
-                .putExtra(VideoService.EXTRA_CODEC, if (codec == "jpeg") VideoService.CODEC_JPEG else VideoService.CODEC_H264),
+                .putExtra(
+                    VideoService.EXTRA_CODEC,
+                    when (codec) {
+                        "jpeg" -> VideoService.CODEC_JPEG
+                        "hevc" -> VideoService.CODEC_HEVC
+                        else -> VideoService.CODEC_H264
+                    },
+                )
+                .putExtra(VideoService.EXTRA_BITRATE_PROFILE, prefs.getString("cam_bitrate_profile", "balanced") ?: "balanced"),
         )
     }
 
@@ -424,6 +466,16 @@ private fun MainScreen() {
                     )
                 }
                 KeyButton(
+                    text = "USB (127.0.0.1)",
+                    style = if (host.trim() == "127.0.0.1") KeyStyle.Primary else KeyStyle.Ghost,
+                    enabled = !busy,
+                    onClick = {
+                        host = "127.0.0.1"
+                        editingPc = false
+                        save()
+                    },
+                )
+                KeyButton(
                     text = "Escanear QR de la PC",
                     style = KeyStyle.Ghost,
                     enabled = !busy,
@@ -500,14 +552,13 @@ private fun MainScreen() {
             }
             FormRow("Códec") {
                 Segmented(
-                    listOf("h264" to "Eficiente", "jpeg" to "Compatible"),
+                    listOf("h264" to "H.264", "hevc" to "H.265", "jpeg" to "JPEG"),
                     selected = codec,
                     onSelect = { codec = it },
                     enabled = !camActive,
                 )
             }
-            Note("Solo se ofrece lo que esta cámara soporta. Eficiente (H.264) usa mucho menos WiFi y batería; " +
-                "Compatible (JPEG) sirve si la imagen no llega bien.")
+            Note("H.264 es el más compatible; H.265 ahorra ~35% de WiFi; JPEG sirve como respaldo.")
         }
 
         // ---- Parlante
@@ -522,6 +573,12 @@ private fun MainScreen() {
             },
             onStop = { context.startService(Intent(context, SpeakerService::class.java).setAction(SpeakerService.ACTION_STOP)) },
             detailPrefix = "Reproduciendo el audio de la PC · ",
+        )
+
+        KeyButton(
+            text = "Modo pantalla negra (ahorro OLED)",
+            style = KeyStyle.Ghost,
+            onClick = { AppState.blackScreen.value = true },
         )
 
         // ---- Todo lo demás, plegado
