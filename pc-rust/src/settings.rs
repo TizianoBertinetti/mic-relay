@@ -1,0 +1,589 @@
+//! Configuración persistente de Mic Relay (`%APPDATA%\MicRelay\config.json`),
+//! cifrado DPAPI de `pair_key` e inicio automático con Windows (`HKCU\...\Run`).
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use base64::engine::general_purpose::STANDARD as B64_STD;
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::voice_fx::{custom_default, Voice};
+
+pub const APP_NAME: &str = "MicRelay";
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const DPAPI_PREFIX: &str = "dpapi:";
+
+pub fn config_dir() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.is_empty() {
+            return PathBuf::from(appdata).join(APP_NAME);
+        }
+    }
+    std::env::var("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(APP_NAME)
+}
+
+pub fn config_file() -> PathBuf {
+    config_dir().join("config.json")
+}
+
+#[cfg(windows)]
+fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    if data.is_empty() {
+        return None;
+    }
+
+    let mut src_buf = data.to_vec();
+    let src = CRYPT_INTEGER_BLOB {
+        cbData: src_buf.len() as u32,
+        pbData: src_buf.as_mut_ptr(),
+    };
+    let mut out = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: null_mut(),
+    };
+
+    let ok = unsafe {
+        if protect {
+            CryptProtectData(
+                &src,
+                null(),
+                null(),
+                null_mut(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        } else {
+            CryptUnprotectData(
+                &src,
+                null_mut(),
+                null(),
+                null_mut(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        }
+    };
+    if ok == 0 || out.pbData.is_null() {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec();
+    unsafe {
+        LocalFree(out.pbData as _);
+    }
+    Some(slice)
+}
+
+#[cfg(not(windows))]
+fn dpapi(_data: &[u8], _protect: bool) -> Option<Vec<u8>> {
+    None
+}
+
+pub fn protect_secret(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    if let Some(sealed) = dpapi(text.as_bytes(), true) {
+        format!("{DPAPI_PREFIX}{}", B64_STD.encode(sealed))
+    } else {
+        text.to_string()
+    }
+}
+
+pub fn unprotect_secret(text: &str) -> String {
+    let Some(rest) = text.strip_prefix(DPAPI_PREFIX) else {
+        return text.to_string();
+    };
+    let Ok(raw) = B64_STD.decode(rest) else {
+        return String::new();
+    };
+    let Some(plain) = dpapi(&raw, false) else {
+        return String::new();
+    };
+    String::from_utf8(plain).unwrap_or_default()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PairedDevice {
+    pub name: String,
+    pub ip: String,
+    pub last_seen: String,
+    pub allowed: bool,
+}
+
+impl Default for PairedDevice {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            ip: String::new(),
+            last_seen: String::new(),
+            allowed: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PtzPreset {
+    pub name: String,
+    pub zoom_pct: i32,
+    pub pan_x: i32,
+    pub pan_y: i32,
+}
+
+impl Default for PtzPreset {
+    fn default() -> Self {
+        Self {
+            name: "General".to_string(),
+            zoom_pct: 100,
+            pan_x: 0,
+            pan_y: 0,
+        }
+    }
+}
+
+pub fn default_ptz_presets() -> Vec<PtzPreset> {
+    vec![
+        PtzPreset {
+            name: "General".to_string(),
+            zoom_pct: 100,
+            pan_x: 0,
+            pan_y: 0,
+        },
+        PtzPreset {
+            name: "Primer plano".to_string(),
+            zoom_pct: 165,
+            pan_x: 0,
+            pan_y: -12,
+        },
+        PtzPreset {
+            name: "Escritorio".to_string(),
+            zoom_pct: 185,
+            pan_x: 0,
+            pan_y: 45,
+        },
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub port: u16,
+    pub device: String,
+    pub latency_ms: u32,
+    pub jitter_adaptive: bool,
+    pub gain_pct: i32,
+    pub muted: bool,
+    pub theme: String,
+    pub auto_listen: bool,
+    pub close_to_tray: bool,
+    pub windows_startup: bool,
+    // cámara
+    pub cam_port: u16,
+    pub cam_rotation: i32,
+    pub cam_mirror: bool,
+    pub cam_out_height: u32,
+    pub cam_out_fps: u32,
+    pub vcam_enabled: bool,
+    pub obs_link_enabled: bool,
+    pub obs_link_port: u16,
+    pub cam_zoom_pct: i32,
+    pub cam_pan_x: i32,
+    pub cam_pan_y: i32,
+    pub cam_brightness: i32,
+    pub cam_contrast: i32,
+    pub cam_saturation: i32,
+    pub cam_temp: i32,
+    pub cam_sharpness: i32,
+    pub cam_grid: bool,
+    pub cam_hide_preview: bool,
+    pub cam_hw_decode: bool,
+    pub cam_ptz_presets: Vec<PtzPreset>,
+    pub cam_idle_image: String,
+    // teléfono como parlante
+    pub speaker_enabled: bool,
+    pub speaker_source: String,
+    pub speaker_port: u16,
+    // descubrimiento y control
+    pub discovery_enabled: bool,
+    pub control_port: u16,
+    // emparejamiento y dispositivos
+    pub pair_key: String,
+    pub paired_devices: Vec<PairedDevice>,
+    // atajos globales e indicador flotante
+    pub hotkey_mute_enabled: bool,
+    pub ptt_enabled: bool,
+    pub ptt_key: String,
+    pub overlay_enabled: bool,
+    // efectos de voz
+    pub voice_enabled: bool,
+    pub voice_preset: String,
+    pub voice_favorites: Vec<String>,
+    pub voice_user: Vec<Voice>,
+    pub voice_custom: Voice,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            port: 5005,
+            device: String::new(),
+            latency_ms: 40,
+            jitter_adaptive: true,
+            gain_pct: 100,
+            muted: false,
+            theme: "light".to_string(),
+            auto_listen: true,
+            close_to_tray: true,
+            windows_startup: false,
+            cam_port: 5006,
+            cam_rotation: 0,
+            cam_mirror: false,
+            cam_out_height: 720,
+            cam_out_fps: 30,
+            vcam_enabled: false,
+            obs_link_enabled: true,
+            obs_link_port: 5007,
+            cam_zoom_pct: 100,
+            cam_pan_x: 0,
+            cam_pan_y: 0,
+            cam_brightness: 0,
+            cam_contrast: 0,
+            cam_saturation: 0,
+            cam_temp: 0,
+            cam_sharpness: 0,
+            cam_grid: false,
+            cam_hide_preview: false,
+            cam_hw_decode: true,
+            cam_ptz_presets: default_ptz_presets(),
+            cam_idle_image: String::new(),
+            speaker_enabled: true,
+            speaker_source: String::new(),
+            speaker_port: 5008,
+            discovery_enabled: true,
+            control_port: 5009,
+            pair_key: String::new(),
+            paired_devices: Vec::new(),
+            hotkey_mute_enabled: true,
+            ptt_enabled: false,
+            ptt_key: "F8".to_string(),
+            overlay_enabled: false,
+            voice_enabled: true,
+            voice_preset: "flat".to_string(),
+            voice_favorites: Vec::new(),
+            voice_user: Vec::new(),
+            voice_custom: custom_default(),
+        }
+    }
+}
+
+fn get_port(obj: &serde_json::Map<String, Value>, key: &str, default: u16) -> u16 {
+    if let Some(v) = obj.get(key).and_then(|v| v.as_u64()) {
+        if (1024..=65535).contains(&v) {
+            return v as u16;
+        }
+    }
+    default
+}
+
+fn get_u32(obj: &serde_json::Map<String, Value>, key: &str, default: u32) -> u32 {
+    obj.get(key)
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(default)
+}
+
+fn get_i32(obj: &serde_json::Map<String, Value>, key: &str, default: i32) -> i32 {
+    obj.get(key)
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(default)
+}
+
+fn get_bool(obj: &serde_json::Map<String, Value>, key: &str, default: bool) -> bool {
+    obj.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+fn get_str(obj: &serde_json::Map<String, Value>, key: &str, default: String) -> String {
+    obj.get(key)
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+        .unwrap_or(default)
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        Self::load_from(&config_file())
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let text = match fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => {
+                let _ = fs::rename(path, path.with_extension("json.corrupto"));
+                return Self::default();
+            }
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&text) else {
+            let _ = fs::rename(path, path.with_extension("json.corrupto"));
+            return Self::default();
+        };
+        let Some(obj) = val.as_object() else {
+            return Self::default();
+        };
+
+        let def = Self::default();
+        let mut s = Self {
+            port: get_port(obj, "port", def.port),
+            device: get_str(obj, "device", def.device),
+            latency_ms: get_u32(obj, "latency_ms", def.latency_ms).clamp(20, 500),
+            jitter_adaptive: get_bool(obj, "jitter_adaptive", def.jitter_adaptive),
+            gain_pct: get_i32(obj, "gain_pct", def.gain_pct).clamp(0, 300),
+            muted: get_bool(obj, "muted", def.muted),
+            theme: get_str(obj, "theme", def.theme),
+            auto_listen: get_bool(obj, "auto_listen", def.auto_listen),
+            close_to_tray: get_bool(obj, "close_to_tray", def.close_to_tray),
+            windows_startup: get_bool(obj, "windows_startup", def.windows_startup),
+            cam_port: get_port(obj, "cam_port", def.cam_port),
+            cam_rotation: get_i32(obj, "cam_rotation", def.cam_rotation),
+            cam_mirror: get_bool(obj, "cam_mirror", def.cam_mirror),
+            cam_out_height: get_u32(obj, "cam_out_height", def.cam_out_height),
+            cam_out_fps: get_u32(obj, "cam_out_fps", def.cam_out_fps),
+            vcam_enabled: get_bool(obj, "vcam_enabled", def.vcam_enabled),
+            obs_link_enabled: get_bool(obj, "obs_link_enabled", def.obs_link_enabled),
+            obs_link_port: get_port(obj, "obs_link_port", def.obs_link_port),
+            cam_zoom_pct: get_i32(obj, "cam_zoom_pct", def.cam_zoom_pct).clamp(100, 300),
+            cam_pan_x: get_i32(obj, "cam_pan_x", def.cam_pan_x).clamp(-100, 100),
+            cam_pan_y: get_i32(obj, "cam_pan_y", def.cam_pan_y).clamp(-100, 100),
+            cam_brightness: get_i32(obj, "cam_brightness", def.cam_brightness).clamp(-50, 50),
+            cam_contrast: get_i32(obj, "cam_contrast", def.cam_contrast).clamp(-50, 50),
+            cam_saturation: get_i32(obj, "cam_saturation", def.cam_saturation).clamp(-50, 50),
+            cam_temp: get_i32(obj, "cam_temp", def.cam_temp).clamp(-50, 50),
+            cam_sharpness: get_i32(obj, "cam_sharpness", def.cam_sharpness).clamp(0, 100),
+            cam_grid: get_bool(obj, "cam_grid", def.cam_grid),
+            cam_hide_preview: get_bool(obj, "cam_hide_preview", def.cam_hide_preview),
+            cam_hw_decode: get_bool(obj, "cam_hw_decode", def.cam_hw_decode),
+            cam_ptz_presets: obj
+                .get("cam_ptz_presets")
+                .and_then(|v| serde_json::from_value::<Vec<PtzPreset>>(v.clone()).ok())
+                .filter(|v| v.len() == 3)
+                .unwrap_or(def.cam_ptz_presets),
+            cam_idle_image: get_str(obj, "cam_idle_image", def.cam_idle_image),
+            speaker_enabled: get_bool(obj, "speaker_enabled", def.speaker_enabled),
+            speaker_source: get_str(obj, "speaker_source", def.speaker_source),
+            speaker_port: get_port(obj, "speaker_port", def.speaker_port),
+            discovery_enabled: get_bool(obj, "discovery_enabled", def.discovery_enabled),
+            control_port: get_port(obj, "control_port", def.control_port),
+            pair_key: get_str(obj, "pair_key", def.pair_key),
+            paired_devices: obj
+                .get("paired_devices")
+                .and_then(|v| serde_json::from_value::<Vec<PairedDevice>>(v.clone()).ok())
+                .unwrap_or(def.paired_devices),
+            hotkey_mute_enabled: get_bool(obj, "hotkey_mute_enabled", def.hotkey_mute_enabled),
+            ptt_enabled: get_bool(obj, "ptt_enabled", def.ptt_enabled),
+            ptt_key: get_str(obj, "ptt_key", def.ptt_key),
+            overlay_enabled: get_bool(obj, "overlay_enabled", def.overlay_enabled),
+            voice_enabled: get_bool(obj, "voice_enabled", def.voice_enabled),
+            voice_preset: get_str(obj, "voice_preset", def.voice_preset),
+            voice_favorites: obj
+                .get("voice_favorites")
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                .unwrap_or(def.voice_favorites),
+            voice_user: obj
+                .get("voice_user")
+                .and_then(|v| serde_json::from_value::<Vec<Voice>>(v.clone()).ok())
+                .unwrap_or(def.voice_user),
+            voice_custom: obj
+                .get("voice_custom")
+                .and_then(|v| {
+                    if v.is_object() {
+                        serde_json::from_value::<Voice>(v.clone()).ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(def.voice_custom),
+        };
+        s.pair_key = unprotect_secret(&s.pair_key);
+        if s.theme != "light" && s.theme != "dark" {
+            s.theme = "light".to_string();
+        }
+        s
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        self.save_to(&config_file())
+    }
+
+    pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut copy = self.clone();
+        copy.pair_key = protect_secret(&self.pair_key);
+        let json = serde_json::to_string_pretty(&copy).map_err(io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, json.as_bytes())?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+pub fn startup_command() -> io::Result<String> {
+    let exe = std::env::current_exe()?;
+    Ok(format!("\"{}\" --minimized", exe.display()))
+}
+
+#[cfg(windows)]
+pub fn set_windows_startup(enabled: bool) -> io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_SZ,
+    };
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    let subkey = to_wide(RUN_KEY);
+    let val_name = to_wide(APP_NAME);
+    let mut hkey = std::ptr::null_mut();
+    let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+
+    struct KeyGuard(*mut core::ffi::c_void);
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+    let _guard = KeyGuard(hkey);
+
+    if enabled {
+        let cmd = startup_command()?;
+        let cmd_wide = to_wide(&cmd);
+        let byte_len = (cmd_wide.len() * 2) as u32;
+        let rc = unsafe {
+            RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                REG_SZ,
+                cmd_wide.as_ptr() as *const u8,
+                byte_len,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+    } else {
+        let rc = unsafe { RegDeleteValueW(hkey, val_name.as_ptr()) };
+        if rc != 0 && rc != ERROR_FILE_NOT_FOUND {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_windows_startup(_enabled: bool) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_config(name: &str) -> PathBuf {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("micrelay_test_{}_{}", std::process::id(), name));
+        let _ = fs::remove_dir_all(&dir);
+        dir.join("MicRelay").join("config.json")
+    }
+
+    #[test]
+    fn test_defaults_when_missing() {
+        let path = temp_config("missing");
+        let s = Settings::load_from(&path);
+        assert_eq!(s, Settings::default());
+        assert_eq!(
+            (s.port, s.cam_port, s.speaker_port, s.control_port),
+            (5005, 5006, 5008, 5009)
+        );
+    }
+
+    #[test]
+    fn test_save_and_load_roundtrip_with_dpapi() {
+        let path = temp_config("roundtrip");
+        let mut s = Settings::default();
+        s.port = 6000;
+        s.theme = "dark".to_string();
+        s.voice_favorites = vec!["deep".to_string()];
+        s.voice_custom.hp = 80.0;
+        s.pair_key = "q".repeat(43);
+
+        s.save_to(&path).unwrap();
+        assert!(path.exists());
+        assert!(!path.with_extension("json.tmp").exists());
+
+        let raw_text = fs::read_to_string(&path).unwrap();
+        let raw_json: Value = serde_json::from_str(&raw_text).unwrap();
+        let raw_pk = raw_json["pair_key"].as_str().unwrap();
+        assert!(raw_pk.starts_with(DPAPI_PREFIX));
+        assert!(!raw_pk.contains(&"q".repeat(43)));
+
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded, s);
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn test_corrupt_file_kept_aside_and_falls_back() {
+        let path = temp_config("corrupt");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{no es json").unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded, Settings::default());
+        assert_eq!(
+            fs::read_to_string(path.with_extension("json.corrupto")).unwrap(),
+            "{no es json"
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn test_wrong_types_and_ports_fall_back() {
+        let path = temp_config("wrong_types");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"port":"5005","cam_port":80,"gain_pct":150,"muted":"si","removed_option":true}"#,
+        )
+        .unwrap();
+        let s = Settings::load_from(&path);
+        assert_eq!((s.port, s.cam_port, s.gain_pct, s.muted), (5005, 5006, 150, false));
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+}

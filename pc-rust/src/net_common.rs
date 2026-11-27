@@ -1,0 +1,404 @@
+//! Utilidades de red compartidas, eventos de motores y servidor TCP autenticado genérico.
+
+use std::collections::{BTreeSet, HashSet};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs, UdpSocket};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::auth::{self, SecureSocket};
+
+pub const AUTH_FAIL: &str = "no está emparejado (escaneá el QR de esta PC en el teléfono), descartado";
+pub const DEAD_PEER_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone)]
+pub enum EngineEvent {
+    Log {
+        level: String,
+        text: String,
+    },
+    MicState {
+        state: String,
+        detail: String,
+    },
+    CamState {
+        state: String,
+        detail: String,
+    },
+    SpkState {
+        state: String,
+        detail: String,
+    },
+    ControlState {
+        state: String,
+        detail: String,
+    },
+    ControlHello(Value),
+    ControlPhoneState(Value),
+    ControlResult {
+        ok: bool,
+        msg: String,
+    },
+    Vcam {
+        running: bool,
+        error: String,
+    },
+    RecordDone,
+    ToneDone {
+        error: String,
+    },
+}
+
+pub type Emit = Arc<dyn Fn(EngineEvent) + Send + Sync>;
+
+pub fn noop_emit() -> Emit {
+    Arc::new(|_| {})
+}
+
+pub fn hostname() -> String {
+    if let Ok(name) = std::env::var("COMPUTERNAME") {
+        if !name.trim().is_empty() {
+            return name;
+        }
+    }
+    if let Ok(name) = std::env::var("HOSTNAME") {
+        if !name.trim().is_empty() {
+            return name;
+        }
+    }
+    "PC".to_string()
+}
+
+fn probe_primary_ip() -> Option<Ipv4Addr> {
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("10.255.255.255:1").is_ok() {
+            if let Ok(SocketAddr::V4(addr)) = sock.local_addr() {
+                let ip = *addr.ip();
+                if !is_loopback_or_link_local(ip) {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_virtual_adapter(ip: Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    // VirtualBox Host-Only suele usar 192.168.56.*
+    oct[0] == 192 && oct[1] == 168 && oct[2] == 56
+}
+
+fn is_private_ipv4(ip: Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    oct[0] == 10
+        || (oct[0] == 172 && (16..=31).contains(&oct[1]))
+        || (oct[0] == 192 && oct[1] == 168)
+}
+
+pub fn local_ips() -> Vec<String> {
+    let mut ips = BTreeSet::new();
+    let primary = probe_primary_ip();
+    if let Some(p) = primary {
+        ips.insert(p);
+    }
+
+    let host = hostname();
+    if let Ok(addrs) = (host.as_str(), 0).to_socket_addrs() {
+        for addr in addrs {
+            if let IpAddr::V4(v4) = addr.ip() {
+                ips.insert(v4);
+            }
+        }
+    }
+
+    let mut list: Vec<Ipv4Addr> = ips
+        .into_iter()
+        .filter(|ip| !is_loopback_or_link_local(*ip))
+        .collect();
+
+    list.sort_by_key(|ip| {
+        let tier = if Some(*ip) == primary {
+            0u8
+        } else if is_virtual_adapter(*ip) {
+            3u8
+        } else if is_private_ipv4(*ip) {
+            1u8
+        } else {
+            2u8
+        };
+        (tier, ip.octets())
+    });
+
+    list.into_iter().map(|ip| ip.to_string()).collect()
+}
+
+fn is_loopback_or_link_local(ip: Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    oct[0] == 127 || (oct[0] == 169 && oct[1] == 254)
+}
+
+pub fn primary_ip() -> String {
+    if let Some(ip) = probe_primary_ip() {
+        return ip.to_string();
+    }
+    local_ips().into_iter().next().unwrap_or_default()
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+pub fn pairing_uri(
+    host: &str,
+    name: &str,
+    mic: u16,
+    cam: u16,
+    spk: u16,
+    ctl: u16,
+    key: &str,
+) -> String {
+    format!(
+        "micrelay://pair?host={}&name={}&mic={}&cam={}&spk={}&ctl={}&key={}",
+        percent_encode(host),
+        percent_encode(name),
+        mic,
+        cam,
+        spk,
+        ctl,
+        percent_encode(key),
+    )
+}
+
+pub fn port_busy_error(what: &str, port: u16, err: &io::Error) -> String {
+    let code = err.raw_os_error();
+    let busy = matches!(code, Some(10013) | Some(10048) | Some(98));
+    if busy {
+        format!("El puerto {port} ({what}) está ocupado por otro programa. Cambialo en Ajustes.")
+    } else {
+        format!("El puerto {port} ({what}) no se pudo abrir. Cambialo en Ajustes.")
+    }
+}
+
+/// Servidor TCP autenticado reutilizable (reemplaza el boilerplate repetido en los 4 motores).
+pub struct TcpChannelServer {
+    pub local_port: u16,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TcpChannelServer {
+    pub fn bind_and_start<F, E>(
+        port: u16,
+        channel: &'static str,
+        on_ok: F,
+        on_fail: E,
+    ) -> io::Result<Self>
+    where
+        F: Fn(Arc<SecureSocket>, SocketAddr) + Send + Sync + 'static,
+        E: Fn(String) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind(("0.0.0.0", port))?;
+        let local_port = listener.local_addr()?.port();
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let on_ok = Arc::new(on_ok);
+        let on_fail = Arc::new(on_fail);
+
+        let handle = thread::Builder::new()
+            .name(format!("accept-{channel}"))
+            .spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, addr)) => {
+                            if is_ip_blocked(&addr.ip().to_string()) {
+                                drop(stream);
+                                continue;
+                            }
+                            let _ = stream.set_nonblocking(false);
+                            let ok_cb = on_ok.clone();
+                            let fail_cb = on_fail.clone();
+                            auth::accept_async(
+                                stream,
+                                addr,
+                                channel,
+                                move |sec, a| ok_cb(sec, a),
+                                move |peer| fail_cb(peer),
+                            );
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                        Err(_) => {
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            local_port,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for TcpChannelServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bloqueo de dispositivos revocados, túnel USB (ADB) y diagnóstico de red
+// ---------------------------------------------------------------------------
+
+fn blocked_ips_lock() -> &'static RwLock<HashSet<String>> {
+    static BLOCKED: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+    BLOCKED.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+pub fn set_blocked_ips(ips: HashSet<String>) {
+    if let Ok(mut g) = blocked_ips_lock().write() {
+        *g = ips;
+    }
+}
+
+pub fn is_ip_blocked(ip: &str) -> bool {
+    blocked_ips_lock()
+        .read()
+        .map(|g| g.contains(ip))
+        .unwrap_or(false)
+}
+
+fn hidden_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+pub fn adb_available() -> bool {
+    hidden_command("adb")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+pub fn setup_adb_usb(mic: u16, cam: u16, spk: u16, ctl: u16) -> Result<String, String> {
+    let out = hidden_command("adb")
+        .arg("devices")
+        .output()
+        .map_err(|_| "No se encontró `adb` en el sistema (instalá Android Platform Tools).".to_string())?;
+    if !out.status.success() {
+        return Err("Error al consultar `adb devices`.".to_string());
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let device_line = stdout
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .find(|l| !l.is_empty() && l.ends_with("\tdevice"));
+    let Some(dev) = device_line else {
+        if stdout.lines().any(|l| l.contains("unauthorized")) {
+            return Err("Aceptá la depuración USB en la pantalla del teléfono.".to_string());
+        }
+        return Err("No hay ningún teléfono conectado por USB con depuración USB activa.".to_string());
+    };
+    let serial = dev.split_whitespace().next().unwrap_or("USB");
+
+    for port in [mic, cam, spk, ctl] {
+        let spec = format!("tcp:{port}");
+        let res = hidden_command("adb")
+            .args(["-s", serial, "reverse", &spec, &spec])
+            .output()
+            .map_err(|e| format!("adb reverse falló: {e}"))?;
+        if !res.status.success() {
+            let err = String::from_utf8_lossy(&res.stderr);
+            return Err(format!("No se pudo abrir el túnel en puerto {port}: {}", err.trim()));
+        }
+    }
+    Ok(serial.to_string())
+}
+
+pub fn clear_adb_usb() {
+    let _ = hidden_command("adb").args(["reverse", "--remove-all"]).output();
+}
+
+#[derive(Debug, Clone)]
+pub struct NetDiagnostic {
+    pub profile: String,
+    pub is_public: bool,
+    pub detail: String,
+}
+
+impl Default for NetDiagnostic {
+    fn default() -> Self {
+        Self {
+            profile: "Desconocida".to_string(),
+            is_public: false,
+            detail: String::new(),
+        }
+    }
+}
+
+pub fn diagnose_network() -> NetDiagnostic {
+    #[cfg(windows)]
+    {
+        let out = hidden_command("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Get-NetConnectionProfile | Select-Object -First 1 | ForEach-Object { \"$($_.Name)|$($_.NetworkCategory)\" }",
+            ])
+            .output();
+        if let Ok(o) = out {
+            if o.status.success() {
+                let raw = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                if let Some((name, cat)) = raw.split_once('|') {
+                    let is_public = cat.eq_ignore_ascii_case("Public");
+                    let detail = if is_public {
+                        format!("Red «{name}» marcada como Pública: Windows Firewall puede bloquear al teléfono.")
+                    } else {
+                        format!("Red «{name}» ({cat}) lista para recibir conexiones.")
+                    };
+                    return NetDiagnostic {
+                        profile: format!("{name} ({cat})"),
+                        is_public,
+                        detail,
+                    };
+                }
+            }
+        }
+    }
+    NetDiagnostic::default()
+}

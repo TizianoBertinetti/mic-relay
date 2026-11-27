@@ -1,3 +1,0 @@
-Copia del paquete uplifto-ui (https://github.com/TizianoBertinetti/uplifto-ui).
-Commit: 946677f8c13ce15683192b2b404e156f34076916
-No editar acá: cambiar en uplifto-ui y volver a copiar con copiar_a_app.py.
