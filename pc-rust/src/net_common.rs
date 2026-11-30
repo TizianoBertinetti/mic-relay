@@ -306,8 +306,33 @@ fn hidden_command(program: &str) -> Command {
     cmd
 }
 
+fn adb_program() -> String {
+    if hidden_command("adb")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        return "adb".to_string();
+    }
+    let mut candidates = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(format!("{local}\\Android\\Sdk\\platform-tools\\adb.exe"));
+    }
+    if let Ok(sdk) = std::env::var("ANDROID_HOME").or_else(|_| std::env::var("ANDROID_SDK_ROOT")) {
+        candidates.push(format!("{sdk}\\platform-tools\\adb.exe"));
+    }
+    for c in candidates {
+        if std::path::Path::new(&c).exists() {
+            return c;
+        }
+    }
+    "adb".to_string()
+}
+
 pub fn adb_available() -> bool {
-    hidden_command("adb")
+    let prog = adb_program();
+    hidden_command(&prog)
         .arg("version")
         .output()
         .map(|o| o.status.success())
@@ -315,7 +340,8 @@ pub fn adb_available() -> bool {
 }
 
 pub fn setup_adb_usb(mic: u16, cam: u16, spk: u16, ctl: u16) -> Result<String, String> {
-    let out = hidden_command("adb")
+    let adb = adb_program();
+    let out = hidden_command(&adb)
         .arg("devices")
         .output()
         .map_err(|_| "No se encontró `adb` en el sistema (instalá Android Platform Tools).".to_string())?;
@@ -338,7 +364,7 @@ pub fn setup_adb_usb(mic: u16, cam: u16, spk: u16, ctl: u16) -> Result<String, S
 
     for port in [mic, cam, spk, ctl] {
         let spec = format!("tcp:{port}");
-        let res = hidden_command("adb")
+        let res = hidden_command(&adb)
             .args(["-s", serial, "reverse", &spec, &spec])
             .output()
             .map_err(|e| format!("adb reverse falló: {e}"))?;
@@ -351,7 +377,8 @@ pub fn setup_adb_usb(mic: u16, cam: u16, spk: u16, ctl: u16) -> Result<String, S
 }
 
 pub fn clear_adb_usb() {
-    let _ = hidden_command("adb").args(["reverse", "--remove-all"]).output();
+    let adb = adb_program();
+    let _ = hidden_command(&adb).args(["reverse", "--remove-all"]).output();
 }
 
 #[derive(Debug, Clone)]

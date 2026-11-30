@@ -3,12 +3,12 @@
 use std::rc::Rc;
 
 use creamui::core::{BoxedWidget, Styled};
+use creamui::widgets::layout::{Align, Flex};
 use creamui::widgets::raw::RawText;
 use creamui::widgets::{
-    Button, ButtonSize, ButtonState, ButtonVariant, NumberInput, SegmentedControl, Select,
+    Button, ButtonSize, ButtonState, ButtonVariant, NumberInput, SegmentedControl,
 };
 
-use crate::hotkeys;
 use crate::settings;
 use crate::ui::theme::UpliftoTokens;
 use crate::ui::widgets;
@@ -226,18 +226,51 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         t,
     );
 
-    let st_ptt_key = st.clone();
-    let sel_ptt_key = Select::controlled(&hotkeys::PTT_KEYS, st.ptt_key_ctrl.clone())
-        .on_select(move |idx| {
-            if let Some(key) = hotkeys::PTT_KEYS.get(idx) {
-                st_ptt_key.settings.borrow_mut().ptt_key = (*key).to_string();
-                st_ptt_key.apply_hotkeys_config();
-                st_ptt_key.schedule_save();
-                st_ptt_key.bump();
+    let capturing = st.ptt_capturing.get();
+    let st_cap = st.clone();
+    let btn_ptt_key = Button::styled(
+        if capturing {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Secondary
+        },
+        ButtonSize::Sm,
+        if capturing {
+            "Presioná una tecla… (Esc cancela)"
+        } else {
+            "Grabar tecla…"
+        },
+        ButtonState::Normal,
+        move || {
+            let next = !st_cap.ptt_capturing.get();
+            st_cap.ptt_capturing.set(next);
+            if next {
+                st_cap.hotkeys.borrow().start_ptt_capture();
+            } else {
+                st_cap.hotkeys.borrow().cancel_ptt_capture();
             }
-        })
-        .width("100%")
-        .min_width(0.0);
+            st_cap.bump();
+        },
+    );
+
+    let ptt_key_row = Flex::row()
+        .full_width()
+        .min_width(0.0)
+        .gap(8.0)
+        .align(Align::Center)
+        .child(Box::new(
+            Flex::row()
+                .padding_xy(10.0, 5.0)
+                .background(t.field_ro)
+                .border(t.line_strong, 1.0)
+                .corner_radius(3.0)
+                .child(Box::new(
+                    RawText::new(&s.ptt_key, t.ink, 12.5)
+                        .font_family("Consolas")
+                        .bold(true),
+                )),
+        ))
+        .child(Box::new(btn_ptt_key));
 
     let st_ov = st.clone();
     let chk_overlay = widgets::labeled_checkbox(
@@ -259,7 +292,12 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         vec![
             chk_hk,
             chk_ptt,
-            widgets::form_row("Tecla Push-to-Talk", Box::new(sel_ptt_key), None, t),
+            widgets::form_row(
+                "Tecla Push-to-Talk",
+                Box::new(ptt_key_row),
+                Some("Acepta cualquier tecla del teclado o botones laterales del mouse (Mouse4 / Mouse5)."),
+                t,
+            ),
             chk_overlay,
             widgets::note_text(
                 "El indicador flotante se puede arrastrar a cualquier esquina de la pantalla.",

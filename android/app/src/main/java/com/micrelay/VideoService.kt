@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.YuvImage
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -21,15 +22,18 @@ import android.os.PowerManager
 import android.util.Size
 import android.view.Surface
 import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.camera.core.SurfaceRequest
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
@@ -63,9 +67,12 @@ class VideoService : LifecycleService() {
     companion object {
         const val ACTION_START = "com.micrelay.CAM_START"
         const val ACTION_ADJUST = "com.micrelay.CAM_ADJUST"
+        const val ACTION_REFOCUS = "com.micrelay.CAM_REFOCUS"
         const val ACTION_STOP = "com.micrelay.CAM_STOP"
         const val EXTRA_HOST = "host"
         const val EXTRA_PORT = "port"
+        const val EXTRA_CAMERA_ID = "camera_id"
+        const val EXTRA_ASPECT = "aspect"
         const val EXTRA_FRONT = "front"
         const val EXTRA_HEIGHT = "height"
         const val EXTRA_FPS = "fps"
@@ -78,6 +85,11 @@ class VideoService : LifecycleService() {
         const val EXTRA_WB = "wb"
         const val EXTRA_STAB = "stab"
         const val EXTRA_BITRATE_PROFILE = "bitrate_profile"
+        const val EXTRA_FOCUS_MODE = "focus_mode"
+        const val EXTRA_FOCUS_DIST = "focus_dist"
+        const val EXTRA_ANTIBANDING = "antibanding"
+        const val EXTRA_NR_MODE = "nr_mode"
+        const val EXTRA_ISO = "iso"
 
         const val CODEC_JPEG = 0
         const val CODEC_H264 = 1
@@ -117,6 +129,8 @@ class VideoService : LifecycleService() {
     private var wifiLock: WifiManager.WifiLock? = null
 
     // Ajustes de la sesión
+    private var cameraId = ""
+    private var aspect = "16:9"
     private var front = false
     private var targetFps = 30
     private var targetHeight = 720
@@ -129,6 +143,12 @@ class VideoService : LifecycleService() {
     @Volatile private var wbMode = "auto"
     @Volatile private var stabEnabled = true
     @Volatile private var bitrateProfile = "balanced"
+    @Volatile private var focusMode = "auto"
+    @Volatile private var focusDist = 0f
+    @Volatile private var antibandingMode = "auto"
+    @Volatile private var nrMode = "auto"
+    @Volatile private var manualIso = 0
+    private var minFocusDist = 0f
     private var target = ""
     @Volatile private var rotation = 0
 
@@ -166,6 +186,10 @@ class VideoService : LifecycleService() {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_REFOCUS) {
+            ContextCompat.getMainExecutor(this).execute { triggerRefocus() }
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_ADJUST) {
             if (intent.hasExtra(EXTRA_ZOOM)) {
                 zoomRatio = intent.getFloatExtra(EXTRA_ZOOM, zoomRatio)
@@ -179,6 +203,11 @@ class VideoService : LifecycleService() {
             if (intent.hasExtra(EXTRA_EV)) evIndex = intent.getIntExtra(EXTRA_EV, evIndex)
             if (intent.hasExtra(EXTRA_WB)) wbMode = intent.getStringExtra(EXTRA_WB) ?: wbMode
             if (intent.hasExtra(EXTRA_STAB)) stabEnabled = intent.getBooleanExtra(EXTRA_STAB, stabEnabled)
+            if (intent.hasExtra(EXTRA_FOCUS_MODE)) focusMode = intent.getStringExtra(EXTRA_FOCUS_MODE) ?: focusMode
+            if (intent.hasExtra(EXTRA_FOCUS_DIST)) focusDist = intent.getFloatExtra(EXTRA_FOCUS_DIST, focusDist).coerceIn(0f, 1f)
+            if (intent.hasExtra(EXTRA_ANTIBANDING)) antibandingMode = intent.getStringExtra(EXTRA_ANTIBANDING) ?: antibandingMode
+            if (intent.hasExtra(EXTRA_NR_MODE)) nrMode = intent.getStringExtra(EXTRA_NR_MODE) ?: nrMode
+            if (intent.hasExtra(EXTRA_ISO)) manualIso = intent.getIntExtra(EXTRA_ISO, manualIso).coerceAtLeast(0)
             if (intent.hasExtra(EXTRA_BITRATE_PROFILE)) {
                 val bp = intent.getStringExtra(EXTRA_BITRATE_PROFILE) ?: bitrateProfile
                 if (bp != bitrateProfile) {
@@ -211,6 +240,8 @@ class VideoService : LifecycleService() {
             }
         }
         stopStreaming()
+        cameraId = intent?.getStringExtra(EXTRA_CAMERA_ID) ?: ""
+        aspect = intent?.getStringExtra(EXTRA_ASPECT) ?: "16:9"
         front = intent?.getBooleanExtra(EXTRA_FRONT, false) ?: false
         targetHeight = intent?.getIntExtra(EXTRA_HEIGHT, 720) ?: 720
         targetFps = intent?.getIntExtra(EXTRA_FPS, 30) ?: 30
@@ -223,6 +254,11 @@ class VideoService : LifecycleService() {
         wbMode = intent?.getStringExtra(EXTRA_WB) ?: "auto"
         stabEnabled = intent?.getBooleanExtra(EXTRA_STAB, true) ?: true
         bitrateProfile = intent?.getStringExtra(EXTRA_BITRATE_PROFILE) ?: "balanced"
+        focusMode = intent?.getStringExtra(EXTRA_FOCUS_MODE) ?: "auto"
+        focusDist = intent?.getFloatExtra(EXTRA_FOCUS_DIST, 0f)?.coerceIn(0f, 1f) ?: 0f
+        antibandingMode = intent?.getStringExtra(EXTRA_ANTIBANDING) ?: "auto"
+        nrMode = intent?.getStringExtra(EXTRA_NR_MODE) ?: "auto"
+        manualIso = intent?.getIntExtra(EXTRA_ISO, 0)?.coerceAtLeast(0) ?: 0
         startStreaming(host.trim(), port)
         return START_NOT_STICKY
     }
@@ -294,14 +330,39 @@ class VideoService : LifecycleService() {
             if (!running) return@addListener
             val provider = future.get()
             cameraProvider = provider
-            val size = CameraCaps.query(this, front).sizeFor(targetHeight)
-            val requested = Size(size?.width ?: (targetHeight * 16 / 9), size?.height ?: targetHeight)
+            val is43 = aspect == "4:3"
+            val size = CameraCaps.queryById(this, cameraId, front).sizeFor(targetHeight, aspect)
+            val fallbackW = if (is43) targetHeight * 4 / 3 else targetHeight * 16 / 9
+            val requested = Size(size?.width ?: fallbackW, size?.height ?: targetHeight)
+            val aspectRatio = if (is43) AspectRatio.RATIO_4_3 else AspectRatio.RATIO_16_9
             val selector = ResolutionSelector.Builder()
-                .setAspectRatioStrategy(AspectRatioStrategy(AspectRatio.RATIO_16_9, AspectRatioStrategy.FALLBACK_RULE_AUTO))
+                .setAspectRatioStrategy(AspectRatioStrategy(aspectRatio, AspectRatioStrategy.FALLBACK_RULE_AUTO))
                 .setResolutionStrategy(ResolutionStrategy(requested, ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
                 .build()
-            val range = CameraCaps.fpsRange(this, front, targetFps)
-            val camera = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+            val range = CameraCaps.fpsRange(this, front, targetFps, cameraId)
+            minFocusDist = CameraCaps.minFocusDistance(this, cameraId, front)
+            val camera = if (cameraId.isNotBlank()) {
+                val wantedId = cameraId
+                val wantedFacing = if (front) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
+                CameraSelector.Builder()
+                    .addCameraFilter { cameras ->
+                        val exact = cameras.filter {
+                            runCatching { Camera2CameraInfo.from(it).cameraId == wantedId }.getOrDefault(false)
+                        }
+                        if (exact.isNotEmpty()) {
+                            exact
+                        } else {
+                            cameras.filter {
+                                runCatching {
+                                    Camera2CameraInfo.from(it).getCameraCharacteristic(CameraCharacteristics.LENS_FACING) == wantedFacing
+                                }.getOrDefault(false)
+                            }.take(1)
+                        }
+                    }
+                    .build()
+            } else {
+                if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+            }
             try {
                 provider.unbindAll()
                 if (codec == CODEC_H264 || codec == CODEC_HEVC) {
@@ -330,6 +391,17 @@ class VideoService : LifecycleService() {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    private fun triggerRefocus() {
+        val cam = boundCamera ?: return
+        runCatching {
+            val factory = SurfaceOrientedMeteringPointFactory(1f, 1f)
+            val center = factory.createPoint(0.5f, 0.5f)
+            val action = FocusMeteringAction.Builder(center, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                .build()
+            cam.cameraControl.startFocusAndMetering(action)
+        }
+    }
+
     private fun applyCameraControls() {
         val cam = boundCamera ?: return
         runCatching {
@@ -347,11 +419,13 @@ class VideoService : LifecycleService() {
                 cam.cameraControl.enableTorch(torchEnabled)
             }
         }
-        runCatching {
-            val exp = cam.cameraInfo.exposureState
-            if (exp.isExposureCompensationSupported) {
-                val r = exp.exposureCompensationRange
-                cam.cameraControl.setExposureCompensationIndex(evIndex.coerceIn(r.lower, r.upper))
+        if (manualIso <= 0) {
+            runCatching {
+                val exp = cam.cameraInfo.exposureState
+                if (exp.isExposureCompensationSupported) {
+                    val r = exp.exposureCompensationRange
+                    cam.cameraControl.setExposureCompensationIndex(evIndex.coerceIn(r.lower, r.upper))
+                }
             }
         }
         runCatching {
@@ -360,6 +434,7 @@ class VideoService : LifecycleService() {
                 "cloudy" -> CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT
                 "incandescent" -> CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT
                 "fluorescent" -> CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT
+                "shade" -> CaptureRequest.CONTROL_AWB_MODE_SHADE
                 else -> CaptureRequest.CONTROL_AWB_MODE_AUTO
             }
             val stab = if (stabEnabled) {
@@ -367,13 +442,55 @@ class VideoService : LifecycleService() {
             } else {
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
             }
-            val opts = CaptureRequestOptions.Builder()
-                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, aeLockEnabled)
-                .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, aeLockEnabled)
+            val ois = if (stabEnabled) {
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+            } else {
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+            }
+            val ab = when (antibandingMode) {
+                "50hz" -> CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
+                "60hz" -> CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_60HZ
+                "off" -> CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_OFF
+                else -> CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
+            }
+            val nr = when (nrMode) {
+                "hq" -> CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                "off" -> CaptureRequest.NOISE_REDUCTION_MODE_OFF
+                else -> CaptureRequest.NOISE_REDUCTION_MODE_FAST
+            }
+            val builder = CaptureRequestOptions.Builder()
                 .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, awb)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, aeLockEnabled)
                 .setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, stab)
-                .build()
-            Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(opts)
+                .setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, ois)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, ab)
+                .setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, nr)
+
+            if (manualIso > 0) {
+                builder
+                    .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                    .setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, manualIso)
+                    .setCaptureRequestOption(
+                        CaptureRequest.SENSOR_EXPOSURE_TIME,
+                        1_000_000_000L / targetFps.coerceIn(15, 60).toLong(),
+                    )
+            } else {
+                builder
+                    .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    .setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, aeLockEnabled)
+            }
+
+            if (focusMode == "manual" && minFocusDist > 0f) {
+                builder
+                    .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    .setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focusDist.coerceIn(0f, 1f) * minFocusDist)
+            } else {
+                builder.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AF_MODE,
+                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
+                )
+            }
+            Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(builder.build())
         }
     }
 
@@ -386,9 +503,9 @@ class VideoService : LifecycleService() {
         } catch (e: Exception) {
             null
         }
-        if (surface == null) {  // sin codificador H.264: caer a JPEG
+        if (surface == null) {  // si H.265 falla, bajar a H.264; si H.264 falla, caer a JPEG
             request.willNotProvideSurface()
-            codec = CODEC_JPEG
+            codec = if (codec == CODEC_HEVC) CODEC_H264 else CODEC_JPEG
             ContextCompat.getMainExecutor(this).execute { if (running) bindCamera() }
             return
         }

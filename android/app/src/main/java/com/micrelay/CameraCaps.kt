@@ -4,35 +4,104 @@ import android.content.Context
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.os.Build
 import android.util.Range
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /** Una resolución 16:9 soportada y los fps máximos que la cámara da con ella. */
 data class CamSize(val width: Int, val height: Int, val maxFps: Int)
 
-data class LensCaps(val sizes: List<CamSize>, val fpsValues: List<Int>) {
-    fun sizeFor(height: Int): CamSize? = sizes.minByOrNull { abs(it.height - height) }
+data class LensCaps(
+    val sizes: List<CamSize>,
+    val fpsValues: List<Int>,
+    val sizes43: List<CamSize> = emptyList(),
+) {
+    fun sizesFor(aspect: String): List<CamSize> =
+        if (aspect == "4:3" && sizes43.isNotEmpty()) sizes43 else sizes
+
+    fun sizeFor(height: Int, aspect: String = "16:9"): CamSize? =
+        sizesFor(aspect).minByOrNull { abs(it.height - height) }
 
     /** fps ofrecidos para una resolución: los que la cámara soporta y no superan su máximo con ese tamaño. */
-    fun fpsOptionsFor(height: Int): List<Int> {
-        val max = sizeFor(height)?.maxFps ?: 30
+    fun fpsOptionsFor(height: Int, aspect: String = "16:9"): List<Int> {
+        val max = sizeFor(height, aspect)?.maxFps ?: 30
         return fpsValues.filter { it <= max }.ifEmpty { listOf(fpsValues.minOrNull() ?: 30) }
     }
 }
 
-/** Consulta a Camera2 qué resoluciones y fps soporta la cámara elegida (no requiere el permiso de cámara). */
+/** Descripción completa de cada cámara/lente física o lógica utilizable en el teléfono. */
+data class CameraDesc(
+    val id: String,
+    val front: Boolean,
+    val label: String,
+    val sizes: List<CamSize>,
+    val sizes43: List<CamSize>,
+    val fpsValues: List<Int>,
+    val hasFlash: Boolean,
+    val minZoom: Float,
+    val maxZoom: Float,
+    val minFocusDist: Float,
+    val evMin: Int,
+    val evMax: Int,
+    val isoMin: Int,
+    val isoMax: Int,
+    val hasOis: Boolean,
+    val hasEis: Boolean,
+) {
+    fun toLensCaps(): LensCaps = LensCaps(sizes, fpsValues, sizes43)
+}
+
+/** Consulta a Camera2 qué cámaras, lentes, resoluciones y controles pro soporta el teléfono. */
 object CameraCaps {
-    // 2160p solo se ofrece con H.264 (por hardware); JPEG por CPU no rinde más allá de 1440p
     private val HEIGHTS = listOf(360, 480, 540, 720, 1080, 1440, 2160)
+    private val HEIGHTS_4_3 = listOf(480, 600, 720, 960, 1080, 1200, 1440, 1920, 2160, 2400, 3000)
     const val MAX_JPEG_HEIGHT = 1440
     private val FPS_CANDIDATES = listOf(15, 24, 30, 60)
     private const val ASPECT_16_9 = 16.0 / 9.0
+    private const val ASPECT_4_3 = 4.0 / 3.0
 
     val FALLBACK = LensCaps(
         listOf(CamSize(854, 480, 30), CamSize(1280, 720, 30), CamSize(1920, 1080, 30)),
         listOf(30),
+        listOf(CamSize(640, 480, 30), CamSize(1280, 960, 30), CamSize(1440, 1080, 30)),
     )
+
+    private fun extractLensCaps(chars: CameraCharacteristics): LensCaps {
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return FALLBACK
+        val all = map.getOutputSizes(ImageFormat.YUV_420_888).orEmpty()
+        fun pick(targetAspect: Double, allowedHeights: List<Int>): List<CamSize> = all
+            .filter { abs(it.width.toDouble() / it.height - targetAspect) < 0.05 && it.height in allowedHeights }
+            .groupBy { it.height }
+            .map { (_, group) -> group.minBy { abs(it.width.toDouble() / it.height - targetAspect) } }
+            .map { size ->
+                val duration = map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, size)
+                CamSize(size.width, size.height, if (duration > 0) (1e9 / duration).roundToInt() else 30)
+            }
+            .sortedBy { it.height }
+
+        val sizes169 = pick(ASPECT_16_9, HEIGHTS)
+        val sizes43 = pick(ASPECT_4_3, HEIGHTS_4_3)
+        val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
+        val fps = FPS_CANDIDATES.filter { c -> ranges.any { c in it.lower..it.upper } }
+        return LensCaps(
+            sizes = sizes169.ifEmpty { FALLBACK.sizes },
+            fpsValues = fps.ifEmpty { listOf(30) },
+            sizes43 = sizes43.ifEmpty { FALLBACK.sizes43 },
+        )
+    }
+
+    private fun characteristicsById(context: Context, cameraId: String): CameraCharacteristics? = try {
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        if (cameraId.isNotBlank() && cameraId in manager.cameraIdList) {
+            manager.getCameraCharacteristics(cameraId)
+        } else {
+            null
+        }
+    } catch (e: Exception) {
+        null
+    }
 
     private fun characteristics(context: Context, front: Boolean): CameraCharacteristics? {
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -42,33 +111,114 @@ object CameraCaps {
             .firstOrNull { it.get(CameraCharacteristics.LENS_FACING) == facing }
     }
 
+    /** Lista todas las cámaras compatibles con video (trasera principal, ultra gran angular, teleobjetivo, macro, frontal...). */
+    fun listCameras(context: Context): List<CameraDesc> = try {
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val raw = mutableListOf<CameraDesc>()
+        val usedLabels = mutableMapOf<String, Int>()
+
+        for (id in manager.cameraIdList) {
+            val chars = runCatching { manager.getCameraCharacteristics(id) }.getOrNull() ?: continue
+            val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+            if (CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE !in caps) continue
+            val facing = chars.get(CameraCharacteristics.LENS_FACING) ?: continue
+            if (facing != CameraCharacteristics.LENS_FACING_BACK && facing != CameraCharacteristics.LENS_FACING_FRONT) continue
+            val front = facing == CameraCharacteristics.LENS_FACING_FRONT
+
+            val lensCaps = extractLensCaps(chars)
+            val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
+            val phys = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val focal35 = if (focal > 0f && phys != null && phys.width > 0f && phys.height > 0f) {
+                val diag = hypot(phys.width.toDouble(), phys.height.toDouble()).toFloat()
+                if (diag > 0f) focal * (43.27f / diag) else 26f
+            } else {
+                26f
+            }
+
+            val minFocus = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+            val baseLabel = if (front) {
+                "Frontal"
+            } else {
+                when {
+                    focal35 < 20f -> "Trasera · Ultra gran angular"
+                    focal35 > 42f -> "Trasera · Teleobjetivo"
+                    minFocus >= 12f && focal35 in 20f..42f && raw.any { !it.front } -> "Trasera · Macro"
+                    else -> "Trasera · Principal"
+                }
+            }
+            val count = (usedLabels[baseLabel] ?: 0) + 1
+            usedLabels[baseLabel] = count
+            val label = if (count == 1) baseLabel else "$baseLabel #$count"
+
+            val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            val (minZ, maxZ) = if (Build.VERSION.SDK_INT >= 30) {
+                val r = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                if (r != null) r.lower to r.upper else 1f to 4f
+            } else {
+                1f to (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4f).coerceAtLeast(1f)
+            }
+            val evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            val evMin = evRange?.lower ?: -12
+            val evMax = evRange?.upper ?: 12
+            val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            val isoMin = isoRange?.lower ?: 100
+            val isoMax = isoRange?.upper ?: 3200
+            val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0)
+            val eisModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)
+            val hasOis = CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_ON in oisModes
+            val hasEis = CameraCharacteristics.CONTROL_VIDEO_STABILIZATION_MODE_ON in eisModes
+
+            raw.add(
+                CameraDesc(
+                    id = id,
+                    front = front,
+                    label = label,
+                    sizes = lensCaps.sizes,
+                    sizes43 = lensCaps.sizes43,
+                    fpsValues = lensCaps.fpsValues,
+                    hasFlash = hasFlash,
+                    minZoom = minZ,
+                    maxZoom = maxZ,
+                    minFocusDist = minFocus,
+                    evMin = evMin,
+                    evMax = evMax,
+                    isoMin = isoMin,
+                    isoMax = isoMax,
+                    hasOis = hasOis,
+                    hasEis = hasEis,
+                )
+            )
+        }
+        raw
+    } catch (e: Exception) {
+        emptyList()
+    }
+
     fun query(context: Context, front: Boolean): LensCaps = try {
         val chars = characteristics(context, front)
-        val map = chars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        if (chars == null || map == null) {
-            FALLBACK
-        } else {
-            val sizes = map.getOutputSizes(ImageFormat.YUV_420_888).orEmpty()
-                .filter { abs(it.width.toDouble() / it.height - ASPECT_16_9) < 0.04 && it.height in HEIGHTS }
-                .groupBy { it.height }
-                .map { (_, group) -> group.minBy { abs(it.width.toDouble() / it.height - ASPECT_16_9) } }
-                .map { size ->
-                    val duration = map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, size)
-                    CamSize(size.width, size.height, if (duration > 0) (1e9 / duration).roundToInt() else 30)
-                }
-                .sortedBy { it.height }
-            val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
-            val fps = FPS_CANDIDATES.filter { c -> ranges.any { c in it.lower..it.upper } }
-            LensCaps(sizes.ifEmpty { FALLBACK.sizes }, fps.ifEmpty { listOf(30) })
-        }
+        if (chars == null) FALLBACK else extractLensCaps(chars)
     } catch (e: Exception) {
         FALLBACK
+    }
+
+    fun queryById(context: Context, cameraId: String, front: Boolean): LensCaps = try {
+        val chars = characteristicsById(context, cameraId) ?: characteristics(context, front)
+        if (chars == null) FALLBACK else extractLensCaps(chars)
+    } catch (e: Exception) {
+        FALLBACK
+    }
+
+    fun minFocusDistance(context: Context, cameraId: String, front: Boolean): Float = try {
+        val chars = characteristicsById(context, cameraId) ?: characteristics(context, front)
+        chars?.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+    } catch (e: Exception) {
+        0f
     }
 
     /** Rango de zoom óptico/digital soportado (API 30+: incluye 0.5x ultra gran angular si existe). */
     fun zoomRange(context: Context, front: Boolean): Pair<Float, Float> = try {
         val chars = characteristics(context, front)
-        if (android.os.Build.VERSION.SDK_INT >= 30 && chars != null) {
+        if (Build.VERSION.SDK_INT >= 30 && chars != null) {
             val r = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
             if (r != null) r.lower to r.upper else 1f to 4f
         } else {
@@ -80,8 +230,8 @@ object CameraCaps {
     }
 
     /** Rango de AE para pedir `fps`: el fijo [fps, fps] si existe; si no, el de mayor mínimo que llegue a `fps`. */
-    fun fpsRange(context: Context, front: Boolean, fps: Int): Range<Int>? = try {
-        val ranges = characteristics(context, front)
+    fun fpsRange(context: Context, front: Boolean, fps: Int, cameraId: String = ""): Range<Int>? = try {
+        val ranges = (characteristicsById(context, cameraId) ?: characteristics(context, front))
             ?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
         ranges.firstOrNull { it.lower == fps && it.upper == fps }
             ?: ranges.filter { it.upper == fps }.maxByOrNull { it.lower }

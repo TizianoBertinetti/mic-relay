@@ -242,14 +242,34 @@ class ControlService : Service() {
             val (minZ, maxZ) = CameraCaps.zoomRange(this, front)
             return JSONObject()
                 .put("sizes", JSONArray(caps.sizes.map { JSONArray(listOf(it.width, it.height, it.maxFps)) }))
+                .put("sizes_4_3", JSONArray(caps.sizes43.map { JSONArray(listOf(it.width, it.height, it.maxFps)) }))
                 .put("fps", JSONArray(caps.fpsValues))
                 .put("has_flash", !front)
                 .put("zoom_range", JSONArray(listOf(minZ.toDouble(), maxZ.toDouble())))
         }
+        val camerasJson = JSONArray(
+            CameraCaps.listCameras(this).map { cam ->
+                JSONObject()
+                    .put("id", cam.id)
+                    .put("front", cam.front)
+                    .put("label", cam.label)
+                    .put("sizes", JSONArray(cam.sizes.map { JSONArray(listOf(it.width, it.height, it.maxFps)) }))
+                    .put("sizes_4_3", JSONArray(cam.sizes43.map { JSONArray(listOf(it.width, it.height, it.maxFps)) }))
+                    .put("fps", JSONArray(cam.fpsValues))
+                    .put("has_flash", cam.hasFlash)
+                    .put("zoom_range", JSONArray(listOf(cam.minZoom.toDouble(), cam.maxZoom.toDouble())))
+                    .put("ev_range", JSONArray(listOf(cam.evMin, cam.evMax)))
+                    .put("min_focus_dist", cam.minFocusDist.toDouble())
+                    .put("iso_range", JSONArray(listOf(cam.isoMin, cam.isoMax)))
+                    .put("has_ois", cam.hasOis)
+                    .put("has_eis", cam.hasEis)
+            }
+        )
         return JSONObject()
             .put("evt", "hello")
             .put("name", Build.MODEL)
             .put("caps", JSONObject().put("back", lens(false)).put("front", lens(true)))
+            .put("cameras", camerasJson)
             .put(
                 "mics",
                 JSONArray(MicDevices.list(this).map { JSONObject().put("key", it.key).put("label", it.label) }),
@@ -267,6 +287,8 @@ class ControlService : Service() {
             .put(
                 "cfg",
                 JSONObject()
+                    .put("camera_id", prefs.getString("camera_id", ""))
+                    .put("aspect", prefs.getString("aspect", "16:9"))
                     .put("front", prefs.getBoolean("front", false))
                     .put("height", prefs.getInt("height", 720))
                     .put("fps", prefs.getInt("fps", 30))
@@ -280,6 +302,11 @@ class ControlService : Service() {
                     .put("wb", prefs.getString("cam_wb", "auto"))
                     .put("stab", prefs.getBoolean("cam_stab", true))
                     .put("bitrate_profile", prefs.getString("cam_bitrate_profile", "balanced"))
+                    .put("focus_mode", prefs.getString("cam_focus_mode", "auto"))
+                    .put("focus_dist", prefs.getFloat("cam_focus_dist", 0f).toDouble())
+                    .put("antibanding", prefs.getString("cam_antibanding", "auto"))
+                    .put("nr_mode", prefs.getString("cam_nr_mode", "auto"))
+                    .put("iso", prefs.getInt("cam_iso", 0))
                     .put("black_screen", AppState.blackScreen.value),
             )
             .put("battery", readBattery())
@@ -312,12 +339,22 @@ class ControlService : Service() {
             }
             "camera" -> {
                 if (action == "stop") return stop(VideoService::class.java, VideoService.ACTION_STOP, "la cámara")
-                val hasStreamChange = cmd.has("front") || cmd.has("height") || cmd.has("fps") || cmd.has("codec")
+                if (action == "refocus") {
+                    if (VideoService.state.value.phase != Phase.IDLE) {
+                        startService(Intent(this, VideoService::class.java).setAction(VideoService.ACTION_REFOCUS))
+                    }
+                    return result(true, "Reenfocando cámara")
+                }
+                val hasStreamChange = cmd.has("camera_id") || cmd.has("aspect") || cmd.has("front") || cmd.has("height") || cmd.has("fps") || cmd.has("codec")
+                val prevCamId = prefs.getString("camera_id", "") ?: ""
+                val prevAspect = prefs.getString("aspect", "16:9") ?: "16:9"
                 val prevFront = prefs.getBoolean("front", false)
                 val prevHeight = prefs.getInt("height", 720)
                 val prevFps = prefs.getInt("fps", 30)
                 val prevCodec = prefs.getString("codec", "h264")
                 val edit = prefs.edit()
+                if (cmd.has("camera_id")) edit.putString("camera_id", cmd.getString("camera_id"))
+                if (cmd.has("aspect")) edit.putString("aspect", if (cmd.getString("aspect") == "4:3") "4:3" else "16:9")
                 if (cmd.has("front")) edit.putBoolean("front", cmd.getBoolean("front"))
                 if (cmd.has("height")) edit.putInt("height", cmd.getInt("height"))
                 if (cmd.has("fps")) edit.putInt("fps", cmd.getInt("fps"))
@@ -329,10 +366,17 @@ class ControlService : Service() {
                 if (cmd.has("wb")) edit.putString("cam_wb", cmd.getString("wb"))
                 if (cmd.has("stab")) edit.putBoolean("cam_stab", cmd.getBoolean("stab"))
                 if (cmd.has("bitrate_profile")) edit.putString("cam_bitrate_profile", cmd.getString("bitrate_profile"))
+                if (cmd.has("focus_mode")) edit.putString("cam_focus_mode", cmd.getString("focus_mode"))
+                if (cmd.has("focus_dist")) edit.putFloat("cam_focus_dist", cmd.getDouble("focus_dist").toFloat().coerceIn(0f, 1f))
+                if (cmd.has("antibanding")) edit.putString("cam_antibanding", cmd.getString("antibanding"))
+                if (cmd.has("nr_mode")) edit.putString("cam_nr_mode", cmd.getString("nr_mode"))
+                if (cmd.has("iso")) edit.putInt("cam_iso", cmd.getInt("iso").coerceIn(0, 12800))
                 edit.apply()
                 val running = VideoService.state.value.phase != Phase.IDLE
                 if (action == "set" && !running) return result(true, "Ajustes guardados")
                 val streamChanged = hasStreamChange && (
+                    (prefs.getString("camera_id", "") ?: "") != prevCamId ||
+                    (prefs.getString("aspect", "16:9") ?: "16:9") != prevAspect ||
                     prefs.getBoolean("front", false) != prevFront ||
                     prefs.getInt("height", 720) != prevHeight ||
                     prefs.getInt("fps", 30) != prevFps ||
@@ -347,6 +391,11 @@ class ControlService : Service() {
                         .putExtra(VideoService.EXTRA_WB, prefs.getString("cam_wb", "auto"))
                         .putExtra(VideoService.EXTRA_STAB, prefs.getBoolean("cam_stab", true))
                         .putExtra(VideoService.EXTRA_BITRATE_PROFILE, prefs.getString("cam_bitrate_profile", "balanced"))
+                        .putExtra(VideoService.EXTRA_FOCUS_MODE, prefs.getString("cam_focus_mode", "auto"))
+                        .putExtra(VideoService.EXTRA_FOCUS_DIST, prefs.getFloat("cam_focus_dist", 0f))
+                        .putExtra(VideoService.EXTRA_ANTIBANDING, prefs.getString("cam_antibanding", "auto"))
+                        .putExtra(VideoService.EXTRA_NR_MODE, prefs.getString("cam_nr_mode", "auto"))
+                        .putExtra(VideoService.EXTRA_ISO, prefs.getInt("cam_iso", 0))
                     if (cmd.has("zoom_ratio")) {
                         adj.putExtra(VideoService.EXTRA_ZOOM_RATIO, cmd.getDouble("zoom_ratio").toFloat())
                     } else if (cmd.has("zoom")) {
@@ -364,6 +413,8 @@ class ControlService : Service() {
                     .setAction(VideoService.ACTION_START)
                     .putExtra(VideoService.EXTRA_HOST, host)
                     .putExtra(VideoService.EXTRA_PORT, prefs.getString("cam_port", "5006")?.toIntOrNull() ?: 5006)
+                    .putExtra(VideoService.EXTRA_CAMERA_ID, prefs.getString("camera_id", "") ?: "")
+                    .putExtra(VideoService.EXTRA_ASPECT, prefs.getString("aspect", "16:9") ?: "16:9")
                     .putExtra(VideoService.EXTRA_FRONT, prefs.getBoolean("front", false))
                     .putExtra(VideoService.EXTRA_HEIGHT, prefs.getInt("height", 720))
                     .putExtra(VideoService.EXTRA_FPS, prefs.getInt("fps", 30))
@@ -375,6 +426,11 @@ class ControlService : Service() {
                     .putExtra(VideoService.EXTRA_WB, prefs.getString("cam_wb", "auto"))
                     .putExtra(VideoService.EXTRA_STAB, prefs.getBoolean("cam_stab", true))
                     .putExtra(VideoService.EXTRA_BITRATE_PROFILE, prefs.getString("cam_bitrate_profile", "balanced"))
+                    .putExtra(VideoService.EXTRA_FOCUS_MODE, prefs.getString("cam_focus_mode", "auto"))
+                    .putExtra(VideoService.EXTRA_FOCUS_DIST, prefs.getFloat("cam_focus_dist", 0f))
+                    .putExtra(VideoService.EXTRA_ANTIBANDING, prefs.getString("cam_antibanding", "auto"))
+                    .putExtra(VideoService.EXTRA_NR_MODE, prefs.getString("cam_nr_mode", "auto"))
+                    .putExtra(VideoService.EXTRA_ISO, prefs.getInt("cam_iso", 0))
                 launch(intent, running, "la cámara")
             }
             "mic" -> {
