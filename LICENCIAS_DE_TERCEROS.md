@@ -2,18 +2,24 @@
 
 El código de Mic Relay es MIT (ver `LICENSE`). Usa estas bibliotecas, cada una con su licencia:
 
-## PC (Python)
+## PC (Rust)
 
-| Biblioteca | Licencia | Nota para quien distribuya un binario |
+Todas las dependencias tienen licencias permisivas (sin copyleft). Las directas:
+
+| Biblioteca | Licencia | Para qué |
 |---|---|---|
-| PySide6 (Qt) | LGPL v3 | Se usa como biblioteca dinámica, sin modificar. Quien reparta un ejecutable tiene que permitir reemplazar Qt y PySide6 e incluir el texto de la LGPL. |
-| pyvirtualcam | GPL v2 | Si un binario de Mic Relay incluye pyvirtualcam, ese binario en conjunto queda bajo la GPL v2: hay que ofrecer el código fuente (este repositorio) y el texto de la licencia. Instalado con `pip`, como hoy, no hay distribución. |
-| PyAV (`av`) | BSD 3 | Las ruedas traen FFmpeg, bajo LGPL v2.1 o posterior. |
-| PyAudioWPatch | MIT | Trae PortAudio (MIT). |
-| sounddevice | MIT | |
-| numpy | BSD 3 | |
-| cryptography | Apache 2.0 o BSD 3 | |
-| segno | BSD 3 | |
+| [CreamUI](https://github.com/sammwyy/creamui) | Apache 2.0 | Interfaz |
+| cpal | Apache 2.0 | Audio (salida a VB-Cable y loopback WASAPI) |
+| audiopus (libopus) | ISC (libopus: BSD 3) | Opus |
+| nnnoiseless (RNNoise) | BSD 3 | Reducción de ruido |
+| openh264 | BSD 2 | Decodificación H.264 de respaldo (ver nota) |
+| windows, windows-sys | MIT o Apache 2.0 | Media Foundation, DPAPI, registro, atajos |
+| aes-gcm, hmac, sha2, subtle, rand | MIT o Apache 2.0 (subtle: BSD 3) | Emparejamiento y cifrado |
+| image, qrcode, tray-icon, arboard, serde, serde_json, base64, winres | MIT o Apache 2.0 | Imágenes, QR, bandeja, portapapeles, configuración, ícono |
+
+**Nota sobre H.264:** el decodificador principal es el de Windows (Media Foundation). El de respaldo, OpenH264, se
+compila desde su código fuente; la licencia de patentes de H.264 que paga Cisco cubre solo sus binarios oficiales.
+Quien distribuya un ejecutable debería tenerlo en cuenta.
 
 ## Android
 

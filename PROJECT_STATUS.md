@@ -1,5 +1,10 @@
 # PROJECT_STATUS — Mic Relay
 
+> **Nota (30/11/2026):** la app de PC pasó de Python/PySide6 a Rust (`pc-rust/`), con los mismos protocolos y
+> el mismo cifrado. Las auditorías de abajo se hicieron sobre la versión en Python: las rutas `pc/…` y las pruebas
+> con pytest corresponden a esa versión. El estado actual de la PC y sus pruebas está en el README.
+
+
 ## Actualización 23/10/2026 (después de la auditoría v2)
 
 Arreglado desde el informe de abajo (PRs #10, #11 y #12):
