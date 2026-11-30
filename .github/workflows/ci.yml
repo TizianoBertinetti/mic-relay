@@ -46,6 +46,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
+          retention-days: 7  # GitHub los borra solos a la semana (si no, 90 días)
           name: lint-report
           path: android/app/build/reports/lint-results-debug.html
           if-no-files-found: ignore
@@ -53,6 +54,7 @@ jobs:
         run: ./gradlew --no-daemon assembleDebug
       - uses: actions/upload-artifact@v4
         with:
+          retention-days: 7  # GitHub los borra solos a la semana (si no, 90 días)
           name: mic-relay-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
