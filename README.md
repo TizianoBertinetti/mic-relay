@@ -3,8 +3,8 @@
 [![CI](https://github.com/TizianoBertinetti/mic-relay/actions/workflows/ci.yml/badge.svg)](https://github.com/TizianoBertinetti/mic-relay/actions/workflows/ci.yml)
 ![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?logo=kotlin&logoColor=white)
-![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
-![PySide6](https://img.shields.io/badge/UI-PySide6%20(Qt)-41CD52?logo=qt&logoColor=white)
+![Rust](https://img.shields.io/badge/PC-Rust-B7410E?logo=rust&logoColor=white)
+![Windows](https://img.shields.io/badge/Windows-10%2F11-0078D6?logo=windows&logoColor=white)
 [![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-blue)](LICENSE)
 
 **Usá el micrófono, la cámara y el parlante del celular desde la PC, por WiFi y sin límite de tiempo.**
@@ -14,12 +14,10 @@ audio y video por la red local; la app de escritorio los recibe, les aplica efec
 micrófono y una cámara más, que Discord, OBS, Zoom, Meet o cualquier juego pueden usar sin configuración extra.
 
 > *English:* Mic Relay turns an Android phone into a low-latency wireless microphone, webcam and speaker for a
-> Windows PC. Kotlin/Compose app on the phone, Python/Qt desktop app on the PC, custom TCP/UDP protocols in between.
+> Windows PC. Kotlin/Compose app on the phone, a single native Rust executable on the PC, custom encrypted TCP/UDP
+> protocols in between.
 
-<!-- Capturas: ver docs/screenshots/README.md -->
-| Escritorio | Celular |
-|---|---|
-| ![Sección Conexión de la app de PC](docs/screenshots/pc-conexion.png) | ![Pantalla principal de la app Android](docs/screenshots/android-inicio.png) |
+<!-- Capturas: ver docs/screenshots/README.md. Cuando estén, va acá la tabla Escritorio | Celular. -->
 
 ---
 
@@ -42,12 +40,17 @@ micrófono y una cámara más, que Discord, OBS, Zoom, Meet o cualquier juego pu
   **Opus por UDP** (la menor demora, con ocultamiento de paquetes perdidos).
 - **Búfer de jitter adaptativo:** la latencia sube sola cuando la red se pone inestable y vuelve a bajar
   cuando se normaliza.
-- **Efectos de voz** estilo "Sonar": ecualizador de 5 bandas con curva de respuesta, pasa-altos/pasa-bajos,
-  reducción de ruido, puerta de ruido, compresor y limitador. Diez preajustes, favoritos, preajustes propios y
-  grabación de prueba para comparar con y sin efectos.
+- **Efectos de voz** estilo "Sonar", en DSP propio en Rust: ecualizador de 5 bandas con curva de respuesta,
+  pasa-altos/pasa-bajos, reducción de ruido con RNNoise, puerta de ruido, compresor y limitador. Diez preajustes,
+  favoritos, preajustes propios y grabación de prueba para comparar con y sin efectos.
+- **Push-to-talk** con la tecla que elijas (se captura apretándola) y atajos globales para silenciar o cambiar de
+  preajuste, con un indicador flotante.
 
 **Video**
-- Cámara trasera o frontal hasta **4K** con codificación **H.264 por hardware** (o JPEG).
+- Cualquier cámara o lente del teléfono, hasta **4K** y en 16:9 o 4:3, con codificación **H.264 por hardware**
+  (o JPEG). En la PC se decodifica por hardware con Media Foundation, con OpenH264 de respaldo.
+- Desde la PC se ajustan enfoque (y distancia de foco), exposición, ISO, balance de blancos, anti-parpadeo,
+  reducción de ruido, zoom y bitrate.
 - Salida a **OBS Virtual Camera** (sirve como webcam en cualquier app) y enlace MJPEG local para una fuente
   *Navegador* de OBS.
 - Rotación, espejo y resolución/fps de salida configurables en vivo.
@@ -59,9 +62,9 @@ micrófono y una cámara más, que Discord, OBS, Zoom, Meet o cualquier juego pu
 - **Descubrimiento automático:** la PC se anuncia en la red y el teléfono la encuentra sin escribir la IP.
 - **Emparejamiento por QR** (`micrelay://pair?...`), leído desde la app o con la cámara del sistema. El QR lleva una
   clave secreta: los cinco canales piden un reto HMAC con esa clave y la PC rechaza a cualquier otro teléfono
-  (ver `pc/auth.py`); la PC también prueba que tiene la clave. Después todo viaja cifrado con AES-256-GCM (claves por sesión y por sentido). El UDP del micrófono usa la clave de una sesión TCP que queda abierta mientras dura el audio, con un contador que la PC no acepta dos veces.
+  (ver `pc-rust/src/auth.rs`); la PC también prueba que tiene la clave. Después todo viaja cifrado con AES-256-GCM (claves por sesión y por sentido). El UDP del micrófono usa la clave de una sesión TCP que queda abierta mientras dura el audio, con un contador que la PC no acepta dos veces.
 - **Control remoto:** desde la PC se inicia/detiene la cámara, el micrófono y el parlante del teléfono y se
-  cambia lente, resolución, fps, códec y modo de audio.
+  cambia cámara, resolución, fps, códec, ajustes de imagen y modo de audio.
 - Reconexión automática, servicio en primer plano para sesiones largas, bandeja del sistema e inicio con Windows.
 
 **Interfaz**
@@ -80,13 +83,13 @@ flowchart LR
         DISC[Discovery<br/>escucha UDP 5010]
     end
 
-    subgraph PC["PC · Windows (Python + PySide6)"]
-        ENG[mic_core.Engine<br/>jitter buffer + voice_fx]
-        VID[video_core.VideoEngine<br/>PyAV decode]
-        SPK[spk_core.SpeakerEngine<br/>loopback WASAPI]
-        CTL[control_core.ControlServer]
-        BEA[discovery.Beacon]
-        UI[mic_hub.pyw<br/>interfaz Qt]
+    subgraph PC["PC · Windows (Rust, un solo .exe)"]
+        ENG[mic.rs<br/>jitter buffer + voice_fx]
+        VID[video.rs<br/>Media Foundation / OpenH264]
+        SPK[speaker.rs<br/>loopback WASAPI]
+        CTL[control.rs]
+        BEA[discovery.rs]
+        UI[ui/<br/>interfaz CreamUI]
     end
 
     MIC -- "TCP/UDP 5005" --> ENG
@@ -101,10 +104,9 @@ flowchart LR
     UI --- ENG & VID & SPK & CTL & BEA
 ```
 
-La app de PC separa los **motores sin interfaz** (`mic_core`, `video_core`, `spk_core`, `control_core`,
-`discovery`, `voice_fx`) de la **interfaz Qt** (`pc/ui/`). Los motores se comunican con la UI mediante una
-única función `emit(kind, **datos)`, lo que permite reutilizarlos en el receptor de consola y probarlos sin
-abrir ventanas.
+La app de PC separa los **motores sin interfaz** (`mic`, `video`, `speaker`, `control`, `discovery`, `voice_fx`)
+de la **interfaz** (`pc-rust/src/ui/`, hecha con [CreamUI](https://github.com/sammwyy/creamui)). Los motores le
+avisan a la interfaz por eventos, así se reutilizan en el receptor de consola y se prueban sin abrir ventanas.
 
 ## Instalación
 
@@ -112,7 +114,7 @@ abrir ventanas.
 
 | | |
 |---|---|
-| PC | Windows 10/11, Python 3.12+, [VB-Cable](https://vb-audio.com/Cable/) (gratis) |
+| PC | Windows 10/11 y [VB-Cable](https://vb-audio.com/Cable/) (gratis). Para compilar: [Rust](https://rustup.rs) estable |
 | Cámara virtual (opcional) | [OBS Studio](https://obsproject.com/download) (incluye *OBS Virtual Camera*) |
 | Celular | Android 8.0+ (Opus requiere Android 10+) |
 | Red | PC y celular en la misma red WiFi, o USB con `adb reverse` |
@@ -120,19 +122,17 @@ abrir ventanas.
 ### PC
 
 1. Instalá VB-Cable. Crea la salida `CABLE Input` y el micrófono `CABLE Output`.
-2. Abrí `pc\Abrir Mic Relay.bat`: instala las dependencias la primera vez y abre la interfaz.
-   La primera vez, permití Python en el Firewall de Windows para **redes privadas**.
+2. Compilá y abrí la app (es un solo ejecutable, sin instalar nada más):
+
+   ```bash
+   cd pc-rust
+   cargo build --release           # target/release/mic_relay.exe
+   ./target/release/mic_relay.exe
+   ```
+
+   La primera vez, permití `mic_relay.exe` en el Firewall de Windows para **redes privadas**.
 3. En Discord/OBS/etc. elegí **CABLE Output** como micrófono.
 4. Para la cámara, activá «Enviar a la cámara virtual» y elegí **OBS Virtual Camera** como webcam.
-
-Instalación manual:
-
-```bash
-cd pc
-python -m pip install -r requirements.txt
-pythonw mic_hub.pyw            # interfaz
-python mic_receiver.py --list  # receptor de consola, sin interfaz
-```
 
 ### Celular
 
@@ -158,11 +158,11 @@ Cada ejecución de la [CI](.github/workflows/ci.yml) también publica el APK de 
 | Sección | Qué hay |
 |---|---|
 | Conexión | Iniciar/detener el receptor, IP, QR, vúmetro, volumen y silencio |
-| Audio | Salida (por defecto `CABLE Input`), tono de prueba, latencia |
+| Audio | Salida (por defecto `CABLE Input`), tono de prueba, latencia, push-to-talk y atajos |
 | Voz | Efectos del micrófono: preajustes, ecualizador de 5 bandas, ruido, puerta, compresor |
 | Cámara | Vista previa, girar/espejar, cámara virtual y enlace para OBS |
 | Parlante | El audio de la PC suena en el teléfono |
-| Control | Manejo remoto del teléfono |
+| Control | Manejo remoto del teléfono: cámara y lente, formato, enfoque, exposición y demás ajustes |
 | Registro | Conexiones y desconexiones |
 | Ajustes | Tema claro/oscuro, puertos, descubrimiento, bandeja, inicio con Windows |
 
@@ -171,7 +171,8 @@ La configuración se guarda en `%APPDATA%\MicRelay\config.json`.
 ### Receptor de consola
 
 ```bash
-python pc/mic_receiver.py --port 5005 --device "CABLE" --latency 60 --gain 1.0
+mic_relay.exe --list                                   # salidas de audio disponibles
+mic_relay.exe --headless --port 5005 --device "CABLE" --latency 60 --gain 1.0
 ```
 
 ### Por USB (menor latencia)
@@ -187,7 +188,7 @@ y en la app usá la IP `127.0.0.1`.
 
 Todos los enteros van en *big endian*; el audio es PCM 16-bit *little endian* mono.
 
-Cada conexión TCP empieza con el emparejamiento `MRA3` (detalle en `pc/auth.py`): la PC manda `MRA3` + su reto
+Cada conexión TCP empieza con el emparejamiento `MRA3` (detalle en `pc-rust/src/auth.rs`): la PC manda `MRA3` + su reto
 (16 bytes), el teléfono contesta HMAC-SHA256 de la clave sobre el canal y los dos retos (32 bytes) + su reto, la PC
 contesta su propia prueba (32 bytes) y el teléfono abre con un registro cifrado `MRA3 ok`. Desde ahí, lo que
 dice la tabla viaja dentro de registros AES-256-GCM: largo (u32) + cifrado + etiqueta (16 bytes).
@@ -203,35 +204,27 @@ dice la tabla viaja dentro de registros AES-256-GCM: largo (u32) + cifrado + eti
 | Control | 5009 | TCP | JSON, un mensaje por línea (`hello`, `state`, `result` / `camera`, `mic`, `speaker`, `get_state`) |
 | Descubrimiento | 5010 | UDP broadcast | `{"app": "micrelay", "v": 1, "name": ..., "mic": ..., "cam": ..., "spk": ..., "ctl": ..., "id": huella}` cada 2 s |
 
-Los detalles están documentados al principio de cada módulo de `pc/`.
+Los detalles están documentados al principio de cada módulo de `pc-rust/src/`.
 
 ## Pruebas
 
 ```bash
-# PC (en Linux hace falta libportaudio2: sudo apt install libportaudio2)
-pip install -r pc/requirements-dev.txt
-pytest            # pruebas
-ruff check pc     # lint
-
-# Android
-cd android && ./gradlew testDebugUnitTest
+cd pc-rust && cargo test                    # PC
+cd android && ./gradlew testDebugUnitTest   # Android
 ```
 
-Las pruebas de PC levantan los servidores reales sobre `127.0.0.1` y hablan los protocolos como lo haría el
-teléfono, reemplazando solo la salida de audio:
-
-| Archivo | Qué cubre |
+| Módulo | Qué cubre |
 |---|---|
-| `test_audio_engine.py` | Receptor de micrófono de punta a punta: PCM `MIC1`/`MIC2`, Opus por TCP y UDP, pérdida y orden de paquetes, cabeceras inválidas, reconexión |
-| `test_jitter_buffer.py` | Arranque, *underruns*, crecimiento/tope del objetivo adaptativo y descarte de audio atrasado |
-| `test_control.py` | Canal de control: `hello`/`state`/`result`, mensajes partidos o juntos, órdenes al teléfono, desconexión |
-| `test_voice_fx.py` | Preajustes, cadena de filtros, curva de respuesta y procesamiento real con libavfilter |
-| `test_devices.py` | Elección de la salida de audio (VB-Cable, MME primero, claves guardadas) |
-| `test_settings.py` | Configuración persistente: valores por defecto, ida y vuelta, archivos viejos o dañados |
-| `test_discovery.py` | Anuncio UDP y direcciones de difusión |
+| `auth.rs` | Emparejamiento `MRA3` completo, claves equivocadas o de otro canal, vectores compartidos con Android, ventana anti-replay del UDP |
+| `mic.rs` | Receptor de micrófono de punta a punta (PCM `MIC1`), *jitter buffer*, elección de VB-Cable, grabación con y sin efectos |
+| `voice_fx.rs` | Cadena de filtros, curva de respuesta, preajustes y archivos de preajustes viejos |
+| `video.rs` | Escalado y rotación de cuadros 4K, recorte y conversión de color |
+| `settings.rs` | Configuración persistente con la clave cifrada por DPAPI, archivos dañados o de versiones viejas |
+| `control.rs`, `discovery.rs` | Canal de control de punta a punta y anuncio en la red |
 
-En Android se prueban el parseo del enlace de emparejamiento, la autenticación y la elección de
-resolución/fps de la cámara. La [CI](.github/workflows/ci.yml) corre todo en cada *push* y *pull request*.
+En Android se prueban el emparejamiento por QR, la autenticación con los mismos vectores que la PC, las órdenes
+del control remoto, los errores y la elección de cámara, resolución y fps. La [CI](.github/workflows/ci.yml) corre
+todo en cada *push* y *pull request*: la PC en Windows y Android en Linux, con lint y el APK de depuración.
 
 ## Estructura del proyecto
 
@@ -249,20 +242,21 @@ mic-relay/
 │       │   ├── Pairing.kt          QR / enlace micrelay://pair
 │       │   └── Auth.kt, CameraCaps.kt, MicDevices.kt
 │       └── test/                   pruebas unitarias (JUnit)
-├── pc/                         App de escritorio (Python, PySide6)
-│   ├── mic_hub.pyw                 punto de entrada con interfaz
-│   ├── mic_receiver.py             receptor de consola
-│   ├── mic_core.py                 motor de audio + jitter buffer
-│   ├── voice_fx.py                 efectos de voz (libavfilter)
-│   ├── video_core.py               motor de video y salidas
-│   ├── spk_core.py                 parlante (loopback WASAPI)
-│   ├── control_core.py             canal de control
-│   ├── discovery.py                anuncio en la red
-│   ├── settings.py                 configuración persistente
-│   ├── ui/                         interfaz Qt
-│   └── tests/                      pruebas (pytest)
+├── pc-rust/                    App de escritorio (Rust, un solo .exe)
+│   └── src/
+│       ├── main.rs                 interfaz o receptor de consola (--headless)
+│       ├── auth.rs                 emparejamiento y cifrado MRA3
+│       ├── mic.rs                  motor de audio + jitter buffer
+│       ├── voice_fx.rs             efectos de voz (DSP propio + RNNoise)
+│       ├── video.rs, mf_decoder.rs motor de video, decodificación y salidas
+│       ├── speaker.rs              parlante (loopback WASAPI)
+│       ├── control.rs              canal de control
+│       ├── discovery.rs            anuncio en la red
+│       ├── hotkeys.rs              push-to-talk, atajos e indicador flotante
+│       ├── settings.rs, tray.rs    configuración (DPAPI) y bandeja del sistema
+│       └── ui/                     interfaz CreamUI, una página por sección
 ├── docs/screenshots/           capturas del README
-└── .github/workflows/ci.yml    CI: lint + pruebas + APK
+└── .github/workflows/ci.yml    CI: pruebas de PC (Windows) y Android + lint + APK
 ```
 
 ## Decisiones técnicas
@@ -273,8 +267,10 @@ mic-relay/
   más reciente, así la PC nunca acumula atraso.
 - **Opus por UDP con números de secuencia:** los paquetes repetidos o fuera de orden se descartan y los
   perdidos se ocultan repitiendo el último sonido atenuado, para evitar clics.
-- **Motores sin interfaz** con un callback `emit`, compartidos por la app gráfica y la de consola, y
-  testeables sin Qt.
+- **Motores sin interfaz**, compartidos por la app gráfica y la de consola, y testeables sin abrir ventanas.
+- **De Python a Rust** en la PC: la primera versión (PySide6 + PyAV) necesitaba instalar Python y sus dependencias.
+  La de Rust es un solo ejecutable, decodifica el video por hardware y mantiene los mismos protocolos y el
+  mismo cifrado que la versión anterior.
 - **Servicios en primer plano** en Android, para que el sistema no corte transmisiones largas con la
   pantalla apagada.
 
