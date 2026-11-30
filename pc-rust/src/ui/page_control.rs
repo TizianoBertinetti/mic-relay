@@ -35,9 +35,60 @@ fn phase_text(phase: &str) -> &str {
     }
 }
 
+fn active_camera_caps(st: &UiState) -> Value {
+    let cams = st.ctl_cameras.borrow();
+    if !cams.is_empty() {
+        let wanted = st.ctl_camera_id.borrow().clone();
+        if !wanted.is_empty() {
+            if let Some(c) = cams
+                .iter()
+                .find(|c| c.get("id").and_then(|v| v.as_str()) == Some(wanted.as_str()))
+            {
+                return c.clone();
+            }
+        }
+        let idx = st.ctl_cam_ctrl.peek_selected();
+        if let Some(c) = cams.get(idx).or_else(|| cams.first()) {
+            return c.clone();
+        }
+    }
+    let lens_key = if st.ctl_lens_front.get() { "front" } else { "back" };
+    st.ctl_caps
+        .borrow()
+        .get(lens_key)
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
 pub fn on_hello(st: &UiState, data: Value) {
     let caps = data.get("caps").cloned().unwrap_or(Value::Null);
     *st.ctl_caps.borrow_mut() = caps;
+
+    let cams = data
+        .get("cameras")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if let Some(first) = cams.first() {
+        let cur_id = st.ctl_camera_id.borrow().clone();
+        let idx = if !cur_id.is_empty() {
+            cams.iter()
+                .position(|c| c.get("id").and_then(|v| v.as_str()) == Some(cur_id.as_str()))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if let Some(sel) = cams.get(idx).or(Some(first)) {
+            if let Some(id) = sel.get("id").and_then(|v| v.as_str()) {
+                *st.ctl_camera_id.borrow_mut() = id.to_string();
+            }
+            if let Some(f) = sel.get("front").and_then(|v| v.as_bool()) {
+                st.ctl_lens_front.set(f);
+            }
+        }
+        st.ctl_cam_ctrl.select(idx);
+    }
+    *st.ctl_cameras.borrow_mut() = cams;
 
     let mut keys = vec![String::new()];
     if let Some(mics) = data.get("mics").and_then(|v| v.as_array()) {
@@ -63,7 +114,22 @@ pub fn on_phone_state(st: &UiState, data: Value) {
         *st.ctl_cfg.borrow_mut() = cfg.clone();
         let front = cfg.get("front").and_then(|v| v.as_bool()).unwrap_or(false);
         st.ctl_lens_front.set(front);
+        if let Some(cid) = cfg.get("camera_id").and_then(|v| v.as_str()) {
+            if !cid.is_empty() {
+                *st.ctl_camera_id.borrow_mut() = cid.to_string();
+                let cams = st.ctl_cameras.borrow();
+                if let Some(pos) = cams
+                    .iter()
+                    .position(|c| c.get("id").and_then(|v| v.as_str()) == Some(cid))
+                {
+                    st.ctl_cam_ctrl.select(pos);
+                }
+            }
+        }
 
+        if let Some(asp) = cfg.get("aspect").and_then(|v| v.as_str()) {
+            *st.ctl_aspect.borrow_mut() = if asp == "4:3" { "4:3" } else { "16:9" }.to_string();
+        }
         let codec = cfg
             .get("codec")
             .and_then(|v| v.as_str())
@@ -118,6 +184,21 @@ pub fn on_phone_state(st: &UiState, data: Value) {
         if let Some(bp) = cfg.get("bitrate_profile").and_then(|v| v.as_str()) {
             *st.ctl_bitrate_profile.borrow_mut() = bp.to_string();
         }
+        if let Some(fm) = cfg.get("focus_mode").and_then(|v| v.as_str()) {
+            *st.ctl_focus_mode.borrow_mut() = fm.to_string();
+        }
+        if let Some(fd) = cfg.get("focus_dist").and_then(|v| v.as_f64()) {
+            st.ctl_focus_dist.set((fd as f32).clamp(0.0, 1.0));
+        }
+        if let Some(ab) = cfg.get("antibanding").and_then(|v| v.as_str()) {
+            *st.ctl_antibanding.borrow_mut() = ab.to_string();
+        }
+        if let Some(nr) = cfg.get("nr_mode").and_then(|v| v.as_str()) {
+            *st.ctl_nr_mode.borrow_mut() = nr.to_string();
+        }
+        if let Some(iso) = cfg.get("iso").and_then(|v| v.as_i64()) {
+            st.ctl_iso.set(iso as i32);
+        }
         if let Some(bs) = cfg.get("black_screen").and_then(|v| v.as_bool()) {
             st.ctl_black_screen.set(bs);
         }
@@ -125,17 +206,21 @@ pub fn on_phone_state(st: &UiState, data: Value) {
 }
 
 fn fill_sizes(st: &UiState, select_height: Option<u32>, select_fps: Option<u32>) {
-    let lens_key = if st.ctl_lens_front.get() {
-        "front"
-    } else {
-        "back"
-    };
-    let caps = st.ctl_caps.borrow().clone();
-    let lens_caps = caps.get(lens_key).cloned().unwrap_or(Value::Null);
+    let lens_caps = active_camera_caps(st);
     let codec = st.ctl_codec.borrow().clone();
+    let is_43 = st.ctl_aspect.borrow().as_str() == "4:3";
+    let sizes_arr = if is_43 {
+        lens_caps
+            .get("sizes_4_3")
+            .and_then(|v| v.as_array())
+            .filter(|a| !a.is_empty())
+            .or_else(|| lens_caps.get("sizes").and_then(|v| v.as_array()))
+    } else {
+        lens_caps.get("sizes").and_then(|v| v.as_array())
+    };
 
     let mut sizes: Vec<(u32, u32, u32)> = Vec::new();
-    if let Some(arr) = lens_caps.get("sizes").and_then(|v| v.as_array()) {
+    if let Some(arr) = sizes_arr {
         for item in arr {
             if let Some(nums) = item.as_array() {
                 if nums.len() >= 3 {
@@ -205,11 +290,15 @@ fn send_cmd(st: &UiState, msg: Value) {
 
 fn send_cam_adv(st: &UiState) {
     let (front, height, fps, codec) = cam_params(st);
+    let camera_id = st.ctl_camera_id.borrow().clone();
+    let aspect = st.ctl_aspect.borrow().clone();
     send_cmd(
         st,
         json!({
             "cmd": "camera",
             "action": "set",
+            "camera_id": camera_id,
+            "aspect": aspect,
             "front": front,
             "height": height,
             "fps": fps,
@@ -221,6 +310,11 @@ fn send_cam_adv(st: &UiState) {
             "wb": st.ctl_wb.borrow().as_str(),
             "stab": st.ctl_stab.get(),
             "bitrate_profile": st.ctl_bitrate_profile.borrow().as_str(),
+            "focus_mode": st.ctl_focus_mode.borrow().as_str(),
+            "focus_dist": st.ctl_focus_dist.get(),
+            "antibanding": st.ctl_antibanding.borrow().as_str(),
+            "nr_mode": st.ctl_nr_mode.borrow().as_str(),
+            "iso": st.ctl_iso.get(),
         }),
     );
 }
@@ -402,38 +496,115 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
 
     // --- Cámara ---
     let lens_front = st.ctl_lens_front.get();
-    let st_lens = st.clone();
-    let seg_lens = SegmentedControl::new(if lens_front { 1 } else { 0 }, move |idx| {
+    let cameras_list = st.ctl_cameras.borrow().clone();
+    let lens_ctrl: BoxedWidget = if !cameras_list.is_empty() {
+        let cam_labels: Vec<String> = cameras_list
+            .iter()
+            .map(|c| {
+                c.get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Cámara")
+                    .to_string()
+            })
+            .collect();
+        let cam_refs: Vec<&str> = cam_labels.iter().map(|s| s.as_str()).collect();
+        let st_lens = st.clone();
+        Box::new(
+            Select::controlled(&cam_refs, st.ctl_cam_ctrl.clone())
+                .on_select(move |idx| {
+                    if !connected {
+                        return;
+                    }
+                    let chosen = st_lens.ctl_cameras.borrow().get(idx).cloned();
+                    if let Some(c) = chosen {
+                        let cid = c.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let front = c.get("front").and_then(|v| v.as_bool()).unwrap_or(false);
+                        *st_lens.ctl_camera_id.borrow_mut() = cid.clone();
+                        st_lens.ctl_lens_front.set(front);
+                        fill_sizes(&st_lens, None, None);
+                        let (f, h, fps, codec) = cam_params(&st_lens);
+                        send_cmd(
+                            &st_lens,
+                            json!({
+                                "cmd": "camera",
+                                "action": "set",
+                                "camera_id": cid,
+                                "front": f,
+                                "height": h,
+                                "fps": fps,
+                                "codec": codec,
+                            }),
+                        );
+                        st_lens.bump();
+                    }
+                })
+                .width("100%")
+                .min_width(0.0)
+                .flex_grow(1.0)
+                .flex_shrink(1.0),
+        )
+    } else {
+        let st_lens = st.clone();
+        Box::new(
+            SegmentedControl::new(if lens_front { 1 } else { 0 }, move |idx| {
+                if !connected {
+                    return;
+                }
+                st_lens.ctl_lens_front.set(idx == 1);
+                fill_sizes(&st_lens, None, None);
+                let (f, h, fps, c) = cam_params(&st_lens);
+                send_cmd(
+                    &st_lens,
+                    json!({"cmd": "camera", "action": "set", "front": f, "height": h, "fps": fps, "codec": c}),
+                );
+                st_lens.bump();
+            })
+            .option("Trasera")
+            .option("Frontal"),
+        )
+    };
+
+    let lens_caps = active_camera_caps(st);
+    let aspect_cur = st.ctl_aspect.borrow().clone();
+    let st_asp = st.clone();
+    let seg_aspect = SegmentedControl::new(if aspect_cur == "4:3" { 1 } else { 0 }, move |idx| {
         if !connected {
             return;
         }
-        st_lens.ctl_lens_front.set(idx == 1);
-        fill_sizes(&st_lens, None, None);
-        let (f, h, fps, c) = cam_params(&st_lens);
+        let next = if idx == 1 { "4:3" } else { "16:9" };
+        *st_asp.ctl_aspect.borrow_mut() = next.to_string();
+        fill_sizes(&st_asp, None, None);
+        let (f, h, fps, c) = cam_params(&st_asp);
+        let cid = st_asp.ctl_camera_id.borrow().clone();
         send_cmd(
-            &st_lens,
-            json!({"cmd": "camera", "action": "set", "front": f, "height": h, "fps": fps, "codec": c}),
+            &st_asp,
+            json!({"cmd": "camera", "action": "set", "camera_id": cid, "aspect": next, "front": f, "height": h, "fps": fps, "codec": c}),
         );
-        st_lens.bump();
+        st_asp.bump();
     })
-    .option("Trasera")
-    .option("Frontal");
+    .option("16:9")
+    .option("4:3");
 
-    let caps = st.ctl_caps.borrow().clone();
-    let lens_caps = caps
-        .get(if lens_front { "front" } else { "back" })
-        .cloned()
-        .unwrap_or(Value::Null);
     let codec = st.ctl_codec.borrow().clone();
     let mut res_labels = Vec::new();
-    if let Some(arr) = lens_caps.get("sizes").and_then(|v| v.as_array()) {
+    let sizes_arr = if aspect_cur == "4:3" {
+        lens_caps
+            .get("sizes_4_3")
+            .and_then(|v| v.as_array())
+            .filter(|a| !a.is_empty())
+            .or_else(|| lens_caps.get("sizes").and_then(|v| v.as_array()))
+    } else {
+        lens_caps.get("sizes").and_then(|v| v.as_array())
+    };
+    if let Some(arr) = sizes_arr {
         for item in arr {
             if let Some(nums) = item.as_array() {
                 if nums.len() >= 2 {
                     let w = nums[0].as_u64().unwrap_or(0) as u32;
                     let h = nums[1].as_u64().unwrap_or(0) as u32;
                     if codec != "jpeg" || h <= MAX_JPEG_HEIGHT {
-                        res_labels.push(format!("{h}p  ({w}×{h})"));
+                        let mp = (w as f64 * h as f64) / 1_000_000.0;
+                        res_labels.push(format!("{h}p  ({w}×{h} · {mp:.1} MP)"));
                     }
                 }
             }
@@ -575,20 +746,18 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
                 send_cmd(&st_cam, json!({"cmd": "camera", "action": "stop"}));
             } else {
                 let (f, h, fps, c) = cam_params(&st_cam);
+                let cid = st_cam.ctl_camera_id.borrow().clone();
                 send_cmd(
                     &st_cam,
-                    json!({"cmd": "camera", "action": "start", "front": f, "height": h, "fps": fps, "codec": c}),
+                    json!({"cmd": "camera", "action": "start", "camera_id": cid, "front": f, "height": h, "fps": fps, "codec": c}),
                 );
             }
         },
     )
     .disabled(!connected);
 
-    let caps = st.ctl_caps.borrow().clone();
-    let lens_key = if st.ctl_lens_front.get() { "front" } else { "back" };
-    let has_flash = caps
-        .get(lens_key)
-        .and_then(|c| c.get("has_flash"))
+    let has_flash = lens_caps
+        .get("has_flash")
         .and_then(|v| v.as_bool())
         .unwrap_or(!st.ctl_lens_front.get());
 
@@ -709,10 +878,7 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
                 .flex_shrink(0.0),
         ));
 
-    let zoom_range = caps
-        .get(lens_key)
-        .and_then(|c| c.get("zoom_range"))
-        .and_then(|v| v.as_array());
+    let zoom_range = lens_caps.get("zoom_range").and_then(|v| v.as_array());
     let min_zoom = zoom_range
         .and_then(|a| a.first())
         .and_then(|v| v.as_f64())
@@ -761,6 +927,7 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         "cloudy" => 2,
         "incandescent" => 3,
         "fluorescent" => 4,
+        "shade" => 5,
         _ => 0,
     };
     let st_wb = st.clone();
@@ -773,6 +940,7 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
             2 => "cloudy",
             3 => "incandescent",
             4 => "fluorescent",
+            5 => "shade",
             _ => "auto",
         };
         *st_wb.ctl_wb.borrow_mut() = next.to_string();
@@ -783,7 +951,147 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
     .option("Día")
     .option("Nub.")
     .option("Tung.")
-    .option("Fluor.");
+    .option("Fluor.")
+    .option("Sombra");
+
+    // Enfoque (Auto / Manual + Reenfocar + Distancia manual)
+    let focus_mode_cur = st.ctl_focus_mode.borrow().clone();
+    let focus_idx = if focus_mode_cur == "manual" { 1 } else { 0 };
+    let st_fm = st.clone();
+    let seg_focus = SegmentedControl::new(focus_idx, move |idx| {
+        if !connected {
+            return;
+        }
+        *st_fm.ctl_focus_mode.borrow_mut() = if idx == 1 { "manual" } else { "auto" }.to_string();
+        send_cam_adv(&st_fm);
+        st_fm.bump();
+    })
+    .option("Auto")
+    .option("Manual");
+
+    let st_refocus = st.clone();
+    let btn_refocus = Button::styled(
+        ButtonVariant::Secondary,
+        ButtonSize::Sm,
+        "Reenfocar",
+        ButtonState::Normal,
+        move || {
+            if connected {
+                send_cmd(&st_refocus, json!({"cmd": "camera", "action": "refocus"}));
+            }
+        },
+    )
+    .disabled(!connected);
+
+    let focus_row = Flex::row()
+        .full_width()
+        .min_width(0.0)
+        .gap(8.0)
+        .align(Align::Center)
+        .child(Box::new(seg_focus))
+        .child(Box::new(btn_refocus));
+
+    let focus_dist = st.ctl_focus_dist.get();
+    let st_fd = st.clone();
+    let sl_focus = Slider::new(focus_dist.clamp(0.0, 1.0), move |v| {
+        st_fd.ctl_focus_dist.set(v);
+        *st_fd.ctl_focus_mode.borrow_mut() = "manual".to_string();
+        if connected {
+            send_cam_adv(&st_fd);
+        }
+        st_fd.bump();
+    })
+    .width("100%")
+    .min_width(0.0)
+    .flex_grow(1.0)
+    .flex_shrink(1.0);
+    let focus_dist_row = Flex::row()
+        .full_width()
+        .min_width(0.0)
+        .gap(10.0)
+        .align(Align::Center)
+        .child(Box::new(sl_focus))
+        .child(Box::new(
+            RawText::new(format!("{:.0} %", focus_dist * 100.0), t.ink_2, 12.0)
+                .width(48.0)
+                .flex_shrink(0.0),
+        ));
+
+    // ISO (Auto / 100..3200)
+    let iso_vals = [0, 100, 200, 400, 800, 1600, 3200];
+    let iso_cur = st.ctl_iso.get();
+    let iso_idx = iso_vals.iter().position(|&v| v == iso_cur).unwrap_or(0);
+    let st_iso = st.clone();
+    let seg_iso = SegmentedControl::new(iso_idx, move |idx| {
+        if !connected {
+            return;
+        }
+        if let Some(&v) = iso_vals.get(idx) {
+            st_iso.ctl_iso.set(v);
+            send_cam_adv(&st_iso);
+            st_iso.bump();
+        }
+    })
+    .option("Auto")
+    .option("100")
+    .option("200")
+    .option("400")
+    .option("800")
+    .option("1600")
+    .option("3200");
+
+    // Anti-parpadeo (50 Hz Argentina / 60 Hz)
+    let ab_cur = st.ctl_antibanding.borrow().clone();
+    let ab_idx = match ab_cur.as_str() {
+        "50hz" => 1,
+        "60hz" => 2,
+        "off" => 3,
+        _ => 0,
+    };
+    let st_ab = st.clone();
+    let seg_ab = SegmentedControl::new(ab_idx, move |idx| {
+        if !connected {
+            return;
+        }
+        let next = match idx {
+            1 => "50hz",
+            2 => "60hz",
+            3 => "off",
+            _ => "auto",
+        };
+        *st_ab.ctl_antibanding.borrow_mut() = next.to_string();
+        send_cam_adv(&st_ab);
+        st_ab.bump();
+    })
+    .option("Auto")
+    .option("50 Hz")
+    .option("60 Hz")
+    .option("Off");
+
+    // Reducción de ruido de cámara
+    let nr_cur = st.ctl_nr_mode.borrow().clone();
+    let nr_idx = match nr_cur.as_str() {
+        "hq" => 1,
+        "off" => 2,
+        _ => 0,
+    };
+    let st_nr = st.clone();
+    let seg_nr = SegmentedControl::new(nr_idx, move |idx| {
+        if !connected {
+            return;
+        }
+        let next = match idx {
+            1 => "hq",
+            2 => "off",
+            _ => "auto",
+        };
+        *st_nr.ctl_nr_mode.borrow_mut() = next.to_string();
+        send_cam_adv(&st_nr);
+        st_nr.bump();
+    })
+    .option("Rápida")
+    .option("Alta")
+    .option("Off");
 
     let st_stab = st.clone();
     let chk_stab = widgets::labeled_checkbox(
@@ -800,39 +1108,51 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         t,
     );
 
+    let mut cam_children: Vec<BoxedWidget> = vec![
+        widgets::form_row("Cámara / Lente", lens_ctrl, None, t),
+        widgets::form_row("Formato", Box::new(seg_aspect), None, t),
+        widgets::form_row("Resolución", Box::new(sel_res), None, t),
+        widgets::form_row("Cuadros/s", Box::new(sel_fps), None, t),
+        widgets::form_row("Códec", Box::new(seg_codec), None, t),
+        widgets::form_row("Bitrate", Box::new(seg_bitrate), None, t),
+        widgets::form_row(
+            "Estado",
+            Box::new(
+                RawText::new(
+                    if cam_detail.is_empty() { "-" } else { cam_detail },
+                    t.ink_2,
+                    12.5,
+                )
+                .width("100%")
+                .min_width(0.0),
+            ),
+            None,
+            t,
+        ),
+        Box::new(btn_cam),
+        widgets::hrule(t),
+        widgets::form_row("Lente rápida", Box::new(quick_zoom_row), None, t),
+        widgets::form_row("Zoom lente", Box::new(zoom_row), None, t),
+        widgets::form_row("Enfoque", Box::new(focus_row), None, t),
+    ];
+    if focus_mode_cur == "manual" {
+        cam_children.push(widgets::form_row("Dist. foco", Box::new(focus_dist_row), None, t));
+    }
+    cam_children.extend([
+        widgets::form_row("ISO", Box::new(seg_iso), None, t),
+        widgets::form_row("Exposición", Box::new(ev_row), None, t),
+        widgets::form_row("Bal. blancos", Box::new(seg_wb), None, t),
+        widgets::form_row("Anti-parpadeo", Box::new(seg_ab), None, t),
+        widgets::form_row("Red. ruido", Box::new(seg_nr), None, t),
+        chk_torch,
+        chk_ae,
+        chk_stab,
+    ]);
+
     let cam_panel = widgets::panel(
         "Cámara",
         vec![widgets::status_badge(phase_text(cam_phase), phase_light(cam_phase), t)],
-        vec![
-            widgets::form_row("Lente", Box::new(seg_lens), None, t),
-            widgets::form_row("Resolución", Box::new(sel_res), None, t),
-            widgets::form_row("Cuadros/s", Box::new(sel_fps), None, t),
-            widgets::form_row("Códec", Box::new(seg_codec), None, t),
-            widgets::form_row("Bitrate", Box::new(seg_bitrate), None, t),
-            widgets::form_row(
-                "Estado",
-                Box::new(
-                    RawText::new(
-                        if cam_detail.is_empty() { "-" } else { cam_detail },
-                        t.ink_2,
-                        12.5,
-                    )
-                    .width("100%")
-                    .min_width(0.0),
-                ),
-                None,
-                t,
-            ),
-            Box::new(btn_cam),
-            widgets::hrule(t),
-            widgets::form_row("Lente rápida", Box::new(quick_zoom_row), None, t),
-            widgets::form_row("Zoom lente", Box::new(zoom_row), None, t),
-            widgets::form_row("Exposición", Box::new(ev_row), None, t),
-            widgets::form_row("Bal. blancos", Box::new(seg_wb), None, t),
-            chk_torch,
-            chk_ae,
-            chk_stab,
-        ],
+        cam_children,
         t,
     );
 

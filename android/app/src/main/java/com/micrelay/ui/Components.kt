@@ -1,16 +1,11 @@
 package com.micrelay.ui
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.res.painterResource
-import com.micrelay.R
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,10 +13,9 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -32,30 +26,26 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.micrelay.Phase
+import com.micrelay.R
 
-private val Square = RoundedCornerShape(2.dp)
-
-/** Recuadro con franja de título en versalitas y una marca roja, como los paneles de la app de la PC. */
+/** Tarjeta moderna con bordes redondeados y jerarquía limpia. */
 @Composable
 fun Panel(
     title: String,
@@ -64,49 +54,67 @@ fun Panel(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val c = Mic.colors
-    Column(modifier.fillMaxWidth().background(c.panel, Square).border(1.dp, c.line, Square)) {
+    val shape = RoundedCornerShape(16.dp)
+    Column(
+        modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(c.panel)
+            .border(1.dp, c.line, shape)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
         Row(
-            Modifier.fillMaxWidth().height(42.dp).background(c.panelHead).padding(start = 14.dp, end = 10.dp),
+            Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Box(Modifier.size(6.dp).background(c.shu))
-            Spacer(Modifier.width(9.dp))
             Text(
-                title.uppercase(),
+                title,
                 color = c.ink,
-                style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp),
+                style = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
+                modifier = Modifier.weight(1f),
             )
-            Spacer(Modifier.weight(1f))
-            trailing?.invoke()
+            if (trailing != null) {
+                Spacer(Modifier.width(8.dp))
+                trailing()
+            }
         }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(14.dp), content = content)
+        content()
     }
 }
 
-/** Luz de estado con texto (nunca solo color). */
+/** Píldora de estado con punto indicador. */
 @Composable
-fun StatusBadge(phase: Phase, text: String, modifier: Modifier = Modifier) {
+fun StatusBadge(phase: Phase, label: String, modifier: Modifier = Modifier) {
     val c = Mic.colors
     val (bg, ink, dot) = when (phase) {
-        Phase.IDLE -> Triple(c.idleBg, c.idleInk, c.idleDot)
-        Phase.CONNECTING -> Triple(c.warnBg, c.warnInk, c.warnDot)
         Phase.STREAMING -> Triple(c.okBg, c.okInk, c.okDot)
+        Phase.CONNECTING -> Triple(c.warnBg, c.warnInk, c.warnDot)
         Phase.RETRYING -> Triple(c.errBg, c.errInk, c.errDot)
+        Phase.IDLE -> Triple(c.idleBg, c.idleInk, c.idleDot)
     }
     Row(
-        modifier.background(bg, Square).border(1.dp, c.line, Square).padding(horizontal = 10.dp, vertical = 5.dp),
+        modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(bg)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Box(Modifier.size(8.dp).background(dot, CircleShape))
-        Spacer(Modifier.width(7.dp))
-        Text(text, color = ink, style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.SemiBold))
+        Box(Modifier.size(7.dp).clip(CircleShape).background(dot))
+        Text(
+            label,
+            color = ink,
+            style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+            maxLines = 1,
+        )
     }
 }
 
 enum class KeyStyle { Primary, Danger, Ghost }
 
-/** Botón tipo tecla: borde inferior grueso que se "hunde" al apretar. */
+/** Botón moderno de 46 dp con esquinas redondeadas. */
 @Composable
 fun KeyButton(
     text: String,
@@ -116,128 +124,75 @@ fun KeyButton(
     enabled: Boolean = true,
 ) {
     val c = Mic.colors
-    val source = remember { MutableInteractionSource() }
-    val pressed by source.collectIsPressedAsState()
-    val (face, edge, ink, border) = when (style) {
-        KeyStyle.Primary -> listOf(c.shu, c.shuEdge, c.onShu, c.shuEdge)
-        KeyStyle.Danger -> listOf(c.field, c.errDot, c.errInk, c.errDot)
-        KeyStyle.Ghost -> listOf(Color.Transparent, c.lineStrong, c.ink2, c.lineStrong)
+    val shape = RoundedCornerShape(12.dp)
+    val bg = when (style) {
+        KeyStyle.Primary -> c.shu
+        KeyStyle.Danger -> c.errBg
+        KeyStyle.Ghost -> c.field
     }
-    val edgeHeight = if (pressed) 1.dp else 3.dp
+    val borderColor = when (style) {
+        KeyStyle.Primary -> Color.Transparent
+        KeyStyle.Danger -> c.errDot.copy(alpha = 0.5f)
+        KeyStyle.Ghost -> c.lineStrong
+    }
+    val fg = when (style) {
+        KeyStyle.Primary -> c.onShu
+        KeyStyle.Danger -> c.errInk
+        KeyStyle.Ghost -> c.ink
+    }
     Box(
         modifier
             .fillMaxWidth()
-            .alpha(if (enabled) 1f else 0.4f)
-            .clickable(interactionSource = source, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
-            .background(face, Square)
-            .border(1.dp, border, Square)
-            .drawBehind {
-                val h = edgeHeight.toPx()
-                drawRect(edge, topLeft = Offset(0f, size.height - h), size = Size(size.width, h))
-            }
-            .defaultMinSize(minHeight = 50.dp)
-            .padding(bottom = 3.dp),
+            .defaultMinSize(minHeight = 46.dp)
+            .alpha(if (enabled) 1f else 0.45f)
+            .clip(shape)
+            .background(bg)
+            .border(1.dp, borderColor, shape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text,
-            color = ink,
-            modifier = Modifier.offset(y = if (pressed) 2.dp else 0.dp),
-            style = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+            color = fg,
+            style = TextStyle(fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
 
-/** Selector de opciones excluyentes. */
+/** Botón compacto tipo chip / píldora para acciones secundarias. */
 @Composable
-fun Segmented(
-    options: List<Pair<String, String>>,
-    selected: String,
-    onSelect: (String) -> Unit,
+fun PillButton(
+    text: String,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    accent: Boolean = false,
     enabled: Boolean = true,
 ) {
     val c = Mic.colors
-    Row(
-        modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.5f).background(c.field, Square)
-            .border(1.dp, c.lineStrong, Square).padding(2.dp),
+    val shape = RoundedCornerShape(999.dp)
+    Box(
+        modifier
+            .alpha(if (enabled) 1f else 0.45f)
+            .clip(shape)
+            .background(if (accent) c.shu else c.field)
+            .border(1.dp, if (accent) Color.Transparent else c.lineStrong, shape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        options.forEach { (key, label) ->
-            val on = key == selected
-            Box(
-                Modifier.weight(1f).height(38.dp)
-                    .background(if (on) c.rule else Color.Transparent)
-                    .clickable(enabled = enabled, role = Role.RadioButton) { onSelect(key) },
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    label,
-                    color = if (on) c.paper else c.ink2,
-                    style = TextStyle(fontSize = 14.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal),
-                )
-            }
-        }
+        Text(
+            text,
+            color = if (accent) c.onShu else c.ink,
+            style = TextStyle(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
+            maxLines = 1,
+        )
     }
 }
 
-/** Opciones excluyentes en varias filas (cuando hay más de 4 no entran en una). */
-@Composable
-fun OptionGrid(
-    options: List<Pair<String, String>>,
-    selected: String,
-    onSelect: (String) -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    perRow: Int = 3,
-) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        options.chunked(perRow).forEach { row -> Segmented(row, selected, onSelect, enabled = enabled) }
-    }
-}
-
-/** Lista de opciones excluyentes, una por fila (para textos largos como nombres de dispositivos). */
-@Composable
-fun ChoiceList(
-    options: List<Pair<String, String>>,
-    selected: String,
-    onSelect: (String) -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-) {
-    val c = Mic.colors
-    Column(modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.5f).border(1.dp, c.lineStrong, Square)) {
-        options.forEachIndexed { index, (key, label) ->
-            val on = key == selected
-            if (index > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
-            Row(
-                Modifier.fillMaxWidth().background(if (on) c.panelHead else c.field)
-                    .clickable(enabled = enabled, role = Role.RadioButton) { onSelect(key) }
-                    .defaultMinSize(minHeight = 46.dp).padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(Modifier.size(14.dp).border(1.5.dp, if (on) c.shu else c.lineStrong).padding(3.dp)) {
-                    if (on) Box(Modifier.fillMaxSize().background(c.shu))
-                }
-                Spacer(Modifier.width(12.dp))
-                Text(
-                    label,
-                    color = if (on) c.ink else c.ink2,
-                    style = TextStyle(fontSize = 14.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal),
-                )
-            }
-        }
-    }
-}
-
-/** Fila etiqueta / campo. */
-@Composable
-fun FormRow(label: String, content: @Composable () -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, color = Mic.colors.ink2, modifier = Modifier.width(92.dp), style = TextStyle(fontSize = 14.sp))
-        Box(Modifier.weight(1f)) { content() }
-    }
-}
-
+/** Campo de texto limpio con foco resaltado. */
 @Composable
 fun MicField(
     value: String,
@@ -249,100 +204,282 @@ fun MicField(
     mono: Boolean = false,
 ) {
     val c = Mic.colors
-    val source = remember { MutableInteractionSource() }
-    val focused by source.collectIsFocusedAsState()
-    val style = TextStyle(
-        color = if (enabled) c.ink else c.ink3,
-        fontSize = 15.sp,
-        fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default,
-    )
-    BasicTextField(
-        value = value,
-        onValueChange = onChange,
-        enabled = enabled,
-        singleLine = true,
-        textStyle = style,
-        cursorBrush = SolidColor(c.ai),
-        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
-        interactionSource = source,
-        modifier = modifier.fillMaxWidth(),
-        decorationBox = { inner ->
-            Box(
-                Modifier.fillMaxWidth().defaultMinSize(minHeight = 46.dp)
-                    .background(if (enabled) c.field else c.panelHead, Square)
-                    .border(BorderStroke(if (focused) 2.dp else 1.dp, if (focused) c.ai else c.lineStrong), Square)
-                    .padding(horizontal = 12.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                if (value.isEmpty()) Text(placeholder, color = c.ink3, style = style.copy(color = c.ink3))
-                inner()
-            }
-        },
-    )
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val shape = RoundedCornerShape(10.dp)
+    Box(
+        modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 44.dp)
+            .alpha(if (enabled) 1f else 0.55f)
+            .clip(shape)
+            .background(c.field)
+            .border(if (focused) 1.5.dp else 1.dp, if (focused) c.shu else c.lineStrong, shape)
+            .padding(horizontal = 12.dp, vertical = 11.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        if (value.isEmpty() && placeholder.isNotEmpty()) {
+            Text(
+                placeholder,
+                color = c.ink3,
+                style = TextStyle(
+                    fontSize = 14.5.sp,
+                    fontFamily = if (mono) FontFamily.Monospace else FontFamily.SansSerif,
+                ),
+            )
+        }
+        BasicTextField(
+            value = value,
+            onValueChange = onChange,
+            enabled = enabled,
+            singleLine = true,
+            interactionSource = interaction,
+            keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+            cursorBrush = SolidColor(c.shu),
+            textStyle = TextStyle(
+                color = c.ink,
+                fontSize = 14.5.sp,
+                fontFamily = if (mono) FontFamily.Monospace else FontFamily.SansSerif,
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
 }
 
-/** Aclaración al pie de un panel. */
+/** Control segmentado horizontal moderno. */
+@Composable
+fun Segmented(
+    options: List<Pair<String, String>>,
+    selected: String,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val c = Mic.colors
+    val outerShape = RoundedCornerShape(12.dp)
+    Row(
+        modifier
+            .fillMaxWidth()
+            .alpha(if (enabled) 1f else 0.5f)
+            .clip(outerShape)
+            .background(c.field)
+            .border(1.dp, c.line, outerShape)
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        options.forEach { (key, label) ->
+            val active = key == selected
+            val itemShape = RoundedCornerShape(9.dp)
+            Box(
+                Modifier
+                    .weight(1f)
+                    .defaultMinSize(minHeight = 38.dp)
+                    .clip(itemShape)
+                    .background(if (active) c.shu else Color.Transparent)
+                    .clickable(enabled = enabled, role = Role.RadioButton) { onSelect(key) }
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    label,
+                    color = if (active) c.onShu else c.ink2,
+                    style = TextStyle(
+                        fontSize = 13.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+/** Cuadrícula moderna de opciones tipo chip. */
+@Composable
+fun OptionGrid(
+    options: List<Pair<String, String>>,
+    selected: String,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    perRow: Int = 3,
+) {
+    val c = Mic.colors
+    Column(
+        modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.5f),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        options.chunked(perRow).forEach { row ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                row.forEach { (key, label) ->
+                    val active = key == selected
+                    val shape = RoundedCornerShape(10.dp)
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 40.dp)
+                            .clip(shape)
+                            .background(if (active) c.shu else c.field)
+                            .border(1.dp, if (active) c.shu else c.line, shape)
+                            .clickable(enabled = enabled, role = Role.RadioButton) { onSelect(key) }
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            label,
+                            color = if (active) c.onShu else c.ink,
+                            style = TextStyle(
+                                fontSize = 13.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                repeat(perRow - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
+    }
+}
+
+/** Lista seleccionable vertical moderna (cámaras, micrófonos). */
+@Composable
+fun ChoiceList(
+    options: List<Pair<String, String>>,
+    selected: String,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val c = Mic.colors
+    Column(
+        modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.5f),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        options.forEach { (key, label) ->
+            val active = key == selected
+            val shape = RoundedCornerShape(10.dp)
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 44.dp)
+                    .clip(shape)
+                    .background(if (active) c.shu.copy(alpha = 0.14f) else c.field)
+                    .border(if (active) 1.5.dp else 1.dp, if (active) c.shu else c.line, shape)
+                    .clickable(enabled = enabled, role = Role.RadioButton) { onSelect(key) }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    Modifier
+                        .size(16.dp)
+                        .clip(CircleShape)
+                        .border(2.dp, if (active) c.shu else c.ink3, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (active) Box(Modifier.size(8.dp).clip(CircleShape).background(c.shu))
+                }
+                Text(
+                    label,
+                    color = if (active) c.ink else c.ink2,
+                    style = TextStyle(
+                        fontSize = 14.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                    ),
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun FormRow(label: String, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            label.uppercase(),
+            color = Mic.colors.ink3,
+            style = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp),
+        )
+        content()
+    }
+}
+
 @Composable
 fun Note(text: String, modifier: Modifier = Modifier) {
-    Text(text, color = Mic.colors.ink2, modifier = modifier, style = TextStyle(fontSize = 12.sp, lineHeight = 17.sp))
+    Text(
+        text,
+        color = Mic.colors.ink3,
+        style = TextStyle(fontSize = 12.5.sp, lineHeight = 18.sp),
+        modifier = modifier,
+    )
 }
 
-/** Logo de la app (estilo *washi* / sello bermellón). */
 @Composable
 fun Seal(modifier: Modifier = Modifier) {
     Image(
         painter = painterResource(R.drawable.ic_logo),
         contentDescription = "Mic Relay",
-        modifier = modifier.size(42.dp).clip(RoundedCornerShape(8.dp)),
+        modifier = modifier.size(38.dp).clip(RoundedCornerShape(10.dp)),
     )
 }
 
-/** Texto tocable, sin recuadro (acciones secundarias: «Cambiar», «Listo»). */
 @Composable
 fun LinkButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true) {
-    Text(
-        text,
-        color = Mic.colors.ai,
-        modifier = modifier.alpha(if (enabled) 1f else 0.4f)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 10.dp),
-        style = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
-    )
+    PillButton(text = text, onClick = onClick, modifier = modifier, accent = false, enabled = enabled)
 }
 
-/** Sección plegable: oculta los detalles hasta que se los pide. `boxed` la dibuja como un panel. */
+/** Barra inferior de navegación de 3 pestañas. */
 @Composable
-fun Collapsible(
-    title: String,
+fun BottomTabBar(
+    tabs: List<String>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
-    boxed: Boolean = false,
-    content: @Composable ColumnScope.() -> Unit,
 ) {
-    var open by rememberSaveable(title) { mutableStateOf(false) }
     val c = Mic.colors
-    val pad = if (boxed) 14.dp else 0.dp
-    val outer = if (boxed) modifier.fillMaxWidth().background(c.panel, Square).border(1.dp, c.line, Square)
-    else modifier.fillMaxWidth()
-    Column(outer) {
+    Column(
+        modifier
+            .fillMaxWidth()
+            .background(c.panel)
+            .border(1.dp, c.line)
+            .navigationBarsPadding(),
+    ) {
         Row(
-            Modifier.fillMaxWidth().clickable(role = Role.Button) { open = !open }
-                .defaultMinSize(minHeight = 46.dp).padding(horizontal = pad),
-            verticalAlignment = Alignment.CenterVertically,
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(if (open) "▾" else "▸", color = c.ink3, style = TextStyle(fontSize = 14.sp))
-            Spacer(Modifier.width(10.dp))
-            Text(
-                title,
-                color = if (boxed) c.ink else c.ink2,
-                style = TextStyle(fontSize = 14.sp, fontWeight = if (boxed) FontWeight.SemiBold else FontWeight.Medium),
-            )
-        }
-        if (open) {
-            Column(
-                Modifier.padding(start = pad, end = pad, bottom = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-                content = content,
-            )
+            tabs.forEachIndexed { idx, label ->
+                val active = idx == selected
+                val shape = RoundedCornerShape(12.dp)
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 42.dp)
+                        .clip(shape)
+                        .background(if (active) c.shu.copy(alpha = 0.16f) else Color.Transparent)
+                        .clickable(role = Role.Tab) { onSelect(idx) }
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label,
+                        color = if (active) c.shu else c.ink2,
+                        style = TextStyle(
+                            fontSize = 13.sp,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                        ),
+                        maxLines = 1,
+                    )
+                }
+            }
         }
     }
 }

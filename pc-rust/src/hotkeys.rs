@@ -10,6 +10,7 @@ pub enum HotkeyEvent {
     ToggleMute,
     NextPreset,
     PttState(bool),
+    PttCaptured(Option<String>),
 }
 
 pub const PTT_KEYS: [&str; 6] = ["F8", "F9", "F10", "F7", "V", "B"];
@@ -28,6 +29,7 @@ pub struct HotkeyManager {
     hotkey_mute_enabled: Arc<AtomicBool>,
     ptt_enabled: Arc<AtomicBool>,
     ptt_vk: Arc<AtomicI32>,
+    capturing_ptt: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -38,18 +40,20 @@ impl HotkeyManager {
         let hotkey_mute_enabled = Arc::new(AtomicBool::new(true));
         let ptt_enabled = Arc::new(AtomicBool::new(false));
         let ptt_vk = Arc::new(AtomicI32::new(vk_from_name("F8")));
+        let capturing_ptt = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
 
         let ov = overlay.clone();
         let hk_en = hotkey_mute_enabled.clone();
         let ptt_en = ptt_enabled.clone();
         let ptt_k = ptt_vk.clone();
+        let cap = capturing_ptt.clone();
         let st = stop.clone();
 
         let handle = thread::Builder::new()
             .name("hotkeys-overlay".to_string())
             .spawn(move || {
-                run_win32_loop(ov, hk_en, ptt_en, ptt_k, st, on_event);
+                run_win32_loop(ov, hk_en, ptt_en, ptt_k, cap, st, on_event);
             })
             .ok();
 
@@ -58,9 +62,18 @@ impl HotkeyManager {
             hotkey_mute_enabled,
             ptt_enabled,
             ptt_vk,
+            capturing_ptt,
             stop,
             handle,
         }
+    }
+
+    pub fn start_ptt_capture(&self) {
+        self.capturing_ptt.store(true, Ordering::SeqCst);
+    }
+
+    pub fn cancel_ptt_capture(&self) {
+        self.capturing_ptt.store(false, Ordering::SeqCst);
     }
 
     pub fn configure(
@@ -99,14 +112,126 @@ impl Drop for HotkeyManager {
 }
 
 pub fn vk_from_name(name: &str) -> i32 {
-    match name.trim().to_uppercase().as_str() {
-        "F7" => 0x76,
-        "F8" => 0x77,
-        "F9" => 0x78,
-        "F10" => 0x79,
-        "V" => 0x56,
-        "B" => 0x42,
+    let s = name.trim().to_uppercase();
+    if let Some(hex) = s.strip_prefix("VK_0X") {
+        if let Ok(v) = i32::from_str_radix(hex, 16) {
+            return v;
+        }
+    }
+    if s.len() == 1 {
+        let b = s.as_bytes()[0];
+        if b.is_ascii_uppercase() || b.is_ascii_digit() {
+            return b as i32;
+        }
+    }
+    if let Some(rest) = s.strip_prefix('F') {
+        if let Ok(n) = rest.parse::<i32>() {
+            if (1..=24).contains(&n) {
+                return 0x6F + n;
+            }
+        }
+    }
+    if let Some(rest) = s.strip_prefix("NUM") {
+        if rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit() {
+            return 0x60 + (rest.as_bytes()[0] - b'0') as i32;
+        }
+    }
+    match s.as_str() {
+        "MOUSEMIDDLE" | "MBUTTON" => 0x04,
+        "MOUSE4" | "XBUTTON1" => 0x05,
+        "MOUSE5" | "XBUTTON2" => 0x06,
+        "BACKSPACE" => 0x08,
+        "TAB" => 0x09,
+        "ENTER" => 0x0D,
+        "SHIFT" => 0x10,
+        "CTRL" => 0x11,
+        "ALT" => 0x12,
+        "PAUSE" => 0x13,
+        "CAPSLOCK" => 0x14,
+        "SPACE" | "ESPACIO" => 0x20,
+        "PAGEUP" => 0x21,
+        "PAGEDOWN" => 0x22,
+        "END" => 0x23,
+        "HOME" => 0x24,
+        "LEFT" => 0x25,
+        "UP" => 0x26,
+        "RIGHT" => 0x27,
+        "DOWN" => 0x28,
+        "INSERT" => 0x2D,
+        "DELETE" | "SUPR" => 0x2E,
+        "LSHIFT" => 0xA0,
+        "RSHIFT" => 0xA1,
+        "LCTRL" => 0xA2,
+        "RCTRL" => 0xA3,
+        "LALT" => 0xA4,
+        "RALT" => 0xA5,
+        "NUM*" => 0x6A,
+        "NUM+" => 0x6B,
+        "NUM-" => 0x6D,
+        "NUM." => 0x6E,
+        "NUM/" => 0x6F,
+        ";" => 0xBA,
+        "=" => 0xBB,
+        "," => 0xBC,
+        "-" => 0xBD,
+        "." => 0xBE,
+        "/" => 0xBF,
+        "`" => 0xC0,
+        "[" => 0xDB,
+        "\\" => 0xDC,
+        "]" => 0xDD,
+        "'" => 0xDE,
         _ => 0x77,
+    }
+}
+
+pub fn name_from_vk(vk: i32) -> String {
+    match vk {
+        0x04 => "MouseMiddle".to_string(),
+        0x05 => "Mouse4".to_string(),
+        0x06 => "Mouse5".to_string(),
+        0x08 => "Backspace".to_string(),
+        0x09 => "Tab".to_string(),
+        0x0D => "Enter".to_string(),
+        0x13 => "Pause".to_string(),
+        0x14 => "CapsLock".to_string(),
+        0x20 => "Space".to_string(),
+        0x21 => "PageUp".to_string(),
+        0x22 => "PageDown".to_string(),
+        0x23 => "End".to_string(),
+        0x24 => "Home".to_string(),
+        0x25 => "Left".to_string(),
+        0x26 => "Up".to_string(),
+        0x27 => "Right".to_string(),
+        0x28 => "Down".to_string(),
+        0x2D => "Insert".to_string(),
+        0x2E => "Delete".to_string(),
+        0x30..=0x39 | 0x41..=0x5A => (vk as u8 as char).to_string(),
+        0x60..=0x69 => format!("Num{}", vk - 0x60),
+        0x6A => "Num*".to_string(),
+        0x6B => "Num+".to_string(),
+        0x6D => "Num-".to_string(),
+        0x6E => "Num.".to_string(),
+        0x6F => "Num/".to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0xA0 => "LShift".to_string(),
+        0xA1 => "RShift".to_string(),
+        0xA2 => "LCtrl".to_string(),
+        0xA3 => "RCtrl".to_string(),
+        0xA4 => "LAlt".to_string(),
+        0xA5 => "RAlt".to_string(),
+        0xBA => ";".to_string(),
+        0xBB => "=".to_string(),
+        0xBC => ",".to_string(),
+        0xBD => "-".to_string(),
+        0xBE => ".".to_string(),
+        0xBF => "/".to_string(),
+        0xC0 => "`".to_string(),
+        0xDB => "[".to_string(),
+        0xDC => "\\".to_string(),
+        0xDD => "]".to_string(),
+        0xDE => "'".to_string(),
+        other => format!("VK_0x{other:02X}"),
     }
 }
 
@@ -116,6 +241,7 @@ fn run_win32_loop(
     hotkey_mute_enabled: Arc<AtomicBool>,
     ptt_enabled: Arc<AtomicBool>,
     ptt_vk: Arc<AtomicI32>,
+    capturing_ptt: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     on_event: impl Fn(HotkeyEvent) + Send + Sync + 'static,
 ) {
@@ -335,7 +461,30 @@ fn run_win32_loop(
                 DispatchMessageW(&msg);
             }
 
-            if ptt_enabled.load(Ordering::Relaxed) {
+            if capturing_ptt.load(Ordering::Relaxed) {
+                // Esperar la primera tecla o botón lateral/medio del mouse presionado
+                let mut found_vk: Option<i32> = None;
+                for vk in 0x04..=0xFE {
+                    // Saltar Shift/Ctrl/Alt genéricos para preferir LShift/RShift/LCtrl/RCtrl/LAlt/RAlt
+                    if matches!(vk, 0x10..=0x12) {
+                        continue;
+                    }
+                    if (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 {
+                        found_vk = Some(vk);
+                        break;
+                    }
+                }
+                if let Some(vk) = found_vk {
+                    capturing_ptt.store(false, Ordering::SeqCst);
+                    if vk == 0x1B {
+                        on_event(HotkeyEvent::PttCaptured(None));
+                    } else {
+                        on_event(HotkeyEvent::PttCaptured(Some(name_from_vk(vk))));
+                    }
+                    // Breve pausa para no disparar PTT inmediatamente con la tecla capturada
+                    thread::sleep(Duration::from_millis(220));
+                }
+            } else if ptt_enabled.load(Ordering::Relaxed) {
                 let vk = ptt_vk.load(Ordering::Relaxed);
                 let down = (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
                 if down != last_ptt_down {
@@ -366,7 +515,9 @@ fn run_win32_loop(
                 }
             }
 
-            let sleep_ms = if ptt_enabled.load(Ordering::Relaxed) {
+            let sleep_ms = if ptt_enabled.load(Ordering::Relaxed)
+                || capturing_ptt.load(Ordering::Relaxed)
+            {
                 20
             } else {
                 50
@@ -390,6 +541,7 @@ fn run_win32_loop(
     _hotkey_mute_enabled: Arc<AtomicBool>,
     _ptt_enabled: Arc<AtomicBool>,
     _ptt_vk: Arc<AtomicI32>,
+    _capturing_ptt: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     _on_event: impl Fn(HotkeyEvent) + Send + Sync + 'static,
 ) {

@@ -103,6 +103,16 @@ pub struct UiState {
     pub ctl_stab: Cell<bool>,
     pub ctl_bitrate_profile: RefCell<String>,
     pub ctl_black_screen: Cell<bool>,
+    pub ctl_cameras: RefCell<Vec<Value>>,
+    pub ctl_cam_ctrl: SelectController,
+    pub ctl_camera_id: RefCell<String>,
+    pub ctl_aspect: RefCell<String>,
+    pub ctl_focus_mode: RefCell<String>,
+    pub ctl_focus_dist: Cell<f32>,
+    pub ctl_antibanding: RefCell<String>,
+    pub ctl_nr_mode: RefCell<String>,
+    pub ctl_iso: Cell<i32>,
+    pub ptt_capturing: Cell<bool>,
     pub window_visible: Cell<bool>,
 
     // Señales reactivas de CreamUI
@@ -654,6 +664,18 @@ impl UiState {
                     self.refresh_tray();
                     self.bump();
                 }
+                HotkeyEvent::PttCaptured(opt) => {
+                    self.ptt_capturing.set(false);
+                    if let Some(key) = opt {
+                        self.settings.borrow_mut().ptt_key = key.clone();
+                        self.apply_hotkeys_config();
+                        self.schedule_save();
+                        self.show_message("ok", &format!("Tecla Push-to-Talk asignada: {key}"));
+                    } else {
+                        self.show_message("idle", "Captura de tecla cancelada");
+                    }
+                    self.bump();
+                }
             },
             UiMsg::Tick => self.on_tick(),
         }
@@ -708,6 +730,9 @@ impl UiState {
                     *self.ctl_caps.borrow_mut() = Value::Null;
                     *self.ctl_cfg.borrow_mut() = Value::Null;
                     *self.ctl_phone_state.borrow_mut() = Value::Null;
+                    self.ctl_cameras.borrow_mut().clear();
+                    self.ctl_camera_id.borrow_mut().clear();
+                    self.ctl_black_screen.set(false);
                 }
                 self.refresh_tray();
                 self.bump();
@@ -1122,6 +1147,16 @@ pub fn run_gui(start_minimized: bool) {
         ctl_stab: Cell::new(true),
         ctl_bitrate_profile: RefCell::new("balanced".to_string()),
         ctl_black_screen: Cell::new(false),
+        ctl_cameras: RefCell::new(Vec::new()),
+        ctl_cam_ctrl: SelectController::new(0),
+        ctl_camera_id: RefCell::new(String::new()),
+        ctl_aspect: RefCell::new("16:9".to_string()),
+        ctl_focus_mode: RefCell::new("auto".to_string()),
+        ctl_focus_dist: Cell::new(0.0),
+        ctl_antibanding: RefCell::new("auto".to_string()),
+        ctl_nr_mode: RefCell::new("auto".to_string()),
+        ctl_iso: Cell::new(0),
+        ptt_capturing: Cell::new(false),
         window_visible: Cell::new(!start_minimized),
         active_section: Signal::new(0),
         conn_tab: Signal::new(0),
