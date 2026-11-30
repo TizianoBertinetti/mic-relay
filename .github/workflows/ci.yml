@@ -44,6 +44,8 @@ jobs:
       - name: Lint de Android
         run: ./gradlew --no-daemon lintDebug
       - uses: actions/upload-artifact@v4
+        # Si se llena la cuota de artefactos de la cuenta, la CI sigue en verde: lo que importa son los tests y el build
+        continue-on-error: true
         if: failure()
         with:
           retention-days: 7  # GitHub los borra solos a la semana (si no, 90 días)
@@ -53,6 +55,8 @@ jobs:
       - name: Compilar APK de depuración
         run: ./gradlew --no-daemon assembleDebug
       - uses: actions/upload-artifact@v4
+        # Si se llena la cuota de artefactos de la cuenta, la CI sigue en verde: lo que importa son los tests y el build
+        continue-on-error: true
         with:
           retention-days: 7  # GitHub los borra solos a la semana (si no, 90 días)
           name: mic-relay-debug-apk
