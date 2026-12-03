@@ -166,7 +166,8 @@ Cada ejecución de la [CI](.github/workflows/ci.yml) también publica el APK de 
 | Registro | Conexiones y desconexiones |
 | Ajustes | Tema claro/oscuro, puertos, descubrimiento, bandeja, inicio con Windows |
 
-La configuración se guarda en `%APPDATA%\MicRelay\config.json`.
+La configuración se guarda en `%APPDATA%\MicRelay\config.json`. Si la app se cierra por un error interno, queda
+anotado en `panic.log`, en la misma carpeta.
 
 ### Receptor de consola
 

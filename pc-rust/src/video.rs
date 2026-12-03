@@ -527,7 +527,8 @@ fn crop_window(
 }
 
 fn fit_dims(sw: usize, sh: usize, angle_deg: i32, ow: usize, oh: usize) -> (i32, usize, usize) {
-    let angle = ((angle_deg % 360) + 360) % 360;
+    // La rotación llega del teléfono y de la configuración: se lleva a un cuarto de vuelta
+    let angle = angle_deg.rem_euclid(360) / 90 * 90;
     let turned = angle == 90 || angle == 270;
     let (dw, dh) = if turned { (sh, sw) } else { (sw, sh) };
     let scale = (ow as f32 / dw as f32).min(oh as f32 / dh as f32);
@@ -1740,6 +1741,18 @@ mod tests {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         eprintln!("4K->1080p YUV420 x30 frames in {elapsed_ms:.2} ms ({:.2} ms/frame)", elapsed_ms / 30.0);
         assert_eq!(canvas.len(), 1920 * 1080 * 3);
+    }
+
+    #[test]
+    fn test_odd_rotation_does_not_panic() {
+        let yf = make_4k_yuv_frame(128, 128, 128);
+        let src = vec![0u8; 64 * 36 * 3];
+        let mut canvas = Vec::new();
+        for rot in [-45, 1, 45, 91, 359, 65_535] {
+            yuv420_to_canvas_into(&yf, rot, false, 100.0, 0.0, 0.0, 64, 36, &mut canvas);
+            transform_to_canvas_into(&src, 64, 36, rot, false, 100.0, 0.0, 0.0, 64, 36, &mut canvas);
+            assert_eq!(canvas.len(), 64 * 36 * 3);
+        }
     }
 
     #[test]

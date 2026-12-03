@@ -32,6 +32,7 @@ pub const UDP_MAGIC: &[u8; 2] = b"MU";
 pub const DEFAULT_PORT: u16 = 5005;
 pub const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 pub const OPUS_RATE: u32 = 48_000;
+const VALID_RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
 
 // ---------------------------------------------------------------------------
 // Dispositivos
@@ -1320,7 +1321,8 @@ impl MicEngine {
                 return Ok(());
             };
 
-            if channels != 1
+            if !VALID_RATES.contains(&rate)
+                || channels != 1
                 || bits != 16
                 || !matches!(codec, CODEC_PCM | CODEC_OPUS | CODEC_OPUS_UDP)
             {
@@ -1736,6 +1738,48 @@ mod tests {
         fn close(&self) {
             self.closed.store(true, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn test_invalid_rate_is_rejected_before_opening_audio() {
+        let _guard = auth::test_global_key_guard();
+        let key_str = auth::new_key();
+        auth::set_key(&key_str);
+        let key = auth::decode_key(&key_str).unwrap();
+
+        let opened = Arc::new(AtomicBool::new(false));
+        let opened_c = opened.clone();
+        let eng = MicEngine::with_factory(
+            noop_emit(),
+            Arc::new(move |_, _, _| {
+                opened_c.store(true, Ordering::SeqCst);
+                Err("no debería abrirse".to_string())
+            }),
+        );
+        let dev = OutputDevice {
+            index: 0,
+            name: "CABLE Input".to_string(),
+            api: "MME".to_string(),
+        };
+        let port = eng.start(0, Some(dev)).unwrap();
+
+        for rate in [0u32, 7_999, 192_001, u32::MAX] {
+            let sock = auth::client_handshake(
+                std::net::TcpStream::connect(("127.0.0.1", port)).unwrap(),
+                "mic",
+                &key,
+            )
+            .unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut hdr = MAGIC_V1.to_vec();
+            hdr.extend_from_slice(&rate.to_be_bytes());
+            hdr.extend_from_slice(&[1, 16]);
+            sock.send_all(&hdr).unwrap();
+            // La PC corta la conexión (cierre limpio o reset)
+            assert!(matches!(sock.recv(&mut [0u8; 1]), Ok(0) | Err(_)), "rate={rate}");
+        }
+        assert!(!opened.load(Ordering::SeqCst));
+        eng.stop();
     }
 
     #[test]
