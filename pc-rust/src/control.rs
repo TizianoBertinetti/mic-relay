@@ -15,6 +15,8 @@ use crate::net_common::{Emit, EngineEvent, TcpChannelServer, AUTH_FAIL};
 
 pub const DEFAULT_CONTROL_PORT: u16 = 5009;
 pub const MAX_LINE: usize = 64 * 1024;
+/// Las órdenes salen desde el hilo de la interfaz: un teléfono colgado no puede frenarlo sin límite.
+const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Inner {
     state: String,
@@ -173,6 +175,7 @@ impl ControlServer {
     }
 
     fn start_session(inner: &Arc<Mutex<Inner>>, conn: Arc<SecureSocket>, addr: SocketAddr) {
+        let _ = conn.set_write_timeout(Some(SEND_TIMEOUT));
         let stop_flag = {
             let mut inn = inner.lock().unwrap();
             if inn.stop.load(Ordering::SeqCst) {

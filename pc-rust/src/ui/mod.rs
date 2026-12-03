@@ -738,11 +738,10 @@ impl UiState {
                 self.bump();
             }
             EngineEvent::ControlHello(data) => {
-                let device = data.get("device").and_then(|v| v.as_str()).map(str::to_string);
-                let peer = self.status.borrow().mic_peer.clone();
-                if let Some(name) = device {
+                if let Some(name) = data.get("name").and_then(|v| v.as_str()) {
+                    let peer = self.control.peer();
                     if !peer.is_empty() {
-                        self.record_paired_device(&peer, &name);
+                        self.record_paired_device(&peer, name);
                     }
                 }
                 page_control::on_hello(self, data);

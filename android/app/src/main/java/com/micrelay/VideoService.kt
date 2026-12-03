@@ -112,7 +112,7 @@ class VideoService : LifecycleService() {
     }
 
     /** Conexión viva: la usan el analizador/codificador para escribir paquetes. */
-    private class Sink(val socket: Socket, val out: OutputStream) {
+    private class Sink(val socket: Socket, val out: OutputStream, val codec: Int) {
         @Volatile var alive = true
         @Volatile var needKey = true
     }
@@ -714,9 +714,15 @@ class VideoService : LifecycleService() {
         val s = sink ?: return -1
         synchronized(sendLock) {
             if (!s.alive) return -1
+            // El códec va en la cabecera de la conexión: si cambió (falló el codificador), hay que reconectar
+            if (VideoPackets.mustReconnect(s.codec, codec)) {
+                s.alive = false
+                runCatching { s.socket.close() }
+                return -1
+            }
             val isConfig = flags and FLAG_CONFIG != 0
             val isKey = flags and FLAG_KEY != 0
-            if (codec == CODEC_H264 && s.needKey && !isConfig && !isKey) return 0  // el decodificador necesita un cuadro clave primero
+            if (s.needKey && !isConfig && !isKey) return 0  // el decodificador necesita un cuadro clave primero
             if (isKey) s.needKey = false
             return writeLocked(s, data, flags)
         }
@@ -757,7 +763,7 @@ class VideoService : LifecycleService() {
         if (elapsed >= 1_000_000_000L) {
             val fps = (statFrames * 1e9 / elapsed).toInt()
             val mbps = statBytes * 8 / (elapsed / 1e3)
-            val name = if (codec == CODEC_H264) "H.264" else "JPEG"
+            val name = VideoPackets.codecName(codec)
             _state.value = StreamState(Phase.STREAMING, "$target · ${outW}×${outH} · $fps fps · ${"%.1f".format(mbps)} Mbps · $name")
             statFrames = 0
             statBytes = 0
@@ -779,11 +785,11 @@ class VideoService : LifecycleService() {
                     connect(InetSocketAddress(host, port), 4_000)
                 }
                 val out = Auth.handshake(socket, "cam", Auth.key(this)).output
-                val s = Sink(socket, out)
-                if (codec == CODEC_JPEG) s.needKey = false
+                val s = Sink(socket, out, codec)
+                if (s.codec == CODEC_JPEG) s.needKey = false
                 synchronized(sendLock) {
                     out.write("CAM2".toByteArray())
-                    out.write(codec)
+                    out.write(s.codec)
                     out.flush()
                     configBytes?.let { writeLocked(s, it, FLAG_CONFIG) }
                     sink = s
