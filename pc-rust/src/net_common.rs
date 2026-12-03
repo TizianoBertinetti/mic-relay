@@ -1,11 +1,11 @@
 //! Utilidades de red compartidas, eventos de motores y servidor TCP autenticado genérico.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs, UdpSocket};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -227,10 +227,6 @@ impl TcpChannelServer {
                 while !stop_flag.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, addr)) => {
-                            if is_ip_blocked(&addr.ip().to_string()) {
-                                drop(stream);
-                                continue;
-                            }
                             let _ = stream.set_nonblocking(false);
                             let ok_cb = on_ok.clone();
                             let fail_cb = on_fail.clone();
@@ -274,26 +270,8 @@ impl Drop for TcpChannelServer {
 }
 
 // ---------------------------------------------------------------------------
-// Bloqueo de dispositivos revocados, túnel USB (ADB) y diagnóstico de red
+// Túnel USB (ADB) y diagnóstico de red
 // ---------------------------------------------------------------------------
-
-fn blocked_ips_lock() -> &'static RwLock<HashSet<String>> {
-    static BLOCKED: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
-    BLOCKED.get_or_init(|| RwLock::new(HashSet::new()))
-}
-
-pub fn set_blocked_ips(ips: HashSet<String>) {
-    if let Ok(mut g) = blocked_ips_lock().write() {
-        *g = ips;
-    }
-}
-
-pub fn is_ip_blocked(ip: &str) -> bool {
-    blocked_ips_lock()
-        .read()
-        .map(|g| g.contains(ip))
-        .unwrap_or(false)
-}
 
 fn hidden_command(program: &str) -> Command {
     let mut cmd = Command::new(program);

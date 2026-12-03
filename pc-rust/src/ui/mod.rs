@@ -12,7 +12,7 @@ pub mod theme;
 pub mod widgets;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -129,6 +129,7 @@ pub struct UiState {
     pub voice_filter: Signal<usize>,
     pub save_preset_open: Signal<bool>,
     pub confirm_new_key: Signal<bool>,
+    pub confirm_revoke: Signal<bool>,
     pub confirm_delete_preset: Signal<bool>,
     pub status_msg: Signal<String>,
 
@@ -413,6 +414,7 @@ impl UiState {
         {
             let mut s = self.settings.borrow_mut();
             s.pair_key = new_k;
+            s.paired_devices.clear(); // se vuelven a anotar cuando escaneen el QR nuevo
         }
         self.save_now();
         self.mic.drop_sessions();
@@ -420,6 +422,7 @@ impl UiState {
         self.speaker.drop_sessions();
         self.control.drop_sessions();
         self.confirm_new_key.set(false);
+        self.confirm_revoke.set(false);
         self.add_log("warn", "Clave de emparejamiento nueva: escaneá el QR otra vez en el teléfono");
         self.bump();
     }
@@ -533,18 +536,6 @@ impl UiState {
         self.show_message("ok", &format!("Preset de voz: {name}"));
     }
 
-    pub fn sync_blocked_ips(&self) {
-        let blocked: HashSet<String> = self
-            .settings
-            .borrow()
-            .paired_devices
-            .iter()
-            .filter(|d| !d.allowed && !d.ip.is_empty())
-            .map(|d| d.ip.clone())
-            .collect();
-        net_common::set_blocked_ips(blocked);
-    }
-
     pub fn record_paired_device(&self, ip: &str, name: &str) {
         let clean_ip = ip.split(':').next().unwrap_or(ip).trim();
         if clean_ip.is_empty() {
@@ -572,23 +563,6 @@ impl UiState {
             }
         }
         self.schedule_save();
-        self.sync_blocked_ips();
-    }
-
-    pub fn toggle_device_allowed(&self, ip: &str) {
-        {
-            let mut s = self.settings.borrow_mut();
-            if let Some(dev) = s.paired_devices.iter_mut().find(|d| d.ip == ip) {
-                dev.allowed = !dev.allowed;
-            }
-        }
-        self.save_now();
-        self.sync_blocked_ips();
-        self.mic.drop_sessions();
-        self.video.drop_sessions();
-        self.speaker.drop_sessions();
-        self.control.drop_sessions();
-        self.bump();
     }
 
     /// `adb` puede tardar segundos: corre fuera del hilo de la interfaz.
@@ -1196,6 +1170,7 @@ pub fn run_gui(start_minimized: bool) {
         voice_filter: Signal::new(0),
         save_preset_open: Signal::new(false),
         confirm_new_key: Signal::new(false),
+        confirm_revoke: Signal::new(false),
         confirm_delete_preset: Signal::new(false),
         status_msg: Signal::new(String::new()),
         status: RefCell::new(ConnStatus::default()),
@@ -1251,8 +1226,13 @@ pub fn run_gui(start_minimized: bool) {
     state.refresh_devices();
     state.refresh_spk_sources();
     state.apply_voice();
-    state.sync_blocked_ips();
     state.apply_hotkeys_config();
+    if initial_settings.revoked_on_load {
+        state.add_log("warn", "Había teléfonos bloqueados: se generó una clave nueva. Volvé a escanear el QR.");
+    }
+    if !crate::settings::secret_protection_works() {
+        state.add_log("warn", "Windows no pudo cifrar la clave de emparejamiento: quedó guardada en claro.");
+    }
 
     let s = state.settings.borrow().clone();
     state.video.set_http(s.obs_link_enabled, s.obs_link_port);
@@ -1413,7 +1393,7 @@ fn build_root(st: &Rc<UiState>, viewport: Size) -> BoxedWidget {
             let pct = b.get("pct")?.as_i64()?;
             let chg = b.get("charging").and_then(|v| v.as_bool()).unwrap_or(false);
             let temp = b.get("temp_c").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let icon = if chg { "⚡" } else { "🔋" };
+            let icon = if chg { "Cargando" } else { "Batería" };
             let txt = if temp > 1.0 {
                 format!("{icon} {pct}% · {temp:.1} °C")
             } else {

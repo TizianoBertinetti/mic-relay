@@ -47,12 +47,12 @@ micrófono y una cámara más, que Discord, OBS, Zoom, Meet o cualquier juego pu
   preajuste, con un indicador flotante.
 
 **Video**
-- Cualquier cámara o lente del teléfono, hasta **4K** y en 16:9 o 4:3, con codificación **H.264 por hardware**
+- Cualquier cámara o lente del teléfono, hasta **4K** y en 16:9 o 4:3, con codificación **H.264 o H.265 por hardware**
   (o JPEG). En la PC se decodifica por hardware con Media Foundation, con OpenH264 de respaldo.
 - Desde la PC se ajustan enfoque (y distancia de foco), exposición, ISO, balance de blancos, anti-parpadeo,
   reducción de ruido, zoom y bitrate.
 - Salida a **OBS Virtual Camera** (sirve como webcam en cualquier app) y enlace MJPEG local para una fuente
-  *Navegador* de OBS.
+  *Navegador* de OBS (apagado por defecto; solo atiende a `127.0.0.1` y `localhost`).
 - Rotación, espejo y resolución/fps de salida configurables en vivo.
 
 **Parlante**
@@ -71,8 +71,8 @@ micrófono y una cámara más, que Discord, OBS, Zoom, Meet o cualquier juego pu
   puede demorar más).
 
 **Interfaz**
-- App de escritorio con estilo propio inspirado en el papel washi (tonos de papel y tinta, acentos bermellón y
-  pestañas de índice), con tema claro y oscuro. Comparte el lenguaje visual con Streamer Hub.
+- Las dos apps comparten un estilo propio inspirado en el papel washi (tonos de papel y tinta, acento bermellón),
+  con tema claro y oscuro. El contrato visual está en [DESIGN.md](DESIGN.md).
 
 ## Arquitectura
 
@@ -117,7 +117,7 @@ avisan a la interfaz por eventos, así se reutilizan en el receptor de consola y
 
 | | |
 |---|---|
-| PC | Windows 10/11 y [VB-Cable](https://vb-audio.com/Cable/) (gratis). Para compilar: [Rust](https://rustup.rs) estable |
+| PC | Windows 10/11, procesador con AVX2 (x86-64-v3) y [VB-Cable](https://vb-audio.com/Cable/) (gratis). Para compilar: [Rust](https://rustup.rs) estable |
 | Cámara virtual (opcional) | [OBS Studio](https://obsproject.com/download) (incluye *OBS Virtual Camera*) |
 | Celular | Android 8.0+ (Opus requiere Android 10+) |
 | Red | PC y celular en la misma red WiFi, o USB con `adb reverse` |
@@ -154,7 +154,9 @@ Cada ejecución de la [CI](.github/workflows/ci.yml) también publica el APK de 
 2. Abrí la app en el celular y escaneá el QR de la sección Conexión (una sola vez: después la PC aparece sola
    en «PCs encontradas»).
 3. Tocá **Iniciar micrófono** y/o **Iniciar cámara**.
-4. Para sesiones largas, tocá «Evitar que Android corte la transmisión» y permití la excepción de batería.
+4. Para sesiones largas, en Ajustes tocá «Evitar cortes de batería en Android» y permití la excepción.
+5. Para quitarle el acceso a un teléfono, usá «Revocar teléfonos» o «Clave nueva» en la PC: los que quieran seguir
+   conectándose tienen que escanear el QR otra vez.
 
 ### Secciones de la app de PC
 
@@ -182,8 +184,10 @@ mic_relay.exe --headless --port 5005 --device "CABLE" --latency 60 --gain 1.0
 ### Por USB (menor latencia)
 
 ```bash
-adb reverse tcp:5005 tcp:5005
-adb reverse tcp:5006 tcp:5006
+adb reverse tcp:5005 tcp:5005   # micrófono
+adb reverse tcp:5006 tcp:5006   # cámara
+adb reverse tcp:5008 tcp:5008   # parlante
+adb reverse tcp:5009 tcp:5009   # control
 ```
 
 y en la app usá la IP `127.0.0.1`.
@@ -202,7 +206,7 @@ dice la tabla viaja dentro de registros AES-256-GCM: largo (u32) + cifrado + eti
 | Micrófono | 5005 | TCP | `MIC1` + rate (u32) + canales (u8) + bits (u8), luego PCM sin fin |
 | | | TCP | `MIC2` + lo mismo + códec (u8: 0 = PCM, 1 = Opus, 2 = Opus por UDP); con Opus, cada paquete va precedido de su largo (u16) |
 | | | UDP | con el códec 2: nonce (4 bytes en cero + contador u64) + AES-256-GCM de `MU` + seq (u16) + paquete Opus de 20 ms a 48 kHz, con la clave UDP de esa sesión TCP |
-| Cámara | 5006 | TCP | `CAM2` + códec (u8: 0 = JPEG, 1 = H.264); por paquete `>IHB` (largo, rotación, flags) + datos |
+| Cámara | 5006 | TCP | `CAM2` + códec (u8: 0 = JPEG, 1 = H.264, 2 = H.265); por paquete `>IHB` (largo, rotación, flags) + datos |
 | Enlace OBS | 5007 | HTTP | MJPEG en `http://127.0.0.1:5007/` |
 | Parlante | 5008 | TCP | `SPK1` + rate (u32) + canales (u8) + bits (u8), luego PCM entrelazado |
 | Control | 5009 | TCP | JSON, un mensaje por línea (`hello`, `state`, `result` / `camera`, `mic`, `speaker`, `get_state`) |
