@@ -435,51 +435,61 @@ fn build_receiver_tab(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> Bo
         ));
     } else {
         for dev in &s.paired_devices {
-            let ip_toggle = dev.ip.clone();
-            let st_dev = st.clone();
-            let btn_allow = Button::styled(
-                if dev.allowed {
-                    ButtonVariant::Secondary
-                } else {
-                    ButtonVariant::Primary
-                },
-                ButtonSize::Sm,
-                if dev.allowed { "Revocar" } else { "Permitir" },
-                ButtonState::Normal,
-                move || {
-                    st_dev.toggle_device_allowed(&ip_toggle);
-                },
-            );
             let title = if dev.name.is_empty() {
                 dev.ip.clone()
             } else {
                 format!("{} ({})", dev.name, dev.ip)
             };
-            let sub = if dev.allowed {
-                format!("Permitido · {}", dev.last_seen)
-            } else {
-                format!("Bloqueado · {}", dev.last_seen)
-            };
             diag_children.push(Box::new(
-                Flex::row()
+                Flex::column()
                     .full_width()
                     .min_width(0.0)
-                    .gap(8.0)
-                    .align(Align::Center)
+                    .gap(2.0)
                     .padding_xy(8.0, 6.0)
                     .background(t.field_ro)
                     .border(t.line, 1.0)
                     .corner_radius(3.0)
+                    .child(Box::new(RawText::new(title, t.ink, 12.5).width("100%").min_width(0.0)))
                     .child(Box::new(
-                        Flex::column()
-                            .flex_grow(1.0)
-                            .flex_shrink(1.0)
-                            .min_width(0.0)
-                            .gap(2.0)
-                            .child(Box::new(RawText::new(title, t.ink, 12.5).width("100%").min_width(0.0)))
-                            .child(Box::new(RawText::new(sub, t.ink_3, 11.5).width("100%").min_width(0.0))),
-                    ))
-                    .child(Box::new(btn_allow)),
+                        RawText::new(format!("Última vez · {}", dev.last_seen), t.ink_3, 11.5)
+                            .width("100%")
+                            .min_width(0.0),
+                    )),
+            ));
+        }
+
+        let st_ask = st.clone();
+        diag_children.push(Box::new(Button::styled(
+            ButtonVariant::Secondary,
+            ButtonSize::Sm,
+            "Revocar teléfonos",
+            ButtonState::Normal,
+            move || st_ask.confirm_revoke.update(|v| *v = !*v),
+        )));
+        if st.confirm_revoke.get() {
+            let st_yes = st.clone();
+            let st_no = st.clone();
+            diag_children.push(widgets::note_text(
+                "Revocar genera una clave nueva: todos los teléfonos tienen que volver a escanear el QR.",
+                t,
+            ));
+            diag_children.push(Box::new(
+                Flex::row()
+                    .gap(8.0)
+                    .child(Box::new(Button::styled(
+                        ButtonVariant::Destructive,
+                        ButtonSize::Sm,
+                        "Sí, revocar",
+                        ButtonState::Normal,
+                        move || st_yes.generate_new_key(),
+                    )))
+                    .child(Box::new(Button::styled(
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        "Cancelar",
+                        ButtonState::Normal,
+                        move || st_no.confirm_revoke.set(false),
+                    ))),
             ));
         }
     }

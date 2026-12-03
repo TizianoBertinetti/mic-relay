@@ -378,7 +378,7 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
             let chg = batt.get("charging").and_then(|v| v.as_bool()).unwrap_or(false);
             let temp = batt.get("temp_c").and_then(|v| v.as_f64()).unwrap_or(0.0);
             if pct >= 0 {
-                let icon = if chg { "⚡ Cargando" } else { "🔋 Batería" };
+                let icon = if chg { "Cargando" } else { "Batería" };
                 let label = if temp > 1.0 {
                     format!("{icon} {pct}% · {temp:.1} °C")
                 } else {

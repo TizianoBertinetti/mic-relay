@@ -9,13 +9,14 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.sp
 
-/** Paleta moderna de Mic Relay (claro cálido / estudio oscuro con acento bermellón). */
+/** Paleta "washi / urushi" de DESIGN.md: los mismos valores que `pc-rust/src/ui/theme.rs`. */
 data class MicColors(
     val paper: Color, val panel: Color, val panelHead: Color, val field: Color,
     val line: Color, val lineStrong: Color, val rule: Color,
     val ink: Color, val ink2: Color, val ink3: Color,
-    val shu: Color, val shuEdge: Color, val onShu: Color, val ai: Color,
+    val shu: Color, val shuEdge: Color, val shuText: Color, val onShu: Color, val ai: Color,
     val okInk: Color, val okBg: Color, val okDot: Color,
     val warnInk: Color, val warnBg: Color, val warnDot: Color,
     val errInk: Color, val errBg: Color, val errDot: Color,
@@ -26,28 +27,36 @@ data class MicColors(
 private fun c(hex: Long) = Color(0xFF000000 or hex)
 
 val LightColors = MicColors(
-    paper = c(0xF5F3EF), panel = c(0xFFFFFF), panelHead = c(0xF8F6F2), field = c(0xF2EFEA),
-    line = c(0xE6E1D8), lineStrong = c(0xCFC8BC), rule = c(0x23211D),
-    ink = c(0x181715), ink2 = c(0x5A554D), ink3 = c(0x8C857B),
-    shu = c(0xD9482B), shuEdge = c(0xA6331C), onShu = c(0xFFFFFF), ai = c(0x2B5797),
-    okInk = c(0x1E6B42), okBg = c(0xE4F5EB), okDot = c(0x26A65B),
-    warnInk = c(0x8A5A0A), warnBg = c(0xFDF1D6), warnDot = c(0xE5A01D),
-    errInk = c(0xA8281D), errBg = c(0xFCE5E2), errDot = c(0xDC3E2E),
-    idleInk = c(0x666057), idleBg = c(0xEEEAE3), idleDot = c(0xA59E92),
+    paper = c(0xF2EEE6), panel = c(0xFCFAF6), panelHead = c(0xF5F1E9), field = c(0xFFFEFB),
+    line = c(0xDED7CA), lineStrong = c(0xC3BAA9), rule = c(0x2B2925),
+    ink = c(0x23211D), ink2 = c(0x5F594F), ink3 = c(0x6F685C),
+    shu = c(0xC8402B), shuEdge = c(0x9E311E), shuText = c(0xB23A26), onShu = c(0xFFF9F2), ai = c(0x2D4C74),
+    okInk = c(0x2E6B45), okBg = c(0xE1EDE2), okDot = c(0x3E8C58),
+    warnInk = c(0x86590D), warnBg = c(0xF6EACB), warnDot = c(0xD29A20),
+    errInk = c(0xA1291E), errBg = c(0xF7E0DB), errDot = c(0xCC3B2C),
+    idleInk = c(0x6A6358), idleBg = c(0xECE7DE), idleDot = c(0xA9A091),
     dark = false,
 )
 
 val DarkColors = MicColors(
-    paper = c(0x101012), panel = c(0x19191D), panelHead = c(0x1E1E23), field = c(0x131316),
-    line = c(0x292930), lineStrong = c(0x3C3C46), rule = c(0xECE8E1),
-    ink = c(0xF3F1EC), ink2 = c(0xA3A09A), ink3 = c(0x706D68),
-    shu = c(0xE04F33), shuEdge = c(0xB33720), onShu = c(0xFFFFFF), ai = c(0x7AA7E8),
-    okInk = c(0x6EE7B7), okBg = c(0x132A21), okDot = c(0x34D399),
-    warnInk = c(0xFCD34D), warnBg = c(0x2B2312), warnDot = c(0xF59E0B),
-    errInk = c(0xFCA5A5), errBg = c(0x2F1616), errDot = c(0xEF4444),
-    idleInk = c(0x9E9B95), idleBg = c(0x232329), idleDot = c(0x686560),
+    paper = c(0x1B1A18), panel = c(0x232220), panelHead = c(0x1F1E1C), field = c(0x181715),
+    line = c(0x35322D), lineStrong = c(0x4A463F), rule = c(0xE7E0D3),
+    ink = c(0xECE6DA), ink2 = c(0xABA395), ink3 = c(0x958D80),
+    shu = c(0xC9452E), shuEdge = c(0xA93A26), shuText = c(0xE06A50), onShu = c(0xFFF9F2), ai = c(0x8EA8CB),
+    okInk = c(0x8DC29C), okBg = c(0x1E2B22), okDot = c(0x5DAA74),
+    warnInk = c(0xDDB35F), warnBg = c(0x30281A), warnDot = c(0xD7A030),
+    errInk = c(0xEC8D7C), errBg = c(0x3A211C), errDot = c(0xDD5840),
+    idleInk = c(0xABA395), idleBg = c(0x2A2825), idleDot = c(0x6E675D),
     dark = true,
 )
+
+/** Los cuatro tamaños de letra de la app. */
+object MicType {
+    val caption = 12.sp
+    val body = 14.sp
+    val section = 16.sp
+    val title = 20.sp
+}
 
 val LocalMicColors = staticCompositionLocalOf { DarkColors }
 
