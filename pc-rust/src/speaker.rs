@@ -301,6 +301,17 @@ impl SpeakerEngine {
             let q_i16 = queue.clone();
             let q_u16 = queue.clone();
 
+            // Si se desconecta la salida capturada se corta la sesión: el teléfono reconecta y se reabre
+            let lost = Arc::new(Mutex::new(None::<String>));
+            let on_error = || {
+                let lost = lost.clone();
+                move |e: cpal::StreamError| {
+                    if let Ok(mut g) = lost.lock() {
+                        *g = Some(e.to_string());
+                    }
+                }
+            };
+
             let stream = match fmt {
                 SampleFormat::F32 => {
                     let mut acc = Vec::<u8>::with_capacity(chunk_bytes * 2);
@@ -314,7 +325,7 @@ impl SpeakerEngine {
                                 }
                             }
                         },
-                        |_| {},
+                        on_error(),
                         None,
                     )
                 }
@@ -329,7 +340,7 @@ impl SpeakerEngine {
                                 }
                             }
                         },
-                        |_| {},
+                        on_error(),
                         None,
                     )
                 }
@@ -345,7 +356,7 @@ impl SpeakerEngine {
                                 }
                             }
                         },
-                        |_| {},
+                        on_error(),
                         None,
                     )
                 }
@@ -390,6 +401,10 @@ impl SpeakerEngine {
                     .is_some_and(|c| Arc::ptr_eq(c, &conn))
                 {
                     break;
+                }
+
+                if let Some(e) = lost.lock().ok().and_then(|mut g| g.take()) {
+                    return Err(format!("se perdió la salida capturada: {e}"));
                 }
 
                 let chunk = {

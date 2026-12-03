@@ -11,10 +11,8 @@ import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
-import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,11 +47,8 @@ class SpeakerService : Service() {
         val state: StateFlow<StreamState> = _state
     }
 
-    @Volatile private var running = false
+    private val runner = SessionRunner("speaker")
     private var foregrounded = false
-    private var worker: Thread? = null
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -79,10 +74,11 @@ class SpeakerService : Service() {
             }
         }
         stopPlayback()
-        acquireLocks()
-        running = true
         _state.value = StreamState(Phase.CONNECTING, "${host.trim()}:$port")
-        worker = Thread({ playLoop(host.trim(), port) }, "speaker").also { it.start() }
+        var locks: SessionLocks? = null
+        runner.start(setup = { locks = it.track(SessionLocks(this, "speaker")) }) { session ->
+            playLoop(session, locks!!, host.trim(), port)
+        }
         return START_NOT_STICKY
     }
 
@@ -117,51 +113,55 @@ class SpeakerService : Service() {
     }
 
     private fun stopPlayback() {
-        running = false
-        worker?.join(2_000)
-        worker = null
-        releaseLocks()
+        runner.stop()
         _state.value = StreamState(Phase.IDLE)
     }
 
-    private fun playLoop(host: String, port: Int) {
+    private fun publish(session: Session, state: StreamState) = session.ifActive { _state.value = state }
+
+    private fun playLoop(session: Session, locks: SessionLocks, host: String, port: Int) {
         var backoffMs = 1_000L
         val target = "$host:$port"
-        while (running) {
-            _state.value = StreamState(Phase.CONNECTING, target)
+        while (session.active) {
+            publish(session, StreamState(Phase.CONNECTING, target))
             var connected = false
             try {
-                Socket().use { socket ->
+                session.using(Socket()) { socket ->
                     socket.tcpNoDelay = true
                     socket.keepAlive = true
                     socket.soTimeout = 5_000
                     socket.connect(InetSocketAddress(host, port), 4_000)
                     val link = Auth.handshake(socket, "spk", Auth.key(this))
                     connected = true
-                    play(DataInputStream(link.input), target)
+                    locks.update(true)
+                    play(session, DataInputStream(link.input), target)
                 }
             } catch (e: IOException) {
+                publish(session, StreamState(Phase.RETRYING, Errors.human(e)))
                 // Sin la clave del QR no tiene sentido reintentar: se para y la app pide escanearlo
                 if (e is Auth.NotPaired) {
-                    running = false
                     stopSelf()
+                    return
                 }
-                _state.value = StreamState(Phase.RETRYING, Errors.human(e))
             } catch (e: RuntimeException) {
                 // Un error del sistema de audio o del códec no debe cerrar la app: se reintenta
-                _state.value = StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName)
+                publish(session, StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName))
             }
-            if (connected) backoffMs = 1_000L
+            if (connected) {
+                backoffMs = 1_000L
+                locks.update(true) // el margen sin conexión cuenta desde ahora
+            }
             var waited = 0L
-            while (running && waited < backoffMs) {
+            while (session.active && waited < backoffMs) {
                 Thread.sleep(100)
                 waited += 100
+                locks.update(false)
             }
             backoffMs = minOf(backoffMs * 2, MAX_BACKOFF_MS)
         }
     }
 
-    private fun play(input: DataInputStream, target: String) {
+    private fun play(session: Session, input: DataInputStream, target: String) {
         val magic = ByteArray(4).also { input.readFully(it) }
         if (String(magic) != "SPK1") throw IOException("La PC no respondió como parlante")
         val rate = input.readInt()
@@ -194,10 +194,11 @@ class SpeakerService : Service() {
         val keepBacklog = rate * KEEP_BACKLOG_MS / 1000 * frameBytes
         try {
             track.play()
-            _state.value = StreamState(
-                Phase.STREAMING, "$target · ${rate / 1000} kHz · ${if (channels >= 2) "estéreo" else "mono"}"
+            publish(
+                session,
+                StreamState(Phase.STREAMING, "$target · ${rate / 1000} kHz · ${if (channels >= 2) "estéreo" else "mono"}"),
             )
-            while (running) {
+            while (session.active) {
                 // Si el WiFi entregó una ráfaga y se acumuló audio, tirar lo viejo para no sumar demora
                 val available = input.available()
                 if (available > maxBacklog) {
@@ -216,27 +217,5 @@ class SpeakerService : Service() {
             runCatching { track.stop() }
             track.release()
         }
-    }
-
-    private fun acquireLocks() {
-        val power = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "micrelay:speaker").apply {
-            setReferenceCounted(false)
-            acquire(10 * 60 * 60 * 1000L) // tope de 10 h: si algo falla, no queda tomado para siempre
-        }
-        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-        else @Suppress("DEPRECATION") WifiManager.WIFI_MODE_FULL_HIGH_PERF
-        wifiLock = wifi.createWifiLock(mode, "micrelay:spkwifi").apply {
-            setReferenceCounted(false)
-            acquire()
-        }
-    }
-
-    private fun releaseLocks() {
-        wakeLock?.takeIf { it.isHeld }?.release()
-        wifiLock?.takeIf { it.isHeld }?.release()
-        wakeLock = null
-        wifiLock = null
     }
 }

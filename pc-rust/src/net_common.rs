@@ -5,7 +5,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs, UdpSocket};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -372,13 +372,41 @@ pub fn setup_adb_usb(mic: u16, cam: u16, spk: u16, ctl: u16) -> Result<String, S
             let err = String::from_utf8_lossy(&res.stderr);
             return Err(format!("No se pudo abrir el túnel en puerto {port}: {}", err.trim()));
         }
+        own_tunnels().insert((serial.to_string(), port));
     }
     Ok(serial.to_string())
 }
 
+/// Túneles que abrió esta app: al salir se quitan solo esos, no los de otras herramientas.
+fn own_tunnels() -> std::sync::MutexGuard<'static, BTreeSet<(String, u16)>> {
+    static TUNNELS: Mutex<BTreeSet<(String, u16)>> = Mutex::new(BTreeSet::new());
+    TUNNELS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn remove_args(serial: &str, port: u16) -> [String; 5] {
+    ["-s", serial, "reverse", "--remove", &format!("tcp:{port}")].map(str::to_string)
+}
+
 pub fn clear_adb_usb() {
+    let tunnels = std::mem::take(&mut *own_tunnels());
+    if tunnels.is_empty() {
+        return;
+    }
     let adb = adb_program();
-    let _ = hidden_command(&adb).args(["reverse", "--remove-all"]).output();
+    for (serial, port) in tunnels {
+        let _ = hidden_command(&adb).args(remove_args(&serial, port)).output();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_only_own_tunnels_are_removed() {
+        assert!(own_tunnels().is_empty());
+        assert_eq!(remove_args("ABC", 5005), ["-s", "ABC", "reverse", "--remove", "tcp:5005"]);
+    }
 }
 
 #[derive(Debug, Clone)]
