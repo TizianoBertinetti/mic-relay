@@ -93,6 +93,7 @@ pub struct UiState {
 
     // Diagnóstico de red y USB
     pub usb_status: RefCell<(String, String)>,
+    usb_busy: Cell<bool>,
     pub net_diag: RefCell<NetDiagnostic>,
     pub cam_idle_path_ctrl: TextController,
     pub ctl_zoom: Cell<f32>,
@@ -590,9 +591,27 @@ impl UiState {
         self.bump();
     }
 
-    pub fn activate_usb_tunnel(&self) {
+    /// `adb` puede tardar segundos: corre fuera del hilo de la interfaz.
+    pub fn activate_usb_tunnel(self: &Rc<Self>) {
+        let Some(app) = self.app.borrow().clone() else {
+            return;
+        };
+        if self.usb_busy.replace(true) {
+            return;
+        }
         let s = self.settings.borrow().clone();
-        match net_common::setup_adb_usb(s.port, s.cam_port, s.speaker_port, s.control_port) {
+        *self.usb_status.borrow_mut() = ("idle".to_string(), "Abriendo el túnel USB…".to_string());
+        self.bump();
+        let st = self.clone();
+        app.spawn_background(
+            move || net_common::setup_adb_usb(s.port, s.cam_port, s.speaker_port, s.control_port),
+            move |result| st.finish_usb_tunnel(result),
+        );
+    }
+
+    fn finish_usb_tunnel(&self, result: Result<String, String>) {
+        self.usb_busy.set(false);
+        match result {
             Ok(serial) => {
                 *self.usb_status.borrow_mut() = (
                     "ok".to_string(),
@@ -609,9 +628,16 @@ impl UiState {
         self.bump();
     }
 
-    pub fn refresh_net_diag(&self) {
-        *self.net_diag.borrow_mut() = net_common::diagnose_network();
-        self.bump();
+    /// El diagnóstico lanza PowerShell: también va en segundo plano.
+    pub fn refresh_net_diag(self: &Rc<Self>) {
+        let Some(app) = self.app.borrow().clone() else {
+            return;
+        };
+        let st = self.clone();
+        app.spawn_background(net_common::diagnose_network, move |diag| {
+            *st.net_diag.borrow_mut() = diag;
+            st.bump();
+        });
     }
 
     pub fn show_window(&self) {
@@ -1113,7 +1139,7 @@ pub fn run_gui(start_minimized: bool) {
         let _ = tx_hk.send(UiMsg::Hotkey(ev));
     });
     let cam_idle_path_str = initial_settings.cam_idle_image.clone();
-    let net_diag_init = net_common::diagnose_network();
+    let net_diag_init = net_common::NetDiagnostic::default();
 
     let state = Rc::new(UiState {
         settings: RefCell::new(initial_settings.clone()),
@@ -1130,6 +1156,7 @@ pub fn run_gui(start_minimized: bool) {
         start_minimized,
         applied_initial_hide: Cell::new(false),
         usb_status: RefCell::new(("idle".to_string(), String::new())),
+        usb_busy: Cell::new(false),
         net_diag: RefCell::new(net_diag_init),
         cam_idle_path_ctrl: TextController::new(&cam_idle_path_str),
         ptt_key_ctrl: SelectController::new(
@@ -1263,6 +1290,7 @@ pub fn run_gui(start_minimized: bool) {
     builder
         .on_started(move |app| {
             *state_start.app.borrow_mut() = Some(app.clone());
+            state_start.refresh_net_diag();
 
             if let Some(rx) = rx_cell.borrow_mut().take() {
                 let st_stream = state_start.clone();

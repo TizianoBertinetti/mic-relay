@@ -66,6 +66,9 @@ micrófono y una cámara más, que Discord, OBS, Zoom, Meet o cualquier juego pu
 - **Control remoto:** desde la PC se inicia/detiene la cámara, el micrófono y el parlante del teléfono y se
   cambia cámara, resolución, fps, códec, ajustes de imagen y modo de audio.
 - Reconexión automática, servicio en primer plano para sesiones largas, bandeja del sistema e inicio con Windows.
+- Si se desconecta la salida de audio de la PC, la app la reabre cuando vuelve. Si el teléfono pasa 2 minutos sin
+  encontrar la PC, deja de retener la CPU y el WiFi para cuidar la batería (con la pantalla apagada, reconectar
+  puede demorar más).
 
 **Interfaz**
 - App de escritorio con estilo propio inspirado en el papel washi (tonos de papel y tinta, acentos bermellón y

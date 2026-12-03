@@ -37,8 +37,8 @@ object Discovery {
     private val _found = MutableStateFlow<List<FoundPc>>(emptyList())
     val found: StateFlow<List<FoundPc>> = _found
 
-    @Volatile private var running = false
-    private var thread: Thread? = null
+    private val runner = SessionRunner("discovery")
+    private var running = false
     private var lock: WifiManager.MulticastLock? = null
 
     @Synchronized
@@ -50,61 +50,57 @@ object Discovery {
             setReferenceCounted(false)
             acquire()
         }
-        thread = Thread(::listen, "discovery").also { it.start() }
+        runner.start(body = ::listen)
     }
 
     @Synchronized
     fun stop() {
         running = false
-        thread?.join(1_500)
-        thread = null
+        runner.stop() // cierra el socket: no hay que esperar al hilo
         lock?.takeIf { it.isHeld }?.release()
         lock = null
         _found.value = emptyList()
     }
 
-    private fun listen() {
+    private fun listen(session: Session) {
         val seen = LinkedHashMap<String, Pair<FoundPc, Long>>()
-        var socket: DatagramSocket? = null
         try {
-            socket = DatagramSocket(null).apply {
-                reuseAddress = true
-                broadcast = true
-                bind(InetSocketAddress(PORT))
-                soTimeout = 1_000
-            }
-            val buffer = ByteArray(1024)
-            while (running) {
-                try {
-                    val packet = DatagramPacket(buffer, buffer.size)
-                    socket.receive(packet)
-                    val json = JSONObject(String(packet.data, 0, packet.length))
-                    if (json.optString("app") == "micrelay") {
-                        val host = packet.address.hostAddress ?: continue
-                        seen[host] = FoundPc(
-                            name = json.optString("name", host),
-                            host = host,
-                            mic = json.optInt("mic", 5005),
-                            cam = json.optInt("cam", 5006),
-                            spk = json.optInt("spk", 5008),
-                            ctl = json.optInt("ctl", 5009),
-                            id = json.optString("id", ""),
-                        ) to SystemClock.elapsedRealtime()
+            session.using(DatagramSocket(null)) { socket ->
+                socket.reuseAddress = true
+                socket.broadcast = true
+                socket.bind(InetSocketAddress(PORT))
+                socket.soTimeout = 1_000
+                val buffer = ByteArray(1024)
+                while (session.active) {
+                    try {
+                        val packet = DatagramPacket(buffer, buffer.size)
+                        socket.receive(packet)
+                        val json = JSONObject(String(packet.data, 0, packet.length))
+                        val host = packet.address.hostAddress
+                        if (json.optString("app") == "micrelay" && host != null) {
+                            seen[host] = FoundPc(
+                                name = json.optString("name", host),
+                                host = host,
+                                mic = json.optInt("mic", 5005),
+                                cam = json.optInt("cam", 5006),
+                                spk = json.optInt("spk", 5008),
+                                ctl = json.optInt("ctl", 5009),
+                                id = json.optString("id", ""),
+                            ) to SystemClock.elapsedRealtime()
+                        }
+                    } catch (e: SocketTimeoutException) {
+                        // sin anuncios este segundo
+                    } catch (e: org.json.JSONException) {
+                        // datagrama ajeno: ignorar
                     }
-                } catch (e: SocketTimeoutException) {
-                    // sin anuncios este segundo
-                } catch (e: org.json.JSONException) {
-                    // datagrama ajeno: ignorar
+                    val now = SystemClock.elapsedRealtime()
+                    seen.values.removeAll { now - it.second > EXPIRE_MS }
+                    val list = seen.values.map { it.first }
+                    session.ifActive { if (list != _found.value) _found.value = list }
                 }
-                val now = SystemClock.elapsedRealtime()
-                seen.values.removeAll { now - it.second > EXPIRE_MS }
-                val list = seen.values.map { it.first }
-                if (list != _found.value) _found.value = list
             }
         } catch (e: IOException) {
-            // sin red o puerto ocupado: la lista queda vacía y se escribe la IP a mano
-        } finally {
-            socket?.close()
+            // sin red, puerto ocupado o socket cerrado al detener
         }
     }
 }

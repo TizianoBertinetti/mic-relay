@@ -7,6 +7,7 @@
 //! - `--list`: lista dispositivos de salida de audio y sale.
 //! - `--headless` (o `--port` / `--device`): receptor por consola (equivalente a `mic_receiver.py`).
 
+mod audio_recovery;
 mod auth;
 mod control;
 mod crash;
