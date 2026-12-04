@@ -36,6 +36,7 @@ pub enum EngineEvent {
     },
     ControlState {
         state: String,
+        #[allow(dead_code)] // parte del evento, la interfaz no lo muestra
         detail: String,
     },
     ControlHello(Value),
@@ -45,6 +46,7 @@ pub enum EngineEvent {
         msg: String,
     },
     Vcam {
+        #[allow(dead_code)] // la interfaz consulta el motor
         running: bool,
         error: String,
     },
@@ -56,6 +58,7 @@ pub enum EngineEvent {
 
 pub type Emit = Arc<dyn Fn(EngineEvent) + Send + Sync>;
 
+#[cfg(test)]
 pub fn noop_emit() -> Emit {
     Arc::new(|_| {})
 }
@@ -306,15 +309,6 @@ fn adb_program() -> String {
         }
     }
     "adb".to_string()
-}
-
-pub fn adb_available() -> bool {
-    let prog = adb_program();
-    hidden_command(&prog)
-        .arg("version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 pub fn setup_adb_usb(mic: u16, cam: u16, spk: u16, ctl: u16) -> Result<String, String> {

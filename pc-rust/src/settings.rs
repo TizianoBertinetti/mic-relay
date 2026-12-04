@@ -258,7 +258,7 @@ impl Default for Settings {
             auto_listen: true,
             close_to_tray: true,
             windows_startup: false,
-            cam_port: 5006,
+            cam_port: crate::video::DEFAULT_CAM_PORT,
             cam_rotation: 0,
             cam_mirror: false,
             cam_out_height: 720,
@@ -281,9 +281,9 @@ impl Default for Settings {
             cam_idle_image: String::new(),
             speaker_enabled: true,
             speaker_source: String::new(),
-            speaker_port: 5008,
+            speaker_port: crate::speaker::DEFAULT_SPK_PORT,
             discovery_enabled: true,
-            control_port: 5009,
+            control_port: crate::control::DEFAULT_CONTROL_PORT,
             pair_key: String::new(),
             paired_devices: Vec::new(),
             revoked_on_load: false,
@@ -551,6 +551,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)] // se cambian campos sueltos a propósito
     fn test_save_and_load_roundtrip_with_dpapi() {
         let path = temp_config("roundtrip");
         let mut s = Settings::default();

@@ -17,24 +17,24 @@ internal class MainForm(
     initialMics: List<MicOption>,
     capsFor: (cameraId: String, front: Boolean) -> LensCaps,
 ) {
-    var host by mutableStateOf(text("host", ""))
-    var micPort by mutableStateOf(text("port", "5005"))
-    var camPort by mutableStateOf(text("cam_port", "5006"))
-    var spkPort by mutableStateOf(text("spk_port", "5008"))
-    var ctlPort by mutableStateOf(text("ctl_port", "5009"))
-    var front by mutableStateOf(prefs.getBoolean("front", false))
-    var aspect by mutableStateOf(text("aspect", "16:9"))
+    var host by mutableStateOf(text(Prefs.HOST, ""))
+    var micPort by mutableStateOf(text(Prefs.MIC_PORT, "5005"))
+    var camPort by mutableStateOf(text(Prefs.CAM_PORT, "5006"))
+    var spkPort by mutableStateOf(text(Prefs.SPK_PORT, "5008"))
+    var ctlPort by mutableStateOf(text(Prefs.CTL_PORT, "5009"))
+    var front by mutableStateOf(prefs.getBoolean(Prefs.FRONT, false))
+    var aspect by mutableStateOf(text(Prefs.ASPECT, "16:9"))
     var cameraId by mutableStateOf(
-        prefs.getString("camera_id", "")?.takeIf { id -> id.isNotBlank() && cameras.any { it.id == id } }
+        prefs.getString(Prefs.CAMERA_ID, "")?.takeIf { id -> id.isNotBlank() && cameras.any { it.id == id } }
             ?: cameras.firstOrNull { it.front == front }?.id
             ?: "",
     )
-    var height by mutableStateOf(prefs.getInt("height", 720))
-    var fps by mutableStateOf(prefs.getInt("fps", 30))
-    var audioMode by mutableStateOf(text("audio_mode", "pcm"))
-    var micKey by mutableStateOf(text("mic_key", MicDevices.AUTO))
-    var codec by mutableStateOf(text("codec", "h264"))
-    var remoteEnabled by mutableStateOf(prefs.getBoolean("remote", false))
+    var height by mutableStateOf(prefs.getInt(Prefs.HEIGHT, 720))
+    var fps by mutableStateOf(prefs.getInt(Prefs.FPS, 30))
+    var audioMode by mutableStateOf(text(Prefs.AUDIO_MODE, "pcm"))
+    var micKey by mutableStateOf(text(Prefs.MIC_KEY, MicDevices.AUTO))
+    var codec by mutableStateOf(text(Prefs.CODEC, "h264"))
+    var remoteEnabled by mutableStateOf(prefs.getBoolean(Prefs.REMOTE, false))
     var mics by mutableStateOf(initialMics)
 
     val activeCam: CameraDesc? get() = cameras.firstOrNull { it.id == cameraId }
@@ -50,11 +50,11 @@ internal class MainForm(
 
     fun save() {
         prefs.edit()
-            .putString("host", host.trim()).putString("port", micPort).putString("cam_port", camPort)
-            .putString("camera_id", cameraId).putString("aspect", aspect).putBoolean("front", front)
-            .putInt("height", shownHeight).putInt("fps", shownFps).putString("codec", codec)
-            .putString("spk_port", spkPort).putString("ctl_port", ctlPort).putBoolean("remote", remoteEnabled)
-            .putString("audio_mode", audioMode).putString("mic_key", shownMic).apply()
+            .putString(Prefs.HOST, host.trim()).putString(Prefs.MIC_PORT, micPort).putString(Prefs.CAM_PORT, camPort)
+            .putString(Prefs.CAMERA_ID, cameraId).putString(Prefs.ASPECT, aspect).putBoolean(Prefs.FRONT, front)
+            .putInt(Prefs.HEIGHT, shownHeight).putInt(Prefs.FPS, shownFps).putString(Prefs.CODEC, codec)
+            .putString(Prefs.SPK_PORT, spkPort).putString(Prefs.CTL_PORT, ctlPort).putBoolean(Prefs.REMOTE, remoteEnabled)
+            .putString(Prefs.AUDIO_MODE, audioMode).putString(Prefs.MIC_KEY, shownMic).apply()
     }
 
     fun applyPc(pc: FoundPc) {
@@ -69,14 +69,14 @@ internal class MainForm(
     /** El control remoto cambia preferencias desde el servicio: se reflejan en pantalla. */
     fun reload(key: String?) {
         when (key) {
-            "camera_id" -> cameraId = text("camera_id", "")
-            "aspect" -> aspect = text("aspect", "16:9")
-            "front" -> front = prefs.getBoolean("front", false)
-            "height" -> height = prefs.getInt("height", 720)
-            "fps" -> fps = prefs.getInt("fps", 30)
-            "codec" -> codec = text("codec", "h264")
-            "audio_mode" -> audioMode = text("audio_mode", "pcm")
-            "mic_key" -> micKey = text("mic_key", "")
+            Prefs.CAMERA_ID -> cameraId = text(Prefs.CAMERA_ID, "")
+            Prefs.ASPECT -> aspect = text(Prefs.ASPECT, "16:9")
+            Prefs.FRONT -> front = prefs.getBoolean(Prefs.FRONT, false)
+            Prefs.HEIGHT -> height = prefs.getInt(Prefs.HEIGHT, 720)
+            Prefs.FPS -> fps = prefs.getInt(Prefs.FPS, 30)
+            Prefs.CODEC -> codec = text(Prefs.CODEC, "h264")
+            Prefs.AUDIO_MODE -> audioMode = text(Prefs.AUDIO_MODE, "pcm")
+            Prefs.MIC_KEY -> micKey = text(Prefs.MIC_KEY, "")
         }
     }
 

@@ -462,7 +462,7 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
 
     // --- Ajustes de imagen (PC) ---
     let slider_row = |norm: f32, label_txt: String, on_chg: Box<dyn Fn(f32)>| -> BoxedWidget {
-        let sl = Slider::new(norm.clamp(0.0, 1.0), move |v| on_chg(v))
+        let sl = Slider::new(norm.clamp(0.0, 1.0), on_chg)
             .width("100%")
             .min_width(0.0)
             .flex_grow(1.0)

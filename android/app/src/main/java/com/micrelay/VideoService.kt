@@ -270,7 +270,7 @@ class VideoService : LifecycleService() {
     private fun enterForeground() {
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "Transmisión de la cámara", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CHANNEL_ID, getString(R.string.channel_camera), NotificationManager.IMPORTANCE_LOW)
         )
         val openApp = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
@@ -283,9 +283,9 @@ class VideoService : LifecycleService() {
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentTitle("Mic Relay")
-            .setContentText("Transmitiendo la cámara a la PC")
+            .setContentText(getString(R.string.notif_camera))
             .setContentIntent(openApp)
-            .addAction(0, "Detener", stop)
+            .addAction(0, getString(R.string.stop), stop)
             .setOngoing(true)
             .build()
         val type = if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0

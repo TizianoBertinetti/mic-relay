@@ -181,7 +181,6 @@ pub struct UiState {
     pub port_spk_ctrl: TextController,
     pub port_ctl_ctrl: TextController,
     pub port_obs_ctrl: TextController,
-    pub ptt_key_ctrl: SelectController,
 
     // Timers por deadline
     pub save_deadline: Cell<Option<Instant>>,
@@ -839,7 +838,7 @@ impl UiState {
         // Refresco de textos de kbps cada ~500ms (15 ticks) solo con sesión conectada
         let tc = self.tick_count.get().wrapping_add(1);
         self.tick_count.set(tc);
-        if tc % 15 == 0 && ((section == 0 && mic_conn) || (section == 4 && spk_conn)) {
+        if tc.is_multiple_of(15) && ((section == 0 && mic_conn) || (section == 4 && spk_conn)) {
             self.bump();
         }
 
@@ -959,6 +958,8 @@ fn local_hms() -> String {
 }
 
 #[cfg(windows)]
+// `1 as *const u16` es el ID del recurso (MAKEINTRESOURCE), no un puntero colgante
+#[allow(clippy::manual_dangling_ptr)]
 fn set_windows_app_icon() {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -1133,12 +1134,6 @@ pub fn run_gui(start_minimized: bool) {
         usb_busy: Cell::new(false),
         net_diag: RefCell::new(net_diag_init),
         cam_idle_path_ctrl: TextController::new(&cam_idle_path_str),
-        ptt_key_ctrl: SelectController::new(
-            crate::hotkeys::PTT_KEYS
-                .iter()
-                .position(|k| *k == initial_settings.ptt_key)
-                .unwrap_or(0),
-        ),
         ctl_zoom: Cell::new(0.0),
         ctl_torch: Cell::new(false),
         ctl_ae_lock: Cell::new(false),
@@ -1263,7 +1258,7 @@ pub fn run_gui(start_minimized: bool) {
         width: 1080,
         height: 680,
         close_behavior,
-        theme: initial_theme.clone(),
+        theme: initial_theme,
         ..Default::default()
     };
 

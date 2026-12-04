@@ -1,5 +1,7 @@
 package com.micrelay
 
+import com.micrelay.R
+import androidx.compose.ui.res.stringResource
 import android.content.Intent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
@@ -43,16 +45,16 @@ internal fun HomeTab(
         val micSummary = buildString {
             append(
                 when (audioMode) {
-                    "opus" -> "Opus liviano"
-                    "udp" -> "Opus UDP"
-                    else -> "PCM máxima calidad"
+                    "opus" -> stringResource(R.string.mode_opus)
+                    "udp" -> stringResource(R.string.mode_udp)
+                    else -> stringResource(R.string.mode_pcm)
                 },
             )
-            val lbl = mics.firstOrNull { it.key == shownMic }?.label ?: "Automático"
+            val lbl = mics.firstOrNull { it.key == shownMic }?.label ?: stringResource(R.string.automatic)
             append(" · $lbl")
         }
         val camSummary = buildString {
-            append(activeCam?.label ?: if (front) "Frontal" else "Trasera")
+            append(activeCam?.label ?: if (front) stringResource(R.string.lens_front) else stringResource(R.string.lens_back))
             append(" · ${shownHeight}p ${shownFps}fps · $aspect · ${codec.uppercase()}")
         }
         val canStartMic = canStart(micPort)
@@ -60,8 +62,8 @@ internal fun HomeTab(
         val canStartSpk = canStart(spkPort)
 
         if (!hostOk) {
-            Panel("Conectar a tu PC") {
-                Note("Escaneá el QR que muestra Mic Relay en tu PC o tocá una PC detectada en este WiFi.")
+            Panel(stringResource(R.string.home_connect_title)) {
+                Note(stringResource(R.string.home_connect_note))
                 found.forEach { pc ->
                     KeyButton(
                         text = "${pc.name} · ${pc.host}",
@@ -72,14 +74,14 @@ internal fun HomeTab(
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     KeyButton(
-                        text = "Escanear QR",
+                        text = stringResource(R.string.scan_qr),
                         style = KeyStyle.Primary,
                         enabled = !busy,
                         modifier = Modifier.weight(1f),
                         onClick = onScan,
                     )
                     KeyButton(
-                        text = "USB (127.0.0.1)",
+                        text = stringResource(R.string.usb_loopback),
                         style = KeyStyle.Ghost,
                         enabled = !busy,
                         modifier = Modifier.weight(1f),
@@ -91,57 +93,57 @@ internal fun HomeTab(
 
         // Tarjeta Micrófono
         QuickServiceCard(
-            title = "Micrófono",
+            title = stringResource(R.string.mic),
             subtitle = micSummary,
             state = micState,
             active = micActive,
             canStart = canStartMic,
-            startLabel = "Iniciar micrófono",
-            stopLabel = "Detener micrófono",
+            startLabel = stringResource(R.string.start_mic),
+            stopLabel = stringResource(R.string.stop_mic),
             onStart = onStartMic,
             onStop = { context.startService(Intent(context, StreamService::class.java).setAction(StreamService.ACTION_STOP)) },
         )
 
         // Tarjeta Cámara
         QuickServiceCard(
-            title = "Cámara",
+            title = stringResource(R.string.camera),
             subtitle = camSummary,
             state = camState,
             active = camActive,
             canStart = canStartCam,
-            startLabel = "Iniciar cámara",
-            stopLabel = "Detener cámara",
+            startLabel = stringResource(R.string.start_camera),
+            stopLabel = stringResource(R.string.stop_camera),
             onStart = onStartCam,
             onStop = { context.startService(Intent(context, VideoService::class.java).setAction(VideoService.ACTION_STOP)) },
         )
 
         // Tarjeta Parlante
         QuickServiceCard(
-            title = "Parlante",
-            subtitle = "Escuchá el audio de la PC en el teléfono",
+            title = stringResource(R.string.speaker),
+            subtitle = stringResource(R.string.speaker_hint),
             state = spkState,
             active = spkActive,
             canStart = canStartSpk,
-            startLabel = "Iniciar parlante",
-            stopLabel = "Detener parlante",
-            detailPrefix = "Reproduciendo · ",
+            startLabel = stringResource(R.string.start_speaker),
+            stopLabel = stringResource(R.string.stop_speaker),
+            detailPrefix = stringResource(R.string.playing_prefix),
             onStart = onStartSpk,
             onStop = { context.startService(Intent(context, SpeakerService::class.java).setAction(SpeakerService.ACTION_STOP)) },
         )
 
         // Control remoto desde PC (visible directo!)
         Panel(
-            "Control desde la PC",
+            stringResource(R.string.remote_title),
             trailing = {
                 StatusBadge(
                     ctlState.phase,
-                    if (ctlState.phase == Phase.STREAMING) "Conectado" else phaseLabel(ctlState.phase),
+                    if (ctlState.phase == Phase.STREAMING) stringResource(R.string.connected) else phaseLabel(ctlState.phase),
                 )
             },
         ) {
-            Note("Permite cambiar lente, zoom, foco, ISO, linterna y pantalla negra directo desde la PC.")
+            Note(stringResource(R.string.remote_note))
             KeyButton(
-                text = if (remoteEnabled) "Desactivar control remoto" else "Activar control remoto",
+                text = if (remoteEnabled) stringResource(R.string.remote_off) else stringResource(R.string.remote_on),
                 style = if (remoteEnabled) KeyStyle.Danger else KeyStyle.Ghost,
                 enabled = hostOk,
                 onClick = { remoteEnabled = !remoteEnabled; save() },
@@ -150,7 +152,7 @@ internal fun HomeTab(
 
         if (busy) {
             KeyButton(
-                text = "Pantalla negra (ahorro OLED)",
+                text = stringResource(R.string.black_screen_button),
                 style = KeyStyle.Ghost,
                 onClick = { AppState.blackScreen.value = true },
             )
@@ -189,18 +191,20 @@ private fun QuickServiceCard(
     }
 }
 
+@Composable
 private fun statusLine(state: StreamState, prefix: String = ""): String? = when (state.phase) {
     Phase.IDLE -> null
-    Phase.CONNECTING -> "Conectando a ${state.detail}…"
+    Phase.CONNECTING -> stringResource(R.string.status_connecting, state.detail)
     Phase.STREAMING -> prefix + state.detail
-    Phase.RETRYING -> "${state.detail}. Reintentando…"
+    Phase.RETRYING -> stringResource(R.string.status_retrying, state.detail)
 }
 
+@Composable
 internal fun phaseLabel(phase: Phase): String = when (phase) {
-    Phase.IDLE -> "Detenido"
-    Phase.CONNECTING -> "Conectando"
-    Phase.STREAMING -> "En vivo"
-    Phase.RETRYING -> "Sin conexión"
+    Phase.IDLE -> stringResource(R.string.phase_idle)
+    Phase.CONNECTING -> stringResource(R.string.phase_connecting)
+    Phase.STREAMING -> stringResource(R.string.phase_streaming)
+    Phase.RETRYING -> stringResource(R.string.phase_retrying)
 }
 
 internal fun MainForm.canStart(port: String): Boolean = host.isNotBlank() && port.toIntOrNull()?.let { it in 1..65535 } == true

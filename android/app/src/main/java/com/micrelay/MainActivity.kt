@@ -1,5 +1,7 @@
 package com.micrelay
 
+import com.micrelay.R
+import androidx.compose.ui.res.stringResource
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -67,17 +69,19 @@ import com.micrelay.ui.PillButton
 import com.micrelay.ui.Seal
 import com.micrelay.ui.StatusBadge
 
+private const val FOLLOW_DELAY_MS = 5_000L
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         Pairing.parse(intent?.data)?.let { Pairing.requests.value = it }
         setContent {
-            val prefs = remember { getSharedPreferences("mic", Context.MODE_PRIVATE) }
+            val prefs = remember { Prefs.of(this) }
             val sysDark = isSystemInDarkTheme()
             var darkTheme by rememberSaveable {
                 mutableStateOf(
-                    when (prefs.getString("ui_theme", "auto")) {
+                    when (prefs.getString(Prefs.UI_THEME, "auto")) {
                         "dark" -> true
                         "light" -> false
                         else -> sysDark
@@ -111,7 +115,7 @@ class MainActivity : ComponentActivity() {
                         darkTheme = darkTheme,
                         onToggleTheme = {
                             darkTheme = !darkTheme
-                            prefs.edit().putString("ui_theme", if (darkTheme) "dark" else "light").apply()
+                            prefs.edit().putString(Prefs.UI_THEME, if (darkTheme) "dark" else "light").apply()
                         },
                     )
                     if (blackScreen) {
@@ -128,7 +132,7 @@ class MainActivity : ComponentActivity() {
                             contentAlignment = Alignment.BottomCenter,
                         ) {
                             Text(
-                                "Ahorro OLED activo · doble toque o Atrás para salir",
+                                stringResource(R.string.black_screen_hint),
                                 color = Color(0xFF2A2A2A),
                                 style = TextStyle(fontSize = 12.sp),
                                 modifier = Modifier.padding(bottom = 28.dp),
@@ -162,7 +166,7 @@ class MainActivity : ComponentActivity() {
 private fun MainScreen(darkTheme: Boolean, onToggleTheme: () -> Unit) {
     val context = LocalContext.current
     val c = Mic.colors
-    val prefs = remember { context.getSharedPreferences("mic", Context.MODE_PRIVATE) }
+    val prefs = remember { Prefs.of(context) }
 
     var activeTab by rememberSaveable { mutableIntStateOf(0) }
     val form = remember {
@@ -226,7 +230,7 @@ private fun MainScreen(darkTheme: Boolean, onToggleTheme: () -> Unit) {
         pairing?.let {
             Pairing.requests.value = null
             if (micActive || camActive || spkActive) {
-                pairMessage = "Detené las transmisiones antes de cambiar de PC"
+                pairMessage = context.getString(R.string.stop_before_pairing)
             } else {
                 pendingPair = it
             }
@@ -235,31 +239,30 @@ private fun MainScreen(darkTheme: Boolean, onToggleTheme: () -> Unit) {
     pendingPair?.let { pc ->
         fun cancel() {
             pendingPair = null
-            pairMessage = "Emparejamiento cancelado"
+            pairMessage = context.getString(R.string.pairing_cancelled)
         }
         AlertDialog(
             onDismissRequest = { cancel() },
             containerColor = c.panel,
-            title = { Text("¿Usar esta PC?", color = c.ink, fontWeight = FontWeight.Bold) },
+            title = { Text(stringResource(R.string.pair_title), color = c.ink, fontWeight = FontWeight.Bold) },
             text = {
                 val replacing = Auth.pairedId(context).let { it.isNotEmpty() && it != Auth.fingerprint(pc.key) }
                 Text(
-                    (if (replacing) "Atención: ya estás emparejado con otra PC y esta clave la reemplaza. " else "") +
-                        "${pc.name} (${pc.host}). El micrófono, la cámara y el parlante se van a conectar a esta PC. " +
-                        "Comprobá la huella ${Auth.fingerprint(pc.key).take(8)}.",
+                    (if (replacing) stringResource(R.string.pair_replacing) + " " else "") +
+                        stringResource(R.string.pair_body, pc.name, pc.host, Auth.fingerprint(pc.key).take(8)),
                     color = if (replacing) c.shu else c.ink2,
                 )
             },
             confirmButton = {
-                PillButton("Emparejar", accent = true, onClick = {
+                PillButton(stringResource(R.string.pair), accent = true, onClick = {
                     Auth.save(context, pc.key)
                     form.applyPc(pc)
-                    pairMessage = "Emparejado con ${pc.name}"
+                    pairMessage = context.getString(R.string.paired_with, pc.name)
                     pendingPair = null
                 })
             },
             dismissButton = {
-                PillButton("Cancelar", onClick = { cancel() })
+                PillButton(stringResource(R.string.cancel), onClick = { cancel() })
             },
         )
     }
@@ -270,7 +273,7 @@ private fun MainScreen(darkTheme: Boolean, onToggleTheme: () -> Unit) {
 
     fun pairedOrAsk(): Boolean {
         val paired = runCatching { Auth.key(context) }.isSuccess
-        if (!paired) pairMessage = "Primero escaneá el QR de la PC para vincular."
+        if (!paired) pairMessage = context.getString(R.string.scan_first)
         return paired
     }
 
@@ -278,7 +281,7 @@ private fun MainScreen(darkTheme: Boolean, onToggleTheme: () -> Unit) {
         try {
             ContextCompat.startForegroundService(context, intent)
         } catch (e: RuntimeException) {
-            pairMessage = "Android no dejó iniciar: ${e.message ?: e.javaClass.simpleName}"
+            pairMessage = context.getString(R.string.start_denied, e.message ?: e.javaClass.simpleName)
         }
     }
 
@@ -334,21 +337,35 @@ private fun MainScreen(darkTheme: Boolean, onToggleTheme: () -> Unit) {
                         else -> VideoService.CODEC_H264
                     },
                 )
-                .putExtra(VideoService.EXTRA_BITRATE_PROFILE, prefs.getString("cam_bitrate_profile", "balanced") ?: "balanced"),
+                .putExtra(VideoService.EXTRA_BITRATE_PROFILE, prefs.getString(Prefs.CAM_BITRATE_PROFILE, "balanced") ?: "balanced"),
         )
+    }
+
+    // La PC emparejada cambió de IP (router reiniciado, otra red): seguirla. Se espera un poco porque los
+    // anuncios llegan de a uno y la IP actual puede tardar en aparecer; si algo transmite, la IP sirve.
+    LaunchedEffect(found, micState.phase, camState.phase, spkState.phase) {
+        val states = listOf(micState, camState, spkState)
+        if (states.any { it.phase == Phase.STREAMING }) return@LaunchedEffect
+        kotlinx.coroutines.delay(FOLLOW_DELAY_MS)
+        val pc = Pairing.movedTo(form.host, Auth.pairedId(context), found) ?: return@LaunchedEffect
+        form.applyPc(pc)
+        pairMessage = context.getString(R.string.pc_moved, pc.host)
+        if (micActive) startMic()
+        if (camActive) startCam()
+        if (spkActive) startSpk()
     }
 
     val micPermissions = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { granted ->
         if (granted[Manifest.permission.RECORD_AUDIO] == true) startMic()
-        else pairMessage = "Falta permiso de micrófono en Ajustes › Apps › Mic Relay."
+        else pairMessage = context.getString(R.string.mic_permission)
     }
     val camPermissions = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { granted ->
         if (granted[Manifest.permission.CAMERA] == true) startCam()
-        else pairMessage = "Falta permiso de cámara en Ajustes › Apps › Mic Relay."
+        else pairMessage = context.getString(R.string.camera_permission)
     }
     val spkPermissions = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -400,7 +417,7 @@ private fun MainScreen(darkTheme: Boolean, onToggleTheme: () -> Unit) {
                     maxLines = 1,
                 )
                 Text(
-                    if (hostOk) (pcNow?.name ?: form.host.trim()) else "Sin PC vinculada",
+                    if (hostOk) (pcNow?.name ?: form.host.trim()) else stringResource(R.string.no_pc),
                     color = c.ink2,
                     style = TextStyle(fontSize = MicType.caption),
                     maxLines = 1,
@@ -410,9 +427,9 @@ private fun MainScreen(darkTheme: Boolean, onToggleTheme: () -> Unit) {
             if (busy) {
                 PillButton("OLED", accent = false, onClick = { AppState.blackScreen.value = true })
             } else {
-                PillButton(if (darkTheme) "Claro" else "Oscuro", onClick = onToggleTheme)
+                PillButton(if (darkTheme) stringResource(R.string.theme_light) else stringResource(R.string.theme_dark), onClick = onToggleTheme)
             }
-            StatusBadge(overall.phase, if (overall.phase == Phase.IDLE) "Listo" else phaseLabel(overall.phase))
+            StatusBadge(overall.phase, if (overall.phase == Phase.IDLE) stringResource(R.string.ready) else phaseLabel(overall.phase))
         }
 
         // ---- Contenido desplazable por pestaña
@@ -425,7 +442,7 @@ private fun MainScreen(darkTheme: Boolean, onToggleTheme: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             pairMessage?.let { msg ->
-                Panel("Aviso", trailing = { PillButton("OK", onClick = { pairMessage = null }) }) {
+                Panel(stringResource(R.string.notice), trailing = { PillButton("OK", onClick = { pairMessage = null }) }) {
                     Text(msg, color = c.ink, style = TextStyle(fontSize = MicType.body))
                 }
             }
@@ -451,7 +468,7 @@ private fun MainScreen(darkTheme: Boolean, onToggleTheme: () -> Unit) {
 
         // ---- Barra de navegación inferior fija
         BottomTabBar(
-            tabs = listOf("Inicio", "Cámara y Audio", "Ajustes"),
+            tabs = listOf(stringResource(R.string.tab_home), stringResource(R.string.tab_capture), stringResource(R.string.tab_settings)),
             selected = activeTab,
             onSelect = { activeTab = it },
         )

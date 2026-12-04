@@ -57,7 +57,7 @@ object Auth {
 
     /** Clave guardada al aceptar el emparejamiento; [NotPaired] si todavía no se escaneó el QR. */
     fun key(context: Context): ByteArray {
-        val prefs = context.getSharedPreferences("mic", Context.MODE_PRIVATE)
+        val prefs = Prefs.of(context)
         val stored = prefs.getString(PREF_KEY, null) ?: throw NotPaired()
         val text = unseal(stored) ?: throw NotPaired()
         if (!stored.startsWith(KS_PREFIX)) save(context, text) // guardada en claro por una versión vieja
@@ -66,11 +66,11 @@ object Auth {
 
     /** True si el Keystore falló y la clave quedó guardada sin cifrar: la app lo avisa. */
     fun storedInClear(context: Context): Boolean =
-        context.getSharedPreferences("mic", Context.MODE_PRIVATE).getString(PREF_KEY, null)
+        Prefs.of(context).getString(PREF_KEY, null)
             ?.startsWith(KS_PREFIX) == false
 
     fun save(context: Context, keyText: String) {
-        context.getSharedPreferences("mic", Context.MODE_PRIVATE).edit()
+        Prefs.of(context).edit()
             .putString(PREF_KEY, seal(keyText)).putString(PREF_ID, fingerprint(keyText)).apply()
     }
 
@@ -125,7 +125,7 @@ object Auth {
     }
 
     fun pairedId(context: Context): String =
-        context.getSharedPreferences("mic", Context.MODE_PRIVATE).getString(PREF_ID, "") ?: ""
+        Prefs.of(context).getString(PREF_ID, "") ?: ""
 
     private fun hmac(key: ByteArray, vararg parts: ByteArray): ByteArray {
         val mac = Mac.getInstance("HmacSHA256")
