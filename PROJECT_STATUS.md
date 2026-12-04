@@ -8,9 +8,9 @@ Funciones y protocolo en [README.md](README.md); reglas de trabajo en [AGENTS.md
 Funcionan en código micrófono, cámara, parlante, control remoto y efectos de voz, con emparejamiento y cifrado
 `MRA3`. Hay tests automáticos de protocolo y lógica en las dos apps.
 
-**Sin verificar de punta a punta con un teléfono** desde los arreglos de diciembre de 2026.
+Los arreglos de diciembre de 2026 se probaron a mano con un teléfono (3/12/2026) y funcionan.
 
-## Para probar a mano
+## Para probar a mano ante cambios grandes
 
 1. Cámara en H.264 y H.265, con un corte de WiFi en el medio.
 2. Iniciar y detener varias veces cada canal: tiene que quedar una sola conexión.
