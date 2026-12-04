@@ -30,7 +30,6 @@ pub const MAGIC_V2: &[u8; 4] = b"CAM2";
 pub const CODEC_JPEG: u8 = 0;
 pub const CODEC_H264: u8 = 1;
 pub const CODEC_HEVC: u8 = 2;
-pub const FLAG_FRONT: u8 = 1;
 pub const FLAG_KEY: u8 = 2;
 pub const FLAG_CONFIG: u8 = 4;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -304,7 +303,6 @@ pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
     pub rgb: Arc<Vec<u8>>,
-    pub id: u64,
 }
 
 #[derive(Default)]
@@ -439,9 +437,9 @@ fn build_bc_lut(brightness: i32, contrast: i32) -> [u8; 256] {
     let b = brightness as f32 * 2.0; // -100..+100
     let c = (100.0 + contrast as f32) / 100.0; // 0.5..1.5
     let mut lut = [0u8; 256];
-    for i in 0..256 {
+    for (i, out) in lut.iter_mut().enumerate() {
         let v = ((i as f32 - 128.0) * c + 128.0 + b).round().clamp(0.0, 255.0);
-        lut[i] = v as u8;
+        *out = v as u8;
     }
     lut
 }
@@ -551,6 +549,7 @@ fn fit_dims(sw: usize, sh: usize, angle_deg: i32, ow: usize, oh: usize) -> (i32,
     (angle, tw, th)
 }
 
+#[allow(clippy::too_many_arguments)] // ruta caliente: parámetros sueltos, sin armar estructuras
 fn transform_to_canvas_into(
     src_rgb: &[u8],
     sw: usize,
@@ -638,6 +637,7 @@ fn transform_to_canvas_into(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn yuv420_to_canvas_into(
     yf: &YuvFrame,
     angle_deg: i32,
@@ -809,12 +809,11 @@ impl Inner {
     }
 
     fn publish_canvas(&self, ow: u32, oh: u32, canvas: Vec<u8>) {
-        let new_id = self.frame_id.fetch_add(1, Ordering::SeqCst) + 1;
+        self.frame_id.fetch_add(1, Ordering::SeqCst);
         let prev = self.latest.lock().unwrap().replace(VideoFrame {
             width: ow,
             height: oh,
             rgb: Arc::new(canvas),
-            id: new_id,
         });
         if let Some(old_frame) = prev {
             if let Ok(mut recycled) = Arc::try_unwrap(old_frame.rgb) {
@@ -996,7 +995,7 @@ impl VideoEngine {
     }
 
     pub fn set_rotation(&self, deg: i32) {
-        let norm = (((deg % 360) + 360) % 360) as u32;
+        let norm = deg.rem_euclid(360) as u32;
         self.inner.rotation.store(norm, Ordering::Relaxed);
     }
 

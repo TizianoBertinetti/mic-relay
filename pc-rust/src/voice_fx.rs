@@ -38,7 +38,7 @@ where
 {
     let vec: Vec<f32> = Vec::deserialize(deserializer)?;
     let mut out = [0.0f32; 5];
-    for (dst, src) in out.iter_mut().zip(vec.into_iter()) {
+    for (dst, src) in out.iter_mut().zip(vec) {
         *dst = src;
     }
     Ok(out)
@@ -545,13 +545,6 @@ impl VoiceChain {
             g.voice = voice;
             g.dsp = None;
         }
-    }
-
-    pub fn voice(&self) -> Voice {
-        self.inner
-            .lock()
-            .map(|g| g.voice.clone())
-            .unwrap_or_else(|_| custom_default())
     }
 
     pub fn process_i16_in_place(&self, pcm: &mut [i16], rate: u32) {

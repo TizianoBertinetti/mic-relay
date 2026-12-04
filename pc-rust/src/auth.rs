@@ -130,6 +130,7 @@ fn make_nonce(counter: u64) -> [u8; 12] {
     nonce
 }
 
+#[cfg(test)]
 pub fn udp_seal(packet: &[u8], key: &[u8; 32], counter: u64) -> Vec<u8> {
     let cipher = Aes256Gcm::new_from_slice(key).expect("32-byte key");
     let nonce_bytes = make_nonce(counter);
@@ -314,10 +315,6 @@ impl SecureSocket {
         let _ = self.sock.shutdown(Shutdown::Both);
     }
 
-    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-        self.sock.peer_addr()
-    }
-
     pub fn send_all(&self, data: &[u8]) -> io::Result<()> {
         let mut st = self
             .send
@@ -429,10 +426,6 @@ impl SecureSocket {
     }
 }
 
-fn raw_read_exact(conn: &mut TcpStream, buf: &mut [u8]) -> io::Result<()> {
-    conn.read_exact(buf)
-}
-
 /// Como `read_exact`, pero con un plazo para el total: mandar de a un byte no lo estira.
 fn read_exact_before(conn: &mut TcpStream, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
     while !buf.is_empty() {
@@ -512,13 +505,14 @@ pub fn server_handshake_with_key(
     res
 }
 
+#[cfg(test)]
 pub fn client_handshake(
     mut conn: TcpStream,
     channel: &str,
     key: &[u8; 32],
 ) -> io::Result<Arc<SecureSocket>> {
     let mut head = [0u8; 4 + NONCE_SIZE];
-    raw_read_exact(&mut conn, &mut head)?;
+    conn.read_exact(&mut head)?;
     if &head[..4] != MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -536,7 +530,7 @@ pub fn client_handshake(
     conn.write_all(&reply)?;
 
     let mut pc_mac = [0u8; MAC_SIZE];
-    raw_read_exact(&mut conn, &mut pc_mac)?;
+    conn.read_exact(&mut pc_mac)?;
     let expected_pc = response(key, "pc", channel, nonce_pc, &phone_nonce);
     if pc_mac.ct_eq(&expected_pc).unwrap_u8() != 1 {
         return Err(io::Error::new(

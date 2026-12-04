@@ -11,7 +11,7 @@ PC (desde `pc-rust/`):
 
 ```powershell
 cargo test --locked
-cargo clippy --locked --all-targets
+cargo clippy --locked --all-targets -- -D warnings
 cargo build --release
 ```
 
@@ -55,7 +55,8 @@ Invariantes:
 - `release` usa `panic = "abort"`: un panic en cualquier hilo cierra la app. Sin `unwrap`/`panic!`/`unreachable!` sobre datos externos.
 - En callbacks de audio: no abrir dispositivos, no hacer E/S, no bloquear de más.
 - Nada lento en el hilo de UI (PC ni Android): sin procesos, sockets ni `join`.
-- Textos de interfaz en castellano rioplatense.
+- Textos de interfaz en castellano rioplatense. En Android, los de pantalla y notificaciones van en
+  `res/values/strings.xml`, y las claves de preferencias en `Prefs.kt`.
 - Diseño: seguir `DESIGN.md`.
 - No leer ni commitear `config.json`, `keystore.properties` ni claves de emparejamiento.
 
