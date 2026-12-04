@@ -1,11 +1,11 @@
 //! Utilidades de red compartidas, eventos de motores y servidor TCP autenticado genérico.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs, UdpSocket};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -227,10 +227,6 @@ impl TcpChannelServer {
                 while !stop_flag.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, addr)) => {
-                            if is_ip_blocked(&addr.ip().to_string()) {
-                                drop(stream);
-                                continue;
-                            }
                             let _ = stream.set_nonblocking(false);
                             let ok_cb = on_ok.clone();
                             let fail_cb = on_fail.clone();
@@ -274,26 +270,8 @@ impl Drop for TcpChannelServer {
 }
 
 // ---------------------------------------------------------------------------
-// Bloqueo de dispositivos revocados, túnel USB (ADB) y diagnóstico de red
+// Túnel USB (ADB) y diagnóstico de red
 // ---------------------------------------------------------------------------
-
-fn blocked_ips_lock() -> &'static RwLock<HashSet<String>> {
-    static BLOCKED: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
-    BLOCKED.get_or_init(|| RwLock::new(HashSet::new()))
-}
-
-pub fn set_blocked_ips(ips: HashSet<String>) {
-    if let Ok(mut g) = blocked_ips_lock().write() {
-        *g = ips;
-    }
-}
-
-pub fn is_ip_blocked(ip: &str) -> bool {
-    blocked_ips_lock()
-        .read()
-        .map(|g| g.contains(ip))
-        .unwrap_or(false)
-}
 
 fn hidden_command(program: &str) -> Command {
     let mut cmd = Command::new(program);
@@ -372,13 +350,41 @@ pub fn setup_adb_usb(mic: u16, cam: u16, spk: u16, ctl: u16) -> Result<String, S
             let err = String::from_utf8_lossy(&res.stderr);
             return Err(format!("No se pudo abrir el túnel en puerto {port}: {}", err.trim()));
         }
+        own_tunnels().insert((serial.to_string(), port));
     }
     Ok(serial.to_string())
 }
 
+/// Túneles que abrió esta app: al salir se quitan solo esos, no los de otras herramientas.
+fn own_tunnels() -> std::sync::MutexGuard<'static, BTreeSet<(String, u16)>> {
+    static TUNNELS: Mutex<BTreeSet<(String, u16)>> = Mutex::new(BTreeSet::new());
+    TUNNELS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn remove_args(serial: &str, port: u16) -> [String; 5] {
+    ["-s", serial, "reverse", "--remove", &format!("tcp:{port}")].map(str::to_string)
+}
+
 pub fn clear_adb_usb() {
+    let tunnels = std::mem::take(&mut *own_tunnels());
+    if tunnels.is_empty() {
+        return;
+    }
     let adb = adb_program();
-    let _ = hidden_command(&adb).args(["reverse", "--remove-all"]).output();
+    for (serial, port) in tunnels {
+        let _ = hidden_command(&adb).args(remove_args(&serial, port)).output();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_only_own_tunnels_are_removed() {
+        assert!(own_tunnels().is_empty());
+        assert_eq!(remove_args("ABC", 5005), ["-s", "ABC", "reverse", "--remove", "tcp:5005"]);
+    }
 }
 
 #[derive(Debug, Clone)]

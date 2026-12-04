@@ -64,6 +64,11 @@ object Auth {
         return decodeKey(text) ?: throw NotPaired()
     }
 
+    /** True si el Keystore falló y la clave quedó guardada sin cifrar: la app lo avisa. */
+    fun storedInClear(context: Context): Boolean =
+        context.getSharedPreferences("mic", Context.MODE_PRIVATE).getString(PREF_KEY, null)
+            ?.startsWith(KS_PREFIX) == false
+
     fun save(context: Context, keyText: String) {
         context.getSharedPreferences("mic", Context.MODE_PRIVATE).edit()
             .putString(PREF_KEY, seal(keyText)).putString(PREF_ID, fingerprint(keyText)).apply()

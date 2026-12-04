@@ -20,11 +20,15 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: pc-rust -> target
       - name: Pruebas unitarias
-        run: cargo test
+        run: cargo test --locked
+      - name: Clippy (informativo hasta limpiar las advertencias que ya había)
+        run: cargo clippy --locked --all-targets
 
   android:
     name: Android (Kotlin)

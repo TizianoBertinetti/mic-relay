@@ -5,7 +5,7 @@ edition = "2021"
 description = "Mic Relay - Receptor de micrófono, cámara y parlante Android -> PC en Rust nativo"
 
 [dependencies]
-creamui = { git = "https://github.com/sammwyy/creamui", package = "creamui", features = ["image", "image-jpeg"] }
+creamui = { git = "https://github.com/sammwyy/creamui", rev = "335824c350b4eb4d986efd25546d0f21e337f83e", package = "creamui", features = ["image", "image-jpeg"] }
 
 # Criptografía y autenticación MRA3
 aes-gcm = "0.10"

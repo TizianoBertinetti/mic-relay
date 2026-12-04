@@ -6,7 +6,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -30,10 +29,12 @@ pub const GCM_TAG_SIZE: usize = 16;
 pub const UDP_NONCE_SIZE: usize = 12;
 pub const MAX_RECORD: usize = 1 << 20; // 1 MiB
 pub const MAX_PENDING_HANDSHAKES: usize = 8;
+/// Un teléfono abre hasta 4 canales a la vez; una sola IP no puede ocupar todos los cupos.
+pub const MAX_PENDING_PER_IP: usize = 4;
 pub const FAIL_LOG_EVERY: Duration = Duration::from_secs(10);
 
 static GLOBAL_KEY: OnceLock<RwLock<Option<[u8; 32]>>> = OnceLock::new();
-static PENDING_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PENDING: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
 static FAILS_LOG: OnceLock<Mutex<HashMap<String, (Instant, u32)>>> = OnceLock::new();
 
 fn global_key_lock() -> &'static RwLock<Option<[u8; 32]>> {
@@ -432,6 +433,24 @@ fn raw_read_exact(conn: &mut TcpStream, buf: &mut [u8]) -> io::Result<()> {
     conn.read_exact(buf)
 }
 
+/// Como `read_exact`, pero con un plazo para el total: mandar de a un byte no lo estira.
+fn read_exact_before(conn: &mut TcpStream, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        conn.set_read_timeout(Some(left))?;
+        match conn.read(buf) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 pub fn server_handshake(conn: TcpStream, channel: &str) -> Option<Arc<SecureSocket>> {
     let key = current_key()?;
     server_handshake_with_key(conn, channel, &key, HANDSHAKE_TIMEOUT)
@@ -458,7 +477,7 @@ pub fn server_handshake_with_key(
         conn.write_all(&challenge).ok()?;
 
         let mut answer = [0u8; MAC_SIZE + NONCE_SIZE];
-        raw_read_exact(&mut conn, &mut answer).ok()?;
+        read_exact_before(&mut conn, &mut answer, Instant::now() + timeout).ok()?;
         let (mac_phone, phone_nonce) = answer.split_at(MAC_SIZE);
 
         let expected_phone = response(key, "phone", channel, &nonce, phone_nonce);
@@ -534,20 +553,34 @@ pub fn client_handshake(
     Ok(secure)
 }
 
-fn try_acquire_pending() -> bool {
-    let mut cur = PENDING_COUNT.load(Ordering::Relaxed);
-    loop {
-        if cur >= MAX_PENDING_HANDSHAKES {
-            return false;
+fn pending_lock() -> &'static Mutex<HashMap<String, usize>> {
+    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Cupo de handshake en curso; se libera al soltarlo.
+struct PendingSlot(String);
+
+impl PendingSlot {
+    fn acquire(ip: &str) -> Option<Self> {
+        let mut map = pending_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let total: usize = map.values().sum();
+        let of_ip = map.get(ip).copied().unwrap_or(0);
+        if total >= MAX_PENDING_HANDSHAKES || of_ip >= MAX_PENDING_PER_IP {
+            return None;
         }
-        match PENDING_COUNT.compare_exchange_weak(
-            cur,
-            cur + 1,
-            Ordering::SeqCst,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return true,
-            Err(next) => cur = next,
+        map.insert(ip.to_string(), of_ip + 1);
+        Some(Self(ip.to_string()))
+    }
+}
+
+impl Drop for PendingSlot {
+    fn drop(&mut self) {
+        let mut map = pending_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = map.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.0);
+            }
         }
     }
 }
@@ -563,23 +596,17 @@ pub fn accept_async<F, E>(
     E: FnOnce(String) + Send + 'static,
 {
     let peer_ip = addr.ip().to_string();
-    if !try_acquire_pending() {
+    let Some(slot) = PendingSlot::acquire(&peer_ip) else {
         let _ = conn.shutdown(Shutdown::Both);
         drop(conn);
         note_fail(&peer_ip, on_fail);
         return;
-    }
+    };
 
     let _ = std::thread::Builder::new()
         .name(format!("auth-{channel}"))
         .spawn(move || {
-            struct Guard;
-            impl Drop for Guard {
-                fn drop(&mut self) {
-                    PENDING_COUNT.fetch_sub(1, Ordering::SeqCst);
-                }
-            }
-            let _guard = Guard;
+            let _slot = slot;
 
             match server_handshake(conn, channel) {
                 Some(secure) => on_ok(secure, addr),
@@ -760,6 +787,40 @@ mod tests {
         let mut reply = [0u8; 8];
         cli.read_exact(&mut reply).unwrap();
         assert_eq!(&reply, b"hola tel");
+    }
+
+    #[test]
+    fn test_handshake_deadline_is_total_not_per_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let drip = std::thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            // Un byte cada 100 ms: cada lectura llega a tiempo, el total no
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(100));
+                if client.write_all(&[0]).is_err() {
+                    break;
+                }
+            }
+        });
+        let (server, _) = listener.accept().unwrap();
+        let start = Instant::now();
+        let timeout = Duration::from_millis(400);
+        assert!(server_handshake_with_key(server, "ctl", &test_key_32(), timeout).is_none());
+        assert!(start.elapsed() < Duration::from_millis(1500));
+        drip.join().unwrap();
+    }
+
+    #[test]
+    fn test_pending_slots_are_limited_per_ip_and_released() {
+        let take = |ip: &str| (0..MAX_PENDING_PER_IP).map(|_| PendingSlot::acquire(ip).unwrap()).collect::<Vec<_>>();
+        let a = take("test-a");
+        assert!(PendingSlot::acquire("test-a").is_none());
+        let b = take("test-b");
+        assert!(PendingSlot::acquire("test-c").is_none()); // tope global
+        drop(a);
+        assert!(PendingSlot::acquire("test-c").is_some());
+        drop(b);
     }
 
     #[test]

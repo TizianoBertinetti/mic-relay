@@ -12,7 +12,7 @@ pub mod theme;
 pub mod widgets;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -93,6 +93,7 @@ pub struct UiState {
 
     // Diagnóstico de red y USB
     pub usb_status: RefCell<(String, String)>,
+    usb_busy: Cell<bool>,
     pub net_diag: RefCell<NetDiagnostic>,
     pub cam_idle_path_ctrl: TextController,
     pub ctl_zoom: Cell<f32>,
@@ -128,6 +129,7 @@ pub struct UiState {
     pub voice_filter: Signal<usize>,
     pub save_preset_open: Signal<bool>,
     pub confirm_new_key: Signal<bool>,
+    pub confirm_revoke: Signal<bool>,
     pub confirm_delete_preset: Signal<bool>,
     pub status_msg: Signal<String>,
 
@@ -412,6 +414,7 @@ impl UiState {
         {
             let mut s = self.settings.borrow_mut();
             s.pair_key = new_k;
+            s.paired_devices.clear(); // se vuelven a anotar cuando escaneen el QR nuevo
         }
         self.save_now();
         self.mic.drop_sessions();
@@ -419,6 +422,7 @@ impl UiState {
         self.speaker.drop_sessions();
         self.control.drop_sessions();
         self.confirm_new_key.set(false);
+        self.confirm_revoke.set(false);
         self.add_log("warn", "Clave de emparejamiento nueva: escaneá el QR otra vez en el teléfono");
         self.bump();
     }
@@ -532,18 +536,6 @@ impl UiState {
         self.show_message("ok", &format!("Preset de voz: {name}"));
     }
 
-    pub fn sync_blocked_ips(&self) {
-        let blocked: HashSet<String> = self
-            .settings
-            .borrow()
-            .paired_devices
-            .iter()
-            .filter(|d| !d.allowed && !d.ip.is_empty())
-            .map(|d| d.ip.clone())
-            .collect();
-        net_common::set_blocked_ips(blocked);
-    }
-
     pub fn record_paired_device(&self, ip: &str, name: &str) {
         let clean_ip = ip.split(':').next().unwrap_or(ip).trim();
         if clean_ip.is_empty() {
@@ -571,28 +563,29 @@ impl UiState {
             }
         }
         self.schedule_save();
-        self.sync_blocked_ips();
     }
 
-    pub fn toggle_device_allowed(&self, ip: &str) {
-        {
-            let mut s = self.settings.borrow_mut();
-            if let Some(dev) = s.paired_devices.iter_mut().find(|d| d.ip == ip) {
-                dev.allowed = !dev.allowed;
-            }
+    /// `adb` puede tardar segundos: corre fuera del hilo de la interfaz.
+    pub fn activate_usb_tunnel(self: &Rc<Self>) {
+        let Some(app) = self.app.borrow().clone() else {
+            return;
+        };
+        if self.usb_busy.replace(true) {
+            return;
         }
-        self.save_now();
-        self.sync_blocked_ips();
-        self.mic.drop_sessions();
-        self.video.drop_sessions();
-        self.speaker.drop_sessions();
-        self.control.drop_sessions();
+        let s = self.settings.borrow().clone();
+        *self.usb_status.borrow_mut() = ("idle".to_string(), "Abriendo el túnel USB…".to_string());
         self.bump();
+        let st = self.clone();
+        app.spawn_background(
+            move || net_common::setup_adb_usb(s.port, s.cam_port, s.speaker_port, s.control_port),
+            move |result| st.finish_usb_tunnel(result),
+        );
     }
 
-    pub fn activate_usb_tunnel(&self) {
-        let s = self.settings.borrow().clone();
-        match net_common::setup_adb_usb(s.port, s.cam_port, s.speaker_port, s.control_port) {
+    fn finish_usb_tunnel(&self, result: Result<String, String>) {
+        self.usb_busy.set(false);
+        match result {
             Ok(serial) => {
                 *self.usb_status.borrow_mut() = (
                     "ok".to_string(),
@@ -609,9 +602,16 @@ impl UiState {
         self.bump();
     }
 
-    pub fn refresh_net_diag(&self) {
-        *self.net_diag.borrow_mut() = net_common::diagnose_network();
-        self.bump();
+    /// El diagnóstico lanza PowerShell: también va en segundo plano.
+    pub fn refresh_net_diag(self: &Rc<Self>) {
+        let Some(app) = self.app.borrow().clone() else {
+            return;
+        };
+        let st = self.clone();
+        app.spawn_background(net_common::diagnose_network, move |diag| {
+            *st.net_diag.borrow_mut() = diag;
+            st.bump();
+        });
     }
 
     pub fn show_window(&self) {
@@ -738,11 +738,10 @@ impl UiState {
                 self.bump();
             }
             EngineEvent::ControlHello(data) => {
-                let device = data.get("device").and_then(|v| v.as_str()).map(str::to_string);
-                let peer = self.status.borrow().mic_peer.clone();
-                if let Some(name) = device {
+                if let Some(name) = data.get("name").and_then(|v| v.as_str()) {
+                    let peer = self.control.peer();
                     if !peer.is_empty() {
-                        self.record_paired_device(&peer, &name);
+                        self.record_paired_device(&peer, name);
                     }
                 }
                 page_control::on_hello(self, data);
@@ -1114,7 +1113,7 @@ pub fn run_gui(start_minimized: bool) {
         let _ = tx_hk.send(UiMsg::Hotkey(ev));
     });
     let cam_idle_path_str = initial_settings.cam_idle_image.clone();
-    let net_diag_init = net_common::diagnose_network();
+    let net_diag_init = net_common::NetDiagnostic::default();
 
     let state = Rc::new(UiState {
         settings: RefCell::new(initial_settings.clone()),
@@ -1131,6 +1130,7 @@ pub fn run_gui(start_minimized: bool) {
         start_minimized,
         applied_initial_hide: Cell::new(false),
         usb_status: RefCell::new(("idle".to_string(), String::new())),
+        usb_busy: Cell::new(false),
         net_diag: RefCell::new(net_diag_init),
         cam_idle_path_ctrl: TextController::new(&cam_idle_path_str),
         ptt_key_ctrl: SelectController::new(
@@ -1170,6 +1170,7 @@ pub fn run_gui(start_minimized: bool) {
         voice_filter: Signal::new(0),
         save_preset_open: Signal::new(false),
         confirm_new_key: Signal::new(false),
+        confirm_revoke: Signal::new(false),
         confirm_delete_preset: Signal::new(false),
         status_msg: Signal::new(String::new()),
         status: RefCell::new(ConnStatus::default()),
@@ -1225,8 +1226,13 @@ pub fn run_gui(start_minimized: bool) {
     state.refresh_devices();
     state.refresh_spk_sources();
     state.apply_voice();
-    state.sync_blocked_ips();
     state.apply_hotkeys_config();
+    if initial_settings.revoked_on_load {
+        state.add_log("warn", "Había teléfonos bloqueados: se generó una clave nueva. Volvé a escanear el QR.");
+    }
+    if !crate::settings::secret_protection_works() {
+        state.add_log("warn", "Windows no pudo cifrar la clave de emparejamiento: quedó guardada en claro.");
+    }
 
     let s = state.settings.borrow().clone();
     state.video.set_http(s.obs_link_enabled, s.obs_link_port);
@@ -1264,6 +1270,7 @@ pub fn run_gui(start_minimized: bool) {
     builder
         .on_started(move |app| {
             *state_start.app.borrow_mut() = Some(app.clone());
+            state_start.refresh_net_diag();
 
             if let Some(rx) = rx_cell.borrow_mut().take() {
                 let st_stream = state_start.clone();
@@ -1386,7 +1393,7 @@ fn build_root(st: &Rc<UiState>, viewport: Size) -> BoxedWidget {
             let pct = b.get("pct")?.as_i64()?;
             let chg = b.get("charging").and_then(|v| v.as_bool()).unwrap_or(false);
             let temp = b.get("temp_c").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let icon = if chg { "⚡" } else { "🔋" };
+            let icon = if chg { "Cargando" } else { "Batería" };
             let txt = if temp > 1.0 {
                 format!("{icon} {pct}% · {temp:.1} °C")
             } else {

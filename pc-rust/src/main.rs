@@ -7,8 +7,10 @@
 //! - `--list`: lista dispositivos de salida de audio y sale.
 //! - `--headless` (o `--port` / `--device`): receptor por consola (equivalente a `mic_receiver.py`).
 
+mod audio_recovery;
 mod auth;
 mod control;
+mod crash;
 mod discovery;
 mod hotkeys;
 mod mf_decoder;
@@ -120,6 +122,8 @@ fn run_headless(port: u16, device_hint: Option<String>, latency: u32, gain: f32)
 }
 
 fn main() {
+    crash::install(settings::config_dir().join("panic.log"));
+
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if args.iter().any(|a| a == "--help" || a == "-h") {

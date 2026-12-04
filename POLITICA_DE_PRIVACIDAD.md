@@ -10,7 +10,7 @@ cuentas, publicidad ni analíticas, y no manda nada a internet.
 | Dato | Para qué | Dónde queda |
 |---|---|---|
 | Audio del micrófono, video de la cámara y audio de la PC (parlante) | Es la función de la app | Viaja solo entre tu teléfono y tu PC, cifrado con AES-256-GCM. No se graba, salvo la grabación de prueba de 5 s de Efectos de voz, que queda en la memoria de la PC hasta cerrar la app. |
-| Clave de emparejamiento | Que solo tu teléfono pueda conectarse a tu PC | En la PC, cifrada con DPAPI en `%APPDATA%\MicRelay\config.json`. En el teléfono, cifrada con el Keystore de Android. Viaja solo en el QR. |
+| Clave de emparejamiento | Que solo tu teléfono pueda conectarse a tu PC | En la PC, cifrada con DPAPI en `%APPDATA%\MicRelay\config.json`. En el teléfono, cifrada con el Keystore de Android. Si el sistema no puede cifrarla, se guarda sin cifrar y la app lo avisa. Viaja solo en el QR. |
 | Nombre de la PC, puertos y huella de la clave | Que el teléfono encuentre la PC (descubrimiento) | Se anuncian por broadcast en tu red local cada 2 s mientras el descubrimiento está prendido. La huella no permite deducir la clave. |
 | Direcciones IP de tu red | Conectar y mostrar quién está conectado | En el registro de la PC, en memoria (no se guarda en disco). |
 | Ajustes (puertos, cámara, efectos, tema) | Recordar tus preferencias | En la PC y en el teléfono, en archivos privados de cada app. |
