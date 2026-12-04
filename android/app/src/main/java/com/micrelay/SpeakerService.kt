@@ -90,7 +90,7 @@ class SpeakerService : Service() {
     private fun enterForeground() {
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "Parlante", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CHANNEL_ID, getString(R.string.speaker), NotificationManager.IMPORTANCE_LOW)
         )
         val openApp = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
@@ -103,9 +103,9 @@ class SpeakerService : Service() {
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
             .setContentTitle("Mic Relay")
-            .setContentText("Reproduciendo el audio de la PC")
+            .setContentText(getString(R.string.notif_speaker))
             .setContentIntent(openApp)
-            .addAction(0, "Detener", stop)
+            .addAction(0, getString(R.string.stop), stop)
             .setOngoing(true)
             .build()
         val type = if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0

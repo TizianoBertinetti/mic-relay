@@ -1,5 +1,7 @@
 package com.micrelay
 
+import com.micrelay.R
+import androidx.compose.ui.res.stringResource
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -32,8 +34,8 @@ internal fun SettingsTab(
     with(form) {
         val context = LocalContext.current
 
-        Panel("Conexión con la PC") {
-            FormRow("IP de la PC") {
+        Panel(stringResource(R.string.settings_pc_title)) {
+            FormRow(stringResource(R.string.pc_ip)) {
                 MicField(
                     value = host,
                     onChange = { host = it.filter { ch -> ch.isDigit() || ch == '.' || ch == '-' || ch.isLetter() } },
@@ -53,54 +55,54 @@ internal fun SettingsTab(
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 KeyButton(
-                    text = "Escanear QR",
+                    text = stringResource(R.string.scan_qr),
                     style = KeyStyle.Primary,
                     enabled = !busy,
                     modifier = Modifier.weight(1f),
                     onClick = onScan,
                 )
                 KeyButton(
-                    text = "USB (127.0.0.1)",
+                    text = stringResource(R.string.usb_loopback),
                     style = KeyStyle.Ghost,
                     enabled = !busy,
                     modifier = Modifier.weight(1f),
                     onClick = { host = "127.0.0.1"; save() },
                 )
             }
-            if (busy) Note("Detené las transmisiones para cambiar de PC.")
+            if (busy) Note(stringResource(R.string.busy_pc_note))
         }
 
-        Panel("Puertos") {
+        Panel(stringResource(R.string.ports)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                FormRow("Micrófono", Modifier.weight(1f)) {
+                FormRow(stringResource(R.string.mic), Modifier.weight(1f)) {
                     MicField(micPort, { micPort = it.filter(Char::isDigit).take(5); save() }, enabled = !busy, keyboardType = KeyboardType.Number, mono = true)
                 }
-                FormRow("Cámara", Modifier.weight(1f)) {
+                FormRow(stringResource(R.string.camera), Modifier.weight(1f)) {
                     MicField(camPort, { camPort = it.filter(Char::isDigit).take(5); save() }, enabled = !busy, keyboardType = KeyboardType.Number, mono = true)
                 }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                FormRow("Parlante", Modifier.weight(1f)) {
+                FormRow(stringResource(R.string.speaker), Modifier.weight(1f)) {
                     MicField(spkPort, { spkPort = it.filter(Char::isDigit).take(5); save() }, enabled = !busy, keyboardType = KeyboardType.Number, mono = true)
                 }
-                FormRow("Control", Modifier.weight(1f)) {
+                FormRow(stringResource(R.string.control), Modifier.weight(1f)) {
                     MicField(ctlPort, { ctlPort = it.filter(Char::isDigit).take(5); save() }, enabled = !busy, keyboardType = KeyboardType.Number, mono = true)
                 }
             }
         }
 
-        Panel("Batería y apariencia") {
+        Panel(stringResource(R.string.battery_title)) {
             KeyButton(
-                text = if (darkTheme) "Cambiar a tema claro" else "Cambiar a tema oscuro",
+                text = if (darkTheme) stringResource(R.string.theme_to_light) else stringResource(R.string.theme_to_dark),
                 style = KeyStyle.Ghost,
                 onClick = onToggleTheme,
             )
             if (Auth.storedInClear(context)) {
-        Note("Este teléfono no pudo cifrar la clave de emparejamiento: quedó guardada sin cifrar.")
+        Note(stringResource(R.string.key_in_clear))
             }
-            Note("Para sesiones largas, permití la excepción de batería así Android no corta el audio ni la cámara en segundo plano.")
+            Note(stringResource(R.string.battery_note))
             KeyButton(
-                text = "Evitar cortes de batería en Android",
+                text = stringResource(R.string.battery_button),
                 style = KeyStyle.Ghost,
                 onClick = { requestIgnoreBatteryOptimizations(context) },
             )

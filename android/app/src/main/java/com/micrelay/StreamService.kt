@@ -113,7 +113,7 @@ class StreamService : Service() {
     private fun enterForeground() {
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "Transmisión del micrófono", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CHANNEL_ID, getString(R.string.channel_mic), NotificationManager.IMPORTANCE_LOW)
         )
         val openApp = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
@@ -126,9 +126,9 @@ class StreamService : Service() {
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("Mic Relay")
-            .setContentText("Transmitiendo el micrófono a la PC")
+            .setContentText(getString(R.string.notif_mic))
             .setContentIntent(openApp)
-            .addAction(0, "Detener", stop)
+            .addAction(0, getString(R.string.stop), stop)
             .setOngoing(true)
             .build()
         val type = if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0

@@ -373,7 +373,9 @@ pub struct JitterBuffer {
     pub max_ms: u32,
     pub adaptive: bool,
     pub target_ms: u32,
-    pub underruns: u64,
+    /// Veces que faltó audio; lo miran las pruebas del búfer.
+    #[cfg_attr(not(test), allow(dead_code))]
+    underruns: u64,
     buf: VecDeque<u8>,
     primed: bool,
     last_event: Instant,
@@ -399,6 +401,7 @@ impl JitterBuffer {
         n - (n % 2)
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.buf.len()
     }
@@ -412,6 +415,7 @@ impl JitterBuffer {
         }
     }
 
+    #[cfg(test)]
     pub fn push(&mut self, data: &[u8]) {
         self.buf.extend(data);
         self.trim_overflow();
@@ -424,6 +428,7 @@ impl JitterBuffer {
         self.trim_overflow();
     }
 
+    #[cfg(test)]
     pub fn pull(&mut self, nbytes: usize) -> Vec<u8> {
         let now = Instant::now();
         if !self.primed {
@@ -453,12 +458,6 @@ impl JitterBuffer {
             self.last_event = now;
         }
         self.buf.drain(..nbytes).collect()
-    }
-
-    pub fn pull_i16(&mut self, samples: usize) -> Vec<i16> {
-        let mut out = Vec::with_capacity(samples);
-        self.pull_into(samples, &mut out);
-        out
     }
 
     pub fn pull_into(&mut self, samples: usize, out: &mut Vec<i16>) {
@@ -566,7 +565,6 @@ impl OpusDecoder {
 pub trait PlaybackBackend: Send + Sync {
     fn push_pcm_bytes(&self, pcm_bytes: &[u8]);
     fn target_ms(&self) -> u32;
-    fn underruns(&self) -> u64;
     fn close(&self);
 }
 
@@ -883,10 +881,7 @@ impl PlaybackBackend for CpalPlayback {
         self.buf.lock().map(|b| b.target_ms).unwrap_or(0)
     }
 
-    fn underruns(&self) -> u64 {
-        self.buf.lock().map(|b| b.underruns).unwrap_or(0)
-    }
-
+    
     fn close(&self) {
         self.signal.close();
         if let Some(h) = self.holder.lock().unwrap().take() {
@@ -1108,16 +1103,6 @@ impl MicEngine {
             .unwrap()
             .as_ref()
             .map(|p| p.target_ms())
-            .unwrap_or(0)
-    }
-
-    pub fn underruns(&self) -> u64 {
-        self.inner
-            .playback
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|p| p.underruns())
             .unwrap_or(0)
     }
 
@@ -1652,7 +1637,7 @@ mod tests {
         assert!(cable_mme.is_cable());
         assert!(!speakers.is_cable());
         assert_eq!(find_cable(&devices), Some(cable_mme.clone()));
-        assert_eq!(find_cable(&[speakers.clone()]), None);
+        assert_eq!(find_cable(std::slice::from_ref(&speakers)), None);
         assert_eq!(resolve_device(&speakers.key(), &devices), Some(speakers.clone()));
         assert_eq!(
             resolve_device("Speakers (Realtek)|MME", &devices),
@@ -1728,10 +1713,7 @@ mod tests {
         fn target_ms(&self) -> u32 {
             40
         }
-        fn underruns(&self) -> u64 {
-            0
-        }
-        fn close(&self) {
+                fn close(&self) {
             self.closed.store(true, Ordering::SeqCst);
         }
     }

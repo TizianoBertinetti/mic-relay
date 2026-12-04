@@ -62,3 +62,7 @@ codegen-units = 1
 strip = true
 opt-level = 3
 panic = "abort"
+
+[lints.clippy]
+# Los bucles de píxeles y muestras ya trabajan con tamaños fijos; reescribirlos no cambia el resultado
+chunks_exact_to_as_chunks = "allow"
