@@ -4,6 +4,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -15,6 +16,10 @@ use crate::net_common::{Emit, EngineEvent, TcpChannelServer, AUTH_FAIL};
 
 pub const DEFAULT_CONTROL_PORT: u16 = 5009;
 pub const MAX_LINE: usize = 64 * 1024;
+/// Un teléfono que deja de leer corta la conexión pasado este tiempo.
+const SEND_TIMEOUT: Duration = Duration::from_secs(2);
+/// Órdenes que pueden esperar su turno: la interfaz encola y nunca escribe en el socket.
+const OUTBOX_SIZE: usize = 64;
 
 struct Inner {
     state: String,
@@ -22,6 +27,7 @@ struct Inner {
     hello: Value,
     phone_state: Value,
     conn: Option<Arc<SecureSocket>>,
+    outbox: Option<SyncSender<Vec<u8>>>,
     stop: Arc<AtomicBool>,
     emit: Emit,
 }
@@ -50,6 +56,7 @@ impl ControlServer {
                 hello: Value::Null,
                 phone_state: Value::Null,
                 conn: None,
+                outbox: None,
                 stop: Arc::new(AtomicBool::new(false)),
                 emit,
             })),
@@ -125,6 +132,7 @@ impl ControlServer {
         let prev_conn = {
             let mut inn = self.inner.lock().unwrap();
             inn.stop.store(true, Ordering::SeqCst);
+            inn.outbox = None;
             inn.conn.take()
         };
         if let Some(c) = prev_conn {
@@ -139,40 +147,35 @@ impl ControlServer {
     }
 
     pub fn drop_sessions(&self) {
-        let conn = self.inner.lock().unwrap().conn.take();
+        let conn = {
+            let mut inn = self.inner.lock().unwrap();
+            inn.outbox = None;
+            inn.conn.take()
+        };
         if let Some(c) = conn {
             c.shutdown();
         }
     }
 
+    /// Encola una orden para el teléfono; `false` si no hay conexión o dejó de leer.
     pub fn send(&self, message: &Value) -> bool {
-        let conn = {
-            let inn = self.inner.lock().unwrap();
-            inn.conn.clone()
-        };
-        let Some(conn) = conn else {
-            return false;
-        };
         let Ok(mut payload) = serde_json::to_vec(message) else {
             return false;
         };
         payload.push(b'\n');
-        if conn.send_all(&payload).is_err() {
+        let inn = self.inner.lock().unwrap();
+        let (Some(conn), Some(outbox)) = (&inn.conn, &inn.outbox) else {
+            return false;
+        };
+        if outbox.try_send(payload).is_err() {
             conn.shutdown();
-            let mut inn = self.inner.lock().unwrap();
-            if inn
-                .conn
-                .as_ref()
-                .is_some_and(|c| Arc::ptr_eq(c, &conn))
-            {
-                inn.conn = None;
-            }
             return false;
         }
         true
     }
 
     fn start_session(inner: &Arc<Mutex<Inner>>, conn: Arc<SecureSocket>, addr: SocketAddr) {
+        let _ = conn.set_write_timeout(Some(SEND_TIMEOUT));
         let stop_flag = {
             let mut inn = inner.lock().unwrap();
             if inn.stop.load(Ordering::SeqCst) {
@@ -183,6 +186,19 @@ impl ControlServer {
                 prev.shutdown();
             }
             inn.conn = Some(conn.clone());
+            let (outbox, queued) = mpsc::sync_channel::<Vec<u8>>(OUTBOX_SIZE);
+            inn.outbox = Some(outbox);
+            let writer = conn.clone();
+            let _ = thread::Builder::new()
+                .name("ctl-writer".to_string())
+                .spawn(move || {
+                    for payload in queued {
+                        if writer.send_all(&payload).is_err() {
+                            writer.shutdown();
+                            break;
+                        }
+                    }
+                });
             inn.stop.clone()
         };
 
@@ -238,6 +254,7 @@ impl ControlServer {
             .is_some_and(|c| Arc::ptr_eq(c, &conn));
         if was_active {
             inn.conn = None;
+            inn.outbox = None;
             inn.peer.clear();
             inn.hello = Value::Null;
             inn.phone_state = Value::Null;
@@ -320,6 +337,33 @@ mod tests {
             thread::sleep(Duration::from_millis(15));
         }
         false
+    }
+
+    #[test]
+    fn test_send_never_blocks_when_phone_stops_reading() {
+        let _guard = auth::test_global_key_guard();
+        let key_str = auth::new_key();
+        auth::set_key(&key_str);
+        let key = auth::decode_key(&key_str).unwrap();
+        let srv = ControlServer::new(Arc::new(|_| {}));
+        let port = srv.start(0).unwrap();
+        let raw = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _phone = auth::client_handshake(raw, "ctl", &key).unwrap();
+
+        let big = json!({"cmd": "x", "pad": "a".repeat(512 * 1024)});
+        assert!(wait_until(|| srv.send(&json!({"cmd": "get_state"}))));
+        let mut rejected = false;
+        for _ in 0..1000 {
+            let t0 = std::time::Instant::now();
+            let ok = srv.send(&big);
+            assert!(t0.elapsed() < Duration::from_millis(500));
+            if !ok {
+                rejected = true;
+                break;
+            }
+        }
+        assert!(rejected);
+        srv.stop();
     }
 
     #[test]

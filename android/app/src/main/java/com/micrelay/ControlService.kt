@@ -53,8 +53,7 @@ class ControlService : Service() {
         val state: StateFlow<StreamState> = _state
     }
 
-    @Volatile private var running = false
-    private var worker: Thread? = null
+    private val runner = SessionRunner("control")
     private var foregrounded = false
     private var host = ""
 
@@ -83,9 +82,9 @@ class ControlService : Service() {
         }
         stopLoop()
         host = h.trim()
-        running = true
         _state.value = StreamState(Phase.CONNECTING, "$host:$port")
-        worker = Thread({ connectLoop(host, port) }, "control").also { it.start() }
+        val target = host
+        runner.start { session -> connectLoop(session, target, port) }
         return START_NOT_STICKY
     }
 
@@ -95,9 +94,7 @@ class ControlService : Service() {
     }
 
     private fun stopLoop() {
-        running = false
-        worker?.join(2_000)
-        worker = null
+        runner.stop()
         _state.value = StreamState(Phase.IDLE)
     }
 
@@ -128,34 +125,36 @@ class ControlService : Service() {
 
     // ------------------------------------------------------------------ conexión
 
-    private fun connectLoop(host: String, port: Int) {
+    private fun publish(session: Session, state: StreamState) = session.ifActive { _state.value = state }
+
+    private fun connectLoop(session: Session, host: String, port: Int) {
         var backoffMs = 1_000L
-        while (running) {
+        while (session.active) {
             var connected = false
             try {
-                Socket().use { socket ->
+                session.using(Socket()) { socket ->
                     socket.tcpNoDelay = true
                     socket.keepAlive = true
                     socket.connect(InetSocketAddress(host, port), 4_000)
                     val link = Auth.handshake(socket, "ctl", Auth.key(this))
                     connected = true
-                    _state.value = StreamState(Phase.STREAMING, "$host:$port")
-                    session(socket, link)
+                    publish(session, StreamState(Phase.STREAMING, "$host:$port"))
+                    serve(session, socket, link)
                 }
             } catch (e: IOException) {
+                publish(session, StreamState(Phase.RETRYING, Errors.human(e)))
                 // Sin la clave del QR no tiene sentido reintentar: se para y la app pide escanearlo
                 if (e is Auth.NotPaired) {
-                    running = false
                     stopSelf()
+                    return
                 }
-                _state.value = StreamState(Phase.RETRYING, Errors.human(e))
             } catch (e: RuntimeException) {
                 // Un error del sistema de audio o del códec no debe cerrar la app: se reintenta
-                _state.value = StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName)
+                publish(session, StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName))
             }
             if (connected) backoffMs = 1_000L
             var waited = 0L
-            while (running && waited < backoffMs) {
+            while (session.active && waited < backoffMs) {
                 Thread.sleep(100)
                 waited += 100
             }
@@ -163,7 +162,7 @@ class ControlService : Service() {
         }
     }
 
-    private fun session(socket: Socket, link: SecureLink) {
+    private fun serve(session: Session, socket: Socket, link: SecureLink) {
         val out = link.output
         val lock = Any()
         fun send(json: JSONObject) {
@@ -177,8 +176,9 @@ class ControlService : Service() {
         val reader = Thread({
             try {
                 val input = BufferedReader(InputStreamReader(link.input))
-                while (running && alive.get()) {
+                while (session.active && alive.get()) {
                     val line = input.readLine() ?: break
+                    if (!session.active) break
                     val result = try {
                         handle(JSONObject(line))
                     } catch (e: JSONException) {
@@ -198,7 +198,7 @@ class ControlService : Service() {
 
         var last = ""
         var lastSent = 0L
-        while (running && alive.get()) {
+        while (session.active && alive.get()) {
             val json = stateJson()
             val text = json.toString()
             val now = System.currentTimeMillis()

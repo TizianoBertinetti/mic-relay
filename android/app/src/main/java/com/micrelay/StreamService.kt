@@ -17,10 +17,8 @@ import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaRecorder
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
-import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -72,13 +70,10 @@ class StreamService : Service() {
         val state: StateFlow<StreamState> = _state
     }
 
-    @Volatile private var running = false
+    private val runner = SessionRunner("mic-stream")
     private var foregrounded = false
     private var mode = MODE_PCM_TCP
     private var micKey = MicDevices.AUTO
-    private var worker: Thread? = null
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -141,47 +136,25 @@ class StreamService : Service() {
     }
 
     private fun startStreaming(host: String, port: Int) {
-        acquireLocks()
-        running = true
-        worker = Thread({ streamLoop(host, port) }, "mic-stream").also { it.start() }
+        var locks: SessionLocks? = null
+        runner.start(setup = { locks = it.track(SessionLocks(this, "stream")) }) { session ->
+            streamLoop(session, locks!!, host, port)
+        }
     }
 
     private fun stopStreaming() {
-        running = false
-        worker?.join(2_000)
-        worker = null
-        releaseLocks()
+        runner.stop()
         _state.value = StreamState(Phase.IDLE)
     }
 
-    private fun acquireLocks() {
-        val power = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "micrelay:stream").apply {
-            setReferenceCounted(false)
-            acquire(10 * 60 * 60 * 1000L) // tope de 10 h: si algo falla, no queda tomado para siempre
-        }
-        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-        else @Suppress("DEPRECATION") WifiManager.WIFI_MODE_FULL_HIGH_PERF
-        wifiLock = wifi.createWifiLock(mode, "micrelay:wifi").apply {
-            setReferenceCounted(false)
-            acquire()
-        }
-    }
-
-    private fun releaseLocks() {
-        wakeLock?.takeIf { it.isHeld }?.release()
-        wifiLock?.takeIf { it.isHeld }?.release()
-        wakeLock = null
-        wifiLock = null
-    }
+    private fun publish(session: Session, state: StreamState) = session.ifActive { _state.value = state }
 
     private fun opusAvailable(): Boolean = Build.VERSION.SDK_INT >= 29 &&
         MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
             info.isEncoder && info.supportedTypes.any { it.equals("audio/opus", ignoreCase = true) }
         }
 
-    private fun streamLoop(host: String, port: Int) {
+    private fun streamLoop(session: Session, locks: SessionLocks, host: String, port: Int) {
         var effective = mode
         var note = ""
         if (effective != MODE_PCM_TCP && !opusAvailable()) {
@@ -195,15 +168,15 @@ class StreamService : Service() {
         } + note
         val target = "$host:$port"
         var backoffMs = 1_000L
-        while (running) {
-            _state.value = StreamState(Phase.CONNECTING, target)
+        while (session.active) {
+            publish(session, StreamState(Phase.CONNECTING, target))
             var connected = false
             try {
                 val key = Auth.key(this)
                 if (effective == MODE_OPUS_UDP) {
                     // El UDP va con la clave de una sesión TCP del micrófono, que queda abierta mientras dura:
                     // si se corta, la PC deja de aceptar el audio y acá se reconecta.
-                    Socket().use { control ->
+                    session.using(Socket()) { control ->
                         control.keepAlive = true
                         control.connect(InetSocketAddress(host, port), 4_000)
                         val link = Auth.handshake(control, "mic", key)
@@ -218,12 +191,13 @@ class StreamService : Service() {
                             }
                             alive.set(false)
                         }, "mic-udp-watch").apply { isDaemon = true; start() }
-                        DatagramSocket().use { socket ->
+                        session.using(DatagramSocket()) { socket ->
                             socket.connect(InetSocketAddress(host, port))
                             connected = true
+                            locks.update(true)
                             var seq = 0
                             var counter = 0L
-                            capture("$target · $label", effective) { data, len ->
+                            capture(session, "$target · $label", effective) { data, len ->
                                 if (!alive.get()) throw IOException("La PC cerró la sesión")
                                 val packet = ByteArray(4 + len)
                                 packet[0] = 'M'.code.toByte()
@@ -240,17 +214,18 @@ class StreamService : Service() {
                         watcher.interrupt()
                     }
                 } else {
-                    Socket().use { socket ->
+                    session.using(Socket()) { socket ->
                         socket.tcpNoDelay = true
                         socket.keepAlive = true
                         socket.sendBufferSize = 32 * 1024 // acota la latencia si el WiFi se atasca
                         socket.connect(InetSocketAddress(host, port), 4_000)
                         val link = Auth.handshake(socket, "mic", key)
                         connected = true
+                        locks.update(true)
                         val out = link.output
                         out.write(header(if (effective == MODE_OPUS_TCP) 1 else 0))
                         out.flush()
-                        capture("$target · $label", effective) { data, len ->
+                        capture(session, "$target · $label", effective) { data, len ->
                             if (effective == MODE_OPUS_TCP) {
                                 out.write(byteArrayOf((len shr 8).toByte(), len.toByte()))
                             }
@@ -260,21 +235,25 @@ class StreamService : Service() {
                     }
                 }
             } catch (e: IOException) {
+                publish(session, StreamState(Phase.RETRYING, Errors.human(e)))
                 // Sin la clave del QR no tiene sentido reintentar: se para y la app pide escanearlo
                 if (e is Auth.NotPaired) {
-                    running = false
                     stopSelf()
+                    return
                 }
-                _state.value = StreamState(Phase.RETRYING, Errors.human(e))
             } catch (e: RuntimeException) {
                 // Un error del sistema de audio o del códec no debe cerrar la app: se reintenta
-                _state.value = StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName)
+                publish(session, StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName))
             }
-            if (connected) backoffMs = 1_000L
+            if (connected) {
+                backoffMs = 1_000L
+                locks.update(true) // el margen sin conexión cuenta desde ahora
+            }
             var waited = 0L
-            while (running && waited < backoffMs) {
+            while (session.active && waited < backoffMs) {
                 Thread.sleep(100)
                 waited += 100
+                locks.update(false)
             }
             backoffMs = minOf(backoffMs * 2, MAX_BACKOFF_MS)
         }
@@ -284,7 +263,7 @@ class StreamService : Service() {
         ByteBuffer.allocate(11).put("MIC2".toByteArray()).putInt(SAMPLE_RATE).put(1).put(16).put(codec.toByte()).array()
 
     /** Captura del micrófono en bloques de 20 ms; `send` recibe PCM crudo o, en modo Opus, un paquete Opus. */
-    private fun capture(label: String, mode: Int, send: (ByteArray, Int) -> Unit) {
+    private fun capture(session: Session, label: String, mode: Int, send: (ByteArray, Int) -> Unit) {
         // El permiso se puede revocar desde Ajustes con el servicio andando: se reintenta en vez de cerrar la app
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             throw IOException("Falta el permiso del micrófono")
@@ -313,9 +292,9 @@ class StreamService : Service() {
         val encoder = if (mode != MODE_PCM_TCP) OpusEncoder() else null
         try {
             record.startRecording()
-            _state.value = StreamState(Phase.STREAMING, label)
+            publish(session, StreamState(Phase.STREAMING, label))
             val buffer = ByteArray(frameBytes)
-            while (running) {
+            while (session.active) {
                 val read = record.read(buffer, 0, buffer.size)
                 if (read > 0) {
                     if (encoder != null) encoder.encode(buffer, read) { packet -> send(packet, packet.size) }

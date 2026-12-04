@@ -103,6 +103,11 @@ pub fn protect_secret(text: &str) -> String {
     }
 }
 
+/// `false` si DPAPI no está disponible y la clave quedaría guardada en claro.
+pub fn secret_protection_works() -> bool {
+    protect_secret("prueba").starts_with(DPAPI_PREFIX)
+}
+
 pub fn unprotect_secret(text: &str) -> String {
     let Some(rest) = text.strip_prefix(DPAPI_PREFIX) else {
         return text.to_string();
@@ -224,6 +229,9 @@ pub struct Settings {
     // emparejamiento y dispositivos
     pub pair_key: String,
     pub paired_devices: Vec<PairedDevice>,
+    /// Se cargó una configuración con teléfonos bloqueados por IP: hubo que descartar la clave.
+    #[serde(skip)]
+    pub revoked_on_load: bool,
     // atajos globales e indicador flotante
     pub hotkey_mute_enabled: bool,
     pub ptt_enabled: bool,
@@ -256,7 +264,7 @@ impl Default for Settings {
             cam_out_height: 720,
             cam_out_fps: 30,
             vcam_enabled: false,
-            obs_link_enabled: true,
+            obs_link_enabled: false,
             obs_link_port: 5007,
             cam_zoom_pct: 100,
             cam_pan_x: 0,
@@ -278,6 +286,7 @@ impl Default for Settings {
             control_port: 5009,
             pair_key: String::new(),
             paired_devices: Vec::new(),
+            revoked_on_load: false,
             hotkey_mute_enabled: true,
             ptt_enabled: false,
             ptt_key: "F8".to_string(),
@@ -394,6 +403,7 @@ impl Settings {
                 .get("paired_devices")
                 .and_then(|v| serde_json::from_value::<Vec<PairedDevice>>(v.clone()).ok())
                 .unwrap_or(def.paired_devices),
+            revoked_on_load: false,
             hotkey_mute_enabled: get_bool(obj, "hotkey_mute_enabled", def.hotkey_mute_enabled),
             ptt_enabled: get_bool(obj, "ptt_enabled", def.ptt_enabled),
             ptt_key: get_str(obj, "ptt_key", def.ptt_key),
@@ -420,6 +430,12 @@ impl Settings {
                 .unwrap_or(def.voice_custom),
         };
         s.pair_key = unprotect_secret(&s.pair_key);
+        // Antes "bloquear" era por IP y el teléfono conservaba la clave: revocar ahora es cambiarla
+        if s.paired_devices.iter().any(|d| !d.allowed) {
+            s.pair_key = String::new();
+            s.paired_devices.clear();
+            s.revoked_on_load = true;
+        }
         if s.theme != "light" && s.theme != "dark" {
             s.theme = "light".to_string();
         }
@@ -570,6 +586,20 @@ mod tests {
             fs::read_to_string(path.with_extension("json.corrupto")).unwrap(),
             "{no es json"
         );
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn test_blocked_phone_from_old_config_forces_new_key() {
+        let path = temp_config("blocked");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"pair_key":"vieja","paired_devices":[{"name":"x","ip":"192.168.0.9","last_seen":"","allowed":false}]}"#,
+        )
+        .unwrap();
+        let s = Settings::load_from(&path);
+        assert!(s.revoked_on_load && s.pair_key.is_empty() && s.paired_devices.is_empty());
         let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 

@@ -11,7 +11,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -36,6 +36,20 @@ pub const FLAG_CONFIG: u8 = 4;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_CAM_PORT: u16 = 5006;
 pub const DEFAULT_HTTP_PORT: u16 = 5007;
+const MAX_HTTP_CLIENTS: usize = 4;
+
+/// Solo se atiende a quien pide `127.0.0.1` o `localhost`: una web que apunte su dominio a esta PC
+/// (DNS rebinding) manda su propio nombre en `Host`.
+fn is_local_host(request: &str) -> bool {
+    let host = request.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("host").then(|| value.trim())
+    });
+    host.is_some_and(|h| {
+        let name = h.rsplit_once(':').map_or(h, |(name, _port)| name);
+        name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
+    })
+}
 
 #[cfg(windows)]
 pub fn vcam_available() -> (bool, String) {
@@ -527,7 +541,8 @@ fn crop_window(
 }
 
 fn fit_dims(sw: usize, sh: usize, angle_deg: i32, ow: usize, oh: usize) -> (i32, usize, usize) {
-    let angle = ((angle_deg % 360) + 360) % 360;
+    // La rotación llega del teléfono y de la configuración: se lleva a un cuarto de vuelta
+    let angle = angle_deg.rem_euclid(360) / 90 * 90;
     let turned = angle == 90 || angle == 270;
     let (dw, dh) = if turned { (sh, sw) } else { (sw, sh) };
     let scale = (ow as f32 / dw as f32).min(oh as f32 / dh as f32);
@@ -1597,18 +1612,32 @@ impl VideoEngine {
 
         let inner = self.inner.clone();
         let stop = self.http_stop.clone();
+        let clients = Arc::new(AtomicUsize::new(0));
         let handle = thread::Builder::new()
             .name("obs-http".to_string())
             .spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            if clients.load(Ordering::SeqCst) >= MAX_HTTP_CLIENTS {
+                                continue;
+                            }
+                            clients.fetch_add(1, Ordering::SeqCst);
                             let _ = stream.set_nonblocking(false);
+                            // Un cliente que deja de leer no puede ocupar su lugar para siempre
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                             let in_c = inner.clone();
                             let st_c = stop.clone();
-                            let _ = thread::Builder::new()
+                            let done = clients.clone();
+                            let spawned = thread::Builder::new()
                                 .name("obs-http-client".to_string())
-                                .spawn(move || Self::handle_http(stream, in_c, st_c));
+                                .spawn(move || {
+                                    Self::handle_http(stream, in_c, st_c);
+                                    done.fetch_sub(1, Ordering::SeqCst);
+                                });
+                            if spawned.is_err() {
+                                clients.fetch_sub(1, Ordering::SeqCst);
+                            }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(25));
@@ -1630,6 +1659,10 @@ impl VideoEngine {
             return;
         };
         let req = std::str::from_utf8(&req_buf[..n]).unwrap_or("");
+        if !is_local_host(req) {
+            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
         let path = req
             .lines()
             .next()
@@ -1740,6 +1773,29 @@ mod tests {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         eprintln!("4K->1080p YUV420 x30 frames in {elapsed_ms:.2} ms ({:.2} ms/frame)", elapsed_ms / 30.0);
         assert_eq!(canvas.len(), 1920 * 1080 * 3);
+    }
+
+    #[test]
+    fn test_only_local_host_header_is_served() {
+        let req = |host: &str| format!("GET /video HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        assert!(is_local_host(&req("127.0.0.1:5007")));
+        assert!(is_local_host(&req("localhost:5007")));
+        assert!(is_local_host(&req("LOCALHOST")));
+        assert!(!is_local_host(&req("evil.example:5007")));
+        assert!(!is_local_host(&req("127.0.0.1.evil.example")));
+        assert!(!is_local_host("GET / HTTP/1.1\r\n\r\n"));
+    }
+
+    #[test]
+    fn test_odd_rotation_does_not_panic() {
+        let yf = make_4k_yuv_frame(128, 128, 128);
+        let src = vec![0u8; 64 * 36 * 3];
+        let mut canvas = Vec::new();
+        for rot in [-45, 1, 45, 91, 359, 65_535] {
+            yuv420_to_canvas_into(&yf, rot, false, 100.0, 0.0, 0.0, 64, 36, &mut canvas);
+            transform_to_canvas_into(&src, 64, 36, rot, false, 100.0, 0.0, 0.0, 64, 36, &mut canvas);
+            assert_eq!(canvas.len(), 64 * 36 * 3);
+        }
     }
 
     #[test]

@@ -15,10 +15,8 @@ import android.hardware.camera2.CaptureRequest
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
-import android.os.PowerManager
 import android.util.Size
 import android.view.Surface
 import androidx.camera.camera2.interop.Camera2CameraControl
@@ -112,7 +110,7 @@ class VideoService : LifecycleService() {
     }
 
     /** Conexión viva: la usan el analizador/codificador para escribir paquetes. */
-    private class Sink(val socket: Socket, val out: OutputStream) {
+    private class Sink(val socket: Socket, val out: OutputStream, val codec: Int) {
         @Volatile var alive = true
         @Volatile var needKey = true
     }
@@ -121,12 +119,10 @@ class VideoService : LifecycleService() {
     private var foregrounded = false
     @Volatile private var sink: Sink? = null
     private val sendLock = Any()
-    private var worker: Thread? = null
+    private val runner = SessionRunner("cam-stream")
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private var cameraProvider: ProcessCameraProvider? = null
     private var boundCamera: Camera? = null
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
 
     // Ajustes de la sesión
     private var cameraId = ""
@@ -297,20 +293,21 @@ class VideoService : LifecycleService() {
     }
 
     private fun startStreaming(host: String, port: Int) {
-        acquireLocks()
         running = true
         resetStats()
         jpegQuality = JPEG_QUALITY_MAX
         _state.value = StreamState(Phase.CONNECTING, "$host:$port")
         bindCamera()
-        worker = Thread({ connectLoop(host, port) }, "cam-stream").also { it.start() }
+        var locks: SessionLocks? = null
+        runner.start(setup = { locks = it.track(SessionLocks(this, "cam")) }) { session ->
+            connectLoop(session, locks!!, host, port)
+        }
     }
 
     private fun stopStreaming() {
         running = false
-        sink?.let { it.alive = false; runCatching { it.socket.close() } }
-        worker?.join(2_000)
-        worker = null
+        runner.stop() // cierra el socket y suelta los locks sin esperar al hilo
+        sink?.alive = false
         sink = null
         ContextCompat.getMainExecutor(this).execute {
             boundCamera = null
@@ -318,7 +315,6 @@ class VideoService : LifecycleService() {
             cameraProvider = null
             stopEncoder()
         }
-        releaseLocks()
         _state.value = StreamState(Phase.IDLE)
     }
 
@@ -714,9 +710,15 @@ class VideoService : LifecycleService() {
         val s = sink ?: return -1
         synchronized(sendLock) {
             if (!s.alive) return -1
+            // El códec va en la cabecera de la conexión: si cambió (falló el codificador), hay que reconectar
+            if (VideoPackets.mustReconnect(s.codec, codec)) {
+                s.alive = false
+                runCatching { s.socket.close() }
+                return -1
+            }
             val isConfig = flags and FLAG_CONFIG != 0
             val isKey = flags and FLAG_KEY != 0
-            if (codec == CODEC_H264 && s.needKey && !isConfig && !isKey) return 0  // el decodificador necesita un cuadro clave primero
+            if (s.needKey && !isConfig && !isKey) return 0  // el decodificador necesita un cuadro clave primero
             if (isKey) s.needKey = false
             return writeLocked(s, data, flags)
         }
@@ -757,87 +759,72 @@ class VideoService : LifecycleService() {
         if (elapsed >= 1_000_000_000L) {
             val fps = (statFrames * 1e9 / elapsed).toInt()
             val mbps = statBytes * 8 / (elapsed / 1e3)
-            val name = if (codec == CODEC_H264) "H.264" else "JPEG"
-            _state.value = StreamState(Phase.STREAMING, "$target · ${outW}×${outH} · $fps fps · ${"%.1f".format(mbps)} Mbps · $name")
+            val name = VideoPackets.codecName(codec)
+            if (running) _state.value = StreamState(Phase.STREAMING, "$target · ${outW}×${outH} · $fps fps · ${"%.1f".format(mbps)} Mbps · $name")
             statFrames = 0
             statBytes = 0
             statStartNs = now
         }
     }
 
-    private fun connectLoop(host: String, port: Int) {
+    private fun publish(session: Session, state: StreamState) = session.ifActive { _state.value = state }
+
+    private fun connectLoop(session: Session, locks: SessionLocks, host: String, port: Int) {
         var backoffMs = 1_000L
-        while (running) {
-            _state.value = StreamState(Phase.CONNECTING, "$host:$port")
+        while (session.active) {
+            publish(session, StreamState(Phase.CONNECTING, "$host:$port"))
             var connected = false
-            var socket: Socket? = null
+            var own: Sink? = null
             try {
-                socket = Socket().apply {
-                    tcpNoDelay = true
-                    keepAlive = true
-                    sendBufferSize = 256 * 1024
-                    connect(InetSocketAddress(host, port), 4_000)
+                session.using(Socket()) { socket ->
+                    socket.tcpNoDelay = true
+                    socket.keepAlive = true
+                    socket.sendBufferSize = 256 * 1024
+                    socket.connect(InetSocketAddress(host, port), 4_000)
+                    val out = Auth.handshake(socket, "cam", Auth.key(this)).output
+                    val s = Sink(socket, out, codec)
+                    own = s
+                    if (s.codec == CODEC_JPEG) s.needKey = false
+                    synchronized(sendLock) {
+                        out.write("CAM2".toByteArray())
+                        out.write(s.codec)
+                        out.flush()
+                        configBytes?.let { writeLocked(s, it, FLAG_CONFIG) }
+                        session.ifActive { sink = s }
+                    }
+                    requestKeyFrame()
+                    connected = true
+                    locks.update(true)
+                    target = "$host:$port"
+                    resetStats()
+                    publish(session, StreamState(Phase.STREAMING, target))
+                    while (session.active && s.alive) {
+                        Thread.sleep(200)
+                        locks.update(true)
+                    }
+                    publish(session, StreamState(Phase.RETRYING, "Se perdió la conexión"))
                 }
-                val out = Auth.handshake(socket, "cam", Auth.key(this)).output
-                val s = Sink(socket, out)
-                if (codec == CODEC_JPEG) s.needKey = false
-                synchronized(sendLock) {
-                    out.write("CAM2".toByteArray())
-                    out.write(codec)
-                    out.flush()
-                    configBytes?.let { writeLocked(s, it, FLAG_CONFIG) }
-                    sink = s
-                }
-                requestKeyFrame()
-                connected = true
-                target = "$host:$port"
-                resetStats()
-                _state.value = StreamState(Phase.STREAMING, target)
-                while (running && s.alive) Thread.sleep(200)
-                if (running) _state.value = StreamState(Phase.RETRYING, "Se perdió la conexión")
             } catch (e: IOException) {
+                publish(session, StreamState(Phase.RETRYING, Errors.human(e)))
                 // Sin la clave del QR no tiene sentido reintentar: se para y la app pide escanearlo
                 if (e is Auth.NotPaired) {
-                    running = false
                     stopSelf()
+                    return
                 }
-                _state.value = StreamState(Phase.RETRYING, Errors.human(e))
             } catch (e: RuntimeException) {
                 // Un error del sistema no debe cerrar la app: se reintenta
-                _state.value = StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName)
+                publish(session, StreamState(Phase.RETRYING, e.message ?: e.javaClass.simpleName))
             } finally {
-                sink = null
-                runCatching { socket?.close() }
+                if (sink === own) sink = null // nunca la conexión de una sesión más nueva
             }
             if (connected) backoffMs = 1_000L
             var waited = 0L
-            while (running && waited < backoffMs) {
+            while (session.active && waited < backoffMs) {
                 Thread.sleep(100)
                 waited += 100
+                locks.update(false)
             }
             backoffMs = minOf(backoffMs * 2, MAX_BACKOFF_MS)
         }
-    }
-
-    private fun acquireLocks() {
-        val power = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "micrelay:cam").apply {
-            setReferenceCounted(false)
-            acquire(10 * 60 * 60 * 1000L) // tope de 10 h: si algo falla, no queda tomado para siempre
-        }
-        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-        else @Suppress("DEPRECATION") WifiManager.WIFI_MODE_FULL_HIGH_PERF
-        wifiLock = wifi.createWifiLock(mode, "micrelay:camwifi").apply {
-            setReferenceCounted(false)
-            acquire()
-        }
-    }
-
-    private fun releaseLocks() {
-        wakeLock?.takeIf { it.isHeld }?.release()
-        wifiLock?.takeIf { it.isHeld }?.release()
-        wakeLock = null
-        wifiLock = null
     }
 }

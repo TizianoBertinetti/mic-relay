@@ -19,6 +19,7 @@ use audiopus::{Channels as OpusChannels, SampleRate as OpusSampleRate};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 
+use crate::audio_recovery::{self, StreamEvent, StreamSignal};
 use crate::auth::{self, ReplayWindow, SecureSocket};
 use crate::net_common::{Emit, EngineEvent, TcpChannelServer, AUTH_FAIL, DEAD_PEER_TIMEOUT};
 use crate::voice_fx::VoiceChain;
@@ -32,6 +33,8 @@ pub const UDP_MAGIC: &[u8; 2] = b"MU";
 pub const DEFAULT_PORT: u16 = 5005;
 pub const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 pub const OPUS_RATE: u32 = 48_000;
+const REOPEN_PAUSE: Duration = Duration::from_secs(1);
+const VALID_RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
 
 // ---------------------------------------------------------------------------
 // Dispositivos
@@ -571,9 +574,7 @@ struct CpalPlayback {
     buf: Arc<Mutex<JitterBuffer>>,
     engine: Arc<MicEngineInner>,
     rate: u32,
-    stop: Arc<AtomicBool>,
-    cv: Arc<Condvar>,
-    mu: Arc<Mutex<bool>>,
+    signal: Arc<StreamSignal>,
     holder: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -605,34 +606,17 @@ impl CpalPlayback {
             300,
             engine.adaptive.load(Ordering::Relaxed),
         )));
-        let stop = Arc::new(AtomicBool::new(false));
-        let cv = Arc::new(Condvar::new());
-        let mu = Arc::new(Mutex::new(false));
+        let signal = Arc::new(StreamSignal::default());
 
         let (tx_ready, rx_ready) = std::sync::mpsc::channel::<Result<(), String>>();
         let buf_c = buf.clone();
         let eng_c = engine.clone();
-        let stop_c = stop.clone();
-        let cv_c = cv.clone();
-        let mu_c = mu.clone();
+        let signal_c = signal.clone();
 
         let holder = thread::Builder::new()
             .name(if is_monitor { "mic-monitor" } else { "mic-playback" }.to_string())
             .spawn(move || {
-                let res = Self::run_stream(
-                    cpal_dev,
-                    in_rate,
-                    buf_c,
-                    eng_c,
-                    stop_c,
-                    cv_c,
-                    mu_c,
-                    is_monitor,
-                    tx_ready,
-                );
-                if let Err(e) = res {
-                    let _ = e;
-                }
+                Self::run_stream(cpal_dev, in_rate, buf_c, eng_c, signal_c, is_monitor, tx_ready);
             })
             .map_err(|e| format!("thread spawn: {e}"))?;
 
@@ -652,32 +636,68 @@ impl CpalPlayback {
             buf,
             engine,
             rate: in_rate,
-            stop,
-            cv,
-            mu,
+            signal,
             holder: Mutex::new(Some(holder)),
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Dueño del stream: lo abre, y si el dispositivo se cae lo reabre hasta que vuelva o se cierre.
     fn run_stream(
         cpal_dev: cpal::Device,
         in_rate: u32,
         buf: Arc<Mutex<JitterBuffer>>,
         engine: Arc<MicEngineInner>,
-        stop: Arc<AtomicBool>,
-        cv: Arc<Condvar>,
-        mu: Arc<Mutex<bool>>,
+        signal: Arc<StreamSignal>,
         is_monitor: bool,
         tx_ready: std::sync::mpsc::Sender<Result<(), String>>,
-    ) -> Result<(), String> {
+    ) {
+        let name = cpal_dev.name().unwrap_or_default();
+        let first = match Self::build_stream(&cpal_dev, in_rate, &buf, &engine, &signal, is_monitor) {
+            Ok(stream) => stream,
+            Err(msg) => {
+                let _ = tx_ready.send(Err(msg));
+                return;
+            }
+        };
+        let _ = tx_ready.send(Ok(()));
+
+        let reopen = || {
+            let device = if is_monitor {
+                cpal::default_host().default_output_device()
+            } else {
+                find_cpal_output_device(&OutputDevice {
+                    index: 0,
+                    name: name.clone(),
+                    api: String::new(),
+                })
+            };
+            let device = device.ok_or_else(|| "dispositivo no disponible".to_string())?;
+            Self::build_stream(&device, in_rate, &buf, &engine, &signal, is_monitor)
+        };
+        audio_recovery::supervise(&signal, first, REOPEN_PAUSE, reopen, |event| match event {
+            StreamEvent::Lost(e) => engine.log("error", format!("Se perdió la salida de audio «{name}» ({e}); reintentando")),
+            StreamEvent::Recovered => engine.log("ok", "Salida de audio recuperada"),
+        });
+    }
+
+    fn build_stream(
+        cpal_dev: &cpal::Device,
+        in_rate: u32,
+        buf: &Arc<Mutex<JitterBuffer>>,
+        engine: &Arc<MicEngineInner>,
+        signal: &Arc<StreamSignal>,
+        is_monitor: bool,
+    ) -> Result<cpal::Stream, String> {
+        let buf = buf.clone();
+        let engine = engine.clone();
+        let on_error = || {
+            let signal = signal.clone();
+            move |e: cpal::StreamError| signal.fail(e.to_string())
+        };
+
         let default_cfg = match cpal_dev.default_output_config() {
             Ok(c) => c,
-            Err(e) => {
-                let msg = format!("Configuración de audio inválida: {e}");
-                let _ = tx_ready.send(Err(msg.clone()));
-                return Err(msg);
-            }
+            Err(e) => return Err(format!("Configuración de audio inválida: {e}")),
         };
 
         let out_rate = default_cfg.sample_rate().0;
@@ -764,7 +784,7 @@ impl CpalPlayback {
                         }
                     }
                 },
-                |_| {},
+                on_error(),
                 None,
             ),
             SampleFormat::I16 => cpal_dev.build_output_stream(
@@ -779,7 +799,7 @@ impl CpalPlayback {
                         }
                     }
                 },
-                |_| {},
+                on_error(),
                 None,
             ),
             SampleFormat::U16 => cpal_dev.build_output_stream(
@@ -794,36 +814,17 @@ impl CpalPlayback {
                         }
                     }
                 },
-                |_| {},
+                on_error(),
                 None,
             ),
-            _ => {
-                let msg = "Formato de muestra no soportado".to_string();
-                let _ = tx_ready.send(Err(msg.clone()));
-                return Err(msg);
-            }
+            _ => return Err("Formato de muestra no soportado".to_string()),
         };
 
-        let stream = match stream_res {
-            Ok(s) => s,
-            Err(e) => {
-                let msg = format!("Error al abrir stream de audio: {e}");
-                let _ = tx_ready.send(Err(msg.clone()));
-                return Err(msg);
-            }
-        };
-        if let Err(e) = stream.play() {
-            let msg = format!("Error al iniciar reproducción: {e}");
-            let _ = tx_ready.send(Err(msg.clone()));
-            return Err(msg);
-        }
-
-        let _ = tx_ready.send(Ok(()));
-
-        let guard = mu.lock().unwrap();
-        let _guard = cv.wait_while(guard, |closed| !*closed && !stop.load(Ordering::Relaxed));
-        drop(stream);
-        Ok(())
+        let stream = stream_res.map_err(|e| format!("Error al abrir stream de audio: {e}"))?;
+        stream
+            .play()
+            .map_err(|e| format!("Error al iniciar reproducción: {e}"))?;
+        Ok(stream)
     }
 }
 
@@ -887,11 +888,7 @@ impl PlaybackBackend for CpalPlayback {
     }
 
     fn close(&self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Ok(mut g) = self.mu.lock() {
-            *g = true;
-            self.cv.notify_all();
-        }
+        self.signal.close();
         if let Some(h) = self.holder.lock().unwrap().take() {
             let _ = h.join();
         }
@@ -1320,7 +1317,8 @@ impl MicEngine {
                 return Ok(());
             };
 
-            if channels != 1
+            if !VALID_RATES.contains(&rate)
+                || channels != 1
                 || bits != 16
                 || !matches!(codec, CODEC_PCM | CODEC_OPUS | CODEC_OPUS_UDP)
             {
@@ -1736,6 +1734,48 @@ mod tests {
         fn close(&self) {
             self.closed.store(true, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn test_invalid_rate_is_rejected_before_opening_audio() {
+        let _guard = auth::test_global_key_guard();
+        let key_str = auth::new_key();
+        auth::set_key(&key_str);
+        let key = auth::decode_key(&key_str).unwrap();
+
+        let opened = Arc::new(AtomicBool::new(false));
+        let opened_c = opened.clone();
+        let eng = MicEngine::with_factory(
+            noop_emit(),
+            Arc::new(move |_, _, _| {
+                opened_c.store(true, Ordering::SeqCst);
+                Err("no debería abrirse".to_string())
+            }),
+        );
+        let dev = OutputDevice {
+            index: 0,
+            name: "CABLE Input".to_string(),
+            api: "MME".to_string(),
+        };
+        let port = eng.start(0, Some(dev)).unwrap();
+
+        for rate in [0u32, 7_999, 192_001, u32::MAX] {
+            let sock = auth::client_handshake(
+                std::net::TcpStream::connect(("127.0.0.1", port)).unwrap(),
+                "mic",
+                &key,
+            )
+            .unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut hdr = MAGIC_V1.to_vec();
+            hdr.extend_from_slice(&rate.to_be_bytes());
+            hdr.extend_from_slice(&[1, 16]);
+            sock.send_all(&hdr).unwrap();
+            // La PC corta la conexión (cierre limpio o reset)
+            assert!(matches!(sock.recv(&mut [0u8; 1]), Ok(0) | Err(_)), "rate={rate}");
+        }
+        assert!(!opened.load(Ordering::SeqCst));
+        eng.stop();
     }
 
     #[test]
