@@ -79,6 +79,7 @@ impl ControlServer {
             .unwrap_or(Value::Null)
     }
 
+    #[cfg(test)]
     pub fn phone_state(&self) -> Value {
         self.inner
             .lock()

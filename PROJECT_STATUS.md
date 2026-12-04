@@ -24,8 +24,9 @@ Los arreglos de diciembre de 2026 se probaron a mano con un teléfono (3/12/2026
 
 - Capturas del README (`docs/screenshots/`).
 - Release de Android firmado con R8; instalador de PC.
-- Android: textos a recursos, claves de preferencias en un solo lugar, seguir a la PC emparejada por su huella
-  si cambia de IP.
-- PC: callbacks de audio sin mutex ni reservas (medir cortes antes), limpiar advertencias de Clippy, revisar a
-  fondo efectos de voz y atajos de teclado.
+- Android: los mensajes de estado y error de los servicios siguen en el código.
+- Android: seguir a la PC cuando cambia de IP solo funciona con la app abierta. Falta probarlo con un teléfono,
+  igual que los textos movidos a recursos.
+- PC: callbacks de audio sin mutex ni reservas (medir cortes antes), revisar a fondo efectos de voz y atajos de
+  teclado.
 - Protocolo: no hay secreto hacia adelante (requeriría un `MRA4`) ni clave por dispositivo.

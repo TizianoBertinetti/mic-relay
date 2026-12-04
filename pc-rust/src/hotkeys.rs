@@ -13,8 +13,6 @@ pub enum HotkeyEvent {
     PttCaptured(Option<String>),
 }
 
-pub const PTT_KEYS: [&str; 6] = ["F8", "F9", "F10", "F7", "V", "B"];
-
 #[derive(Default)]
 pub struct OverlayShared {
     pub visible: AtomicBool,
@@ -311,7 +309,7 @@ fn run_win32_loop(
                     } else {
                         0x003D_444C
                     };
-                    let pen = CreatePen(PS_SOLID as i32, 2, border_col);
+                    let pen = CreatePen(PS_SOLID, 2, border_col);
                     let old_pen = SelectObject(hdc, pen);
                     let old_br = SelectObject(hdc, CreateSolidBrush(0x001D_2022));
                     RoundRect(hdc, 0, 0, OV_W - 1, OV_H - 1, 6, 6);
@@ -328,7 +326,7 @@ fn run_win32_loop(
                         0x006A_727A // gris
                     };
                     let dot_br = CreateSolidBrush(dot_col);
-                    let dot_pen = CreatePen(PS_SOLID as i32, 1, dot_col);
+                    let dot_pen = CreatePen(PS_SOLID, 1, dot_col);
                     let ob = SelectObject(hdc, dot_br);
                     let op = SelectObject(hdc, dot_pen);
                     windows_sys::Win32::Graphics::Gdi::Ellipse(hdc, 12, 11, 24, 23);
@@ -383,7 +381,7 @@ fn run_win32_loop(
                     DeleteObject(font);
                     let _ = (MoveToEx, LineTo);
                 }
-                EndPaint(hwnd, &mut ps);
+                EndPaint(hwnd, &ps);
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),

@@ -48,10 +48,6 @@ pub fn broadcast_targets_from_ips(ips: &[String]) -> Vec<String> {
     out
 }
 
-pub fn broadcast_targets() -> Vec<String> {
-    broadcast_targets_from_ips(&local_ips())
-}
-
 struct StopSignal {
     stopped: Mutex<bool>,
     cv: Condvar,

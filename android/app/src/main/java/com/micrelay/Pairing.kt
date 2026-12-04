@@ -33,6 +33,19 @@ object Pairing {
     }
 
     /**
+     * Si la PC emparejada dejó de anunciarse en [currentHost] y aparece en otra IP, esa es la nueva; si no,
+     * null. El anuncio no está autenticado: quien lo imite no tiene la clave y el saludo lo rechaza.
+     * Con USB (127.0.0.1) o sin PC elegida no se cambia nada.
+     */
+    fun movedTo(currentHost: String, pairedId: String, found: List<FoundPc>): FoundPc? {
+        val host = currentHost.trim()
+        if (pairedId.isEmpty() || host.isEmpty() || host.startsWith("127.")) return null
+        val mine = found.filter { it.id == pairedId }
+        if (mine.any { it.host == host }) return null
+        return mine.firstOrNull { isPrivateIpv4(it.host) && !it.host.startsWith("127.") }
+    }
+
+    /**
      * Solo se aceptan PCs de la red local (IPv4 privadas o loopback): un enlace no puede
      * mandar el micrófono o la cámara a un servidor de Internet.
      */

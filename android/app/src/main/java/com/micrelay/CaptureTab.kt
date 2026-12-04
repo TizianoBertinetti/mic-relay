@@ -1,5 +1,7 @@
 package com.micrelay
 
+import com.micrelay.R
+import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import com.micrelay.ui.ChoiceList
@@ -21,11 +23,11 @@ internal fun CaptureTab(
         val micActive = micState.phase != Phase.IDLE
         val camActive = camState.phase != Phase.IDLE
 
-        Panel("Cámara", trailing = { StatusBadge(camState.phase, phaseLabel(camState.phase)) }) {
+        Panel(stringResource(R.string.camera), trailing = { StatusBadge(camState.phase, phaseLabel(camState.phase)) }) {
             if (camActive) {
-                Note("La cámara está transmitiendo. Detenela en Inicio para editar acá (o cambiala en vivo desde Control en la PC).")
+                Note(stringResource(R.string.camera_busy_note))
             }
-            FormRow("Cámara / Lente") {
+            FormRow(stringResource(R.string.camera_lens)) {
                 if (cameras.isNotEmpty()) {
                     ChoiceList(
                         cameras.map { it.id to it.label },
@@ -39,14 +41,14 @@ internal fun CaptureTab(
                     )
                 } else {
                     Segmented(
-                        listOf("back" to "Trasera", "front" to "Frontal"),
+                        listOf("back" to stringResource(R.string.lens_back), "front" to stringResource(R.string.lens_front)),
                         selected = if (front) "front" else "back",
                         onSelect = { front = it == "front"; save() },
                         enabled = !camActive,
                     )
                 }
             }
-            FormRow("Formato") {
+            FormRow(stringResource(R.string.aspect_label)) {
                 Segmented(
                     listOf("16:9" to "16:9", "4:3" to "4:3"),
                     selected = aspect,
@@ -54,7 +56,7 @@ internal fun CaptureTab(
                     enabled = !camActive,
                 )
             }
-            FormRow("Resolución") {
+            FormRow(stringResource(R.string.resolution)) {
                 OptionGrid(
                     sizes.map { s ->
                         val mp = (s.width.toDouble() * s.height.toDouble()) / 1_000_000.0
@@ -66,7 +68,7 @@ internal fun CaptureTab(
                     perRow = 2,
                 )
             }
-            FormRow("Cuadros por segundo") {
+            FormRow(stringResource(R.string.fps_label)) {
                 OptionGrid(
                     fpsOptions.map { it.toString() to "$it fps" },
                     selected = shownFps.toString(),
@@ -75,7 +77,7 @@ internal fun CaptureTab(
                     perRow = 3,
                 )
             }
-            FormRow("Códec de video") {
+            FormRow(stringResource(R.string.video_codec)) {
                 Segmented(
                     listOf("h264" to "H.264", "hevc" to "H.265", "jpeg" to "JPEG"),
                     selected = codec,
@@ -83,24 +85,24 @@ internal fun CaptureTab(
                     enabled = !camActive,
                 )
             }
-            Note("H.264 es el más compatible; H.265 usa ~35% menos WiFi; JPEG es respaldo.")
+            Note(stringResource(R.string.codec_note))
         }
 
-        Panel("Micrófono", trailing = { StatusBadge(micState.phase, phaseLabel(micState.phase)) }) {
+        Panel(stringResource(R.string.mic), trailing = { StatusBadge(micState.phase, phaseLabel(micState.phase)) }) {
             if (micActive) {
-                Note("Detené el micrófono en Inicio para cambiar la entrada o el modo.")
+                Note(stringResource(R.string.mic_busy_note))
             }
-            FormRow("Entrada de audio") {
+            FormRow(stringResource(R.string.audio_input)) {
                 ChoiceList(
-                    listOf(MicDevices.AUTO to "Automático") + mics.map { it.key to it.label },
+                    listOf(MicDevices.AUTO to stringResource(R.string.automatic)) + mics.map { it.key to it.label },
                     selected = shownMic,
                     onSelect = { micKey = it; save() },
                     enabled = !micActive,
                 )
             }
-            FormRow("Calidad y latencia") {
+            FormRow(stringResource(R.string.quality_latency)) {
                 OptionGrid(
-                    listOf("pcm" to "Máxima (PCM)", "opus" to "Liviano (Opus)", "udp" to "Mínima demora"),
+                    listOf("pcm" to stringResource(R.string.audio_pcm), "opus" to stringResource(R.string.audio_opus), "udp" to stringResource(R.string.audio_udp)),
                     selected = audioMode,
                     onSelect = { audioMode = it; save() },
                     enabled = !micActive,

@@ -59,7 +59,8 @@ micrófono y una cámara más, que Discord, OBS, Zoom, Meet o cualquier juego pu
 - El audio de la PC suena también en el teléfono (captura *loopback* de WASAPI).
 
 **Comodidad**
-- **Descubrimiento automático:** la PC se anuncia en la red y el teléfono la encuentra sin escribir la IP.
+- **Descubrimiento automático:** la PC se anuncia en la red y el teléfono la encuentra sin escribir la IP. Si la PC
+  emparejada cambia de IP, la app (abierta) la sigue sola.
 - **Emparejamiento por QR** (`micrelay://pair?...`), leído desde la app o con la cámara del sistema. El QR lleva una
   clave secreta: los cinco canales piden un reto HMAC con esa clave y la PC rechaza a cualquier otro teléfono
   (ver `pc-rust/src/auth.rs`); la PC también prueba que tiene la clave. Después todo viaja cifrado con AES-256-GCM (claves por sesión y por sentido). El UDP del micrófono usa la clave de una sesión TCP que queda abierta mientras dura el audio, con un contador que la PC no acepta dos veces.

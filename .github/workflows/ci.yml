@@ -27,8 +27,8 @@ jobs:
           workspaces: pc-rust -> target
       - name: Pruebas unitarias
         run: cargo test --locked
-      - name: Clippy (informativo hasta limpiar las advertencias que ya había)
-        run: cargo clippy --locked --all-targets
+      - name: Clippy sin advertencias
+        run: cargo clippy --locked --all-targets -- -D warnings
 
   android:
     name: Android (Kotlin)
