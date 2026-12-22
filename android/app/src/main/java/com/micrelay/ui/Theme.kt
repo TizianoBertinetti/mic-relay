@@ -11,7 +11,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.sp
 
-/** Paleta "washi / urushi" de DESIGN.md: los mismos valores que `pc-rust/src/ui/theme.rs`. */
+/** Paleta "washi / urushi": los mismos valores que `pc-rust/src/ui/theme.rs`. */
 data class MicColors(
     val paper: Color, val panel: Color, val panelHead: Color, val field: Color,
     val line: Color, val lineStrong: Color, val rule: Color,

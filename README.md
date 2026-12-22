@@ -118,7 +118,7 @@ Abrí un [issue](https://github.com/TizianoBertinetti/mic-relay/issues) con la v
 | Video y cámara virtual | Cualquier cámara o lente del teléfono, hasta 4K en 16:9 o 4:3, con codificación H.264 o H.265 por hardware (o JPEG). En la PC decodifica con los códecs de Windows (Media Foundation), con control remoto de enfoque, exposición, ISO, balance de blancos, anti-parpadeo, reducción de ruido, zoom, bitrate, rotación y espejo. Salida a OBS Virtual Camera y enlace MJPEG local (`127.0.0.1` / `localhost`, apagado por defecto). |
 | Parlante | El audio de la PC suena también en el teléfono mediante captura loopback de WASAPI. |
 | Descubrimiento y QR | La PC se anuncia en la red y el teléfono la encuentra sin escribir la IP (si cambia de IP, la app abierta la sigue sola). Emparejamiento por QR (`micrelay://pair?...`) con reto HMAC mutuo y cifrado AES-256-GCM en los cinco canales. |
-| Resiliencia e interfaz | Reconexión automática, servicio en primer plano, bandeja del sistema e inicio con Windows. Si el teléfono pasa 2 minutos sin encontrar la PC libera CPU y WiFi para cuidar la batería. Ambas apps comparten estilo propio inspirado en papel washi (tema claro y oscuro, contrato en [DESIGN.md](DESIGN.md)). |
+| Resiliencia e interfaz | Reconexión automática, servicio en primer plano, bandeja del sistema e inicio con Windows. Si el teléfono pasa 2 minutos sin encontrar la PC libera CPU y WiFi para cuidar la batería. Ambas apps comparten estilo propio inspirado en papel washi (tema claro y oscuro). |
 
 ## Arquitectura
 

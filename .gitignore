@@ -28,3 +28,16 @@ backups/
 
 # Paquetes de release (scripts/empaquetar.ps1)
 dist/
+
+# Documentación interna y reglas de agentes: quedan solo en la PC. La pública es el README.
+.agents/
+.claude/
+skills-lock.json
+AGENTS.md
+CLAUDE.md
+DESIGN.md
+HANDOFF.md
+PROJECT_STATUS.md
+/docs/*
+!/docs/screenshots/
+/docs/screenshots/README.md
