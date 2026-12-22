@@ -43,6 +43,7 @@ use crate::net_common::{self, EngineEvent, NetDiagnostic};
 use crate::settings::{PairedDevice, Settings};
 use crate::speaker::{self, SpeakerEngine};
 use crate::tray::{self, AppTray, SingleInstanceGuard, TrayCmd};
+use crate::update_check;
 use crate::ui::page_home::Row;
 use crate::ui::theme::{uplifto_theme, UpliftoTokens};
 use crate::video::VideoEngine;
@@ -138,6 +139,8 @@ pub struct UiState {
     pub spk_level: Signal<f32>,
     pub cam_frame_id: Signal<u64>,
     pub qr_visible: Signal<bool>,
+    /// QR de descarga de la app del celular (guía). No se muestra junto con el de emparejar.
+    pub app_qr: Cell<bool>,
     pub tone_busy: Signal<bool>,
     pub voice_filter: Signal<usize>,
     pub save_preset_open: Signal<bool>,
@@ -149,6 +152,8 @@ pub struct UiState {
     // Estado interno no-Send
     pub status: RefCell<ConnStatus>,
     pub phone_update: RefCell<phone_update::Progress>,
+    /// Versión publicada en GitHub, si es posterior a esta.
+    pub new_version: RefCell<Option<String>>,
     pub local_ips: RefCell<Vec<String>>,
     pub devices: RefCell<Vec<OutputDevice>>,
     pub spk_sources: RefCell<(Vec<String>, String)>,
@@ -493,6 +498,7 @@ impl UiState {
     pub fn show_qr(&self, visible: bool) {
         self.qr_visible.set(visible);
         if visible {
+            self.app_qr.set(false);
             self.qr_deadline
                 .set(Some(Instant::now() + Duration::from_secs(60)));
         } else {
@@ -507,6 +513,7 @@ impl UiState {
             let mut s = self.settings.borrow_mut();
             s.pair_key = new_k;
             s.paired_devices.clear(); // se vuelven a anotar cuando escaneen el QR nuevo
+            s.has_paired = false;
         }
         self.save_now();
         self.mic.drop_sessions();
@@ -656,8 +663,51 @@ impl UiState {
                     allowed: true,
                 });
             }
+            s.has_paired = true;
         }
         self.schedule_save();
+    }
+
+    pub fn forget_phones(&self) {
+        let result = self.settings.borrow_mut().forget_phones();
+        match result {
+            Ok(()) => {
+                // Ya quedó guardado todo; falta que el descubrimiento vea los mismos ajustes
+                self.save_deadline.set(None);
+                if let Ok(mut bs) = self.beacon_settings.lock() {
+                    *bs = self.settings.borrow().clone();
+                }
+                self.add_log("ok", "Se borraron los datos de los teléfonos conocidos");
+            }
+            Err(e) => {
+                self.add_log("error", &format!("No se pudieron borrar del disco los teléfonos: {e}"));
+                self.show_message("error", "No se pudo borrar la lista del disco");
+            }
+        }
+        self.bump();
+    }
+
+    /// Una consulta a GitHub en segundo plano; si no se puede, no se muestra nada.
+    pub fn check_updates(self: &Rc<Self>) {
+        let Some(app) = self.app.borrow().clone() else {
+            return;
+        };
+        if !self.settings.borrow().check_updates {
+            return;
+        }
+        let st = self.clone();
+        app.spawn_background(update_check::check, move |found| {
+            if let Some(version) = found {
+                st.add_log("ok", &format!("Hay una versión nueva de Mic Relay: {version}"));
+                *st.new_version.borrow_mut() = Some(version);
+                st.bump();
+            }
+        });
+    }
+
+    /// La versión nueva a mostrar, salvo que se hayan apagado los avisos.
+    pub fn update_notice(&self) -> Option<String> {
+        self.settings.borrow().check_updates.then(|| self.new_version.borrow().clone()).flatten()
     }
 
     /// `adb` puede tardar segundos: corre fuera del hilo de la interfaz.
@@ -1143,7 +1193,6 @@ pub fn run_gui(start_minimized: bool) {
         initial_settings.cam_temp,
         initial_settings.cam_sharpness,
     );
-    video.set_hw_decode(initial_settings.cam_hw_decode);
     video.set_out_height(initial_settings.cam_out_height);
     video.set_out_fps(initial_settings.cam_out_fps);
     if !initial_settings.cam_idle_image.is_empty() {
@@ -1255,7 +1304,7 @@ pub fn run_gui(start_minimized: bool) {
         ctl_iso: Cell::new(0),
         ptt_capturing: Cell::new(false),
         window_visible: Cell::new(!start_minimized),
-        view: Signal::new(if initial_settings.paired_devices.is_empty() {
+        view: Signal::new(if !initial_settings.has_paired {
             View::Guide
         } else {
             View::Main
@@ -1270,6 +1319,7 @@ pub fn run_gui(start_minimized: bool) {
         spk_level: Signal::new(0.0),
         cam_frame_id: Signal::new(0),
         qr_visible: Signal::new(false),
+        app_qr: Cell::new(false),
         tone_busy: Signal::new(false),
         voice_filter: Signal::new(0),
         save_preset_open: Signal::new(false),
@@ -1279,6 +1329,7 @@ pub fn run_gui(start_minimized: bool) {
         status_msg: Signal::new(String::new()),
         status: RefCell::new(ConnStatus::default()),
         phone_update: RefCell::new(phone_update::Progress::default()),
+        new_version: RefCell::new(None),
         local_ips: RefCell::new(net_common::local_ips()),
         devices: RefCell::new(Vec::new()),
         spk_sources: RefCell::new((Vec::new(), String::new())),
@@ -1378,6 +1429,7 @@ pub fn run_gui(start_minimized: bool) {
         .on_started(move |app| {
             *state_start.app.borrow_mut() = Some(app.clone());
             state_start.refresh_net_diag();
+            state_start.check_updates();
 
             if let Some(rx) = rx_cell.borrow_mut().take() {
                 let st_stream = state_start.clone();
@@ -1548,20 +1600,32 @@ fn build_top_bar(st: &Rc<UiState>, t: &UpliftoTokens, view: View, w: f32, pad: f
         .bold(true)
         .flex_shrink(0.0),
     ));
-    Box::new(
-        Flex::row()
-            .width(w)
-            .min_width(0.0)
-            .height(TOP_BAR_H)
-            .shrink(0.0)
-            .padding_xy(pad, 0.0)
-            .gap(12.0)
-            .align(Align::Center)
-            .justify(Justify::Between)
-            .background(t.paper)
-            .child(Box::new(left))
-            .child(phone_summary(st, t)),
-    )
+    let mut bar = Flex::row()
+        .width(w)
+        .min_width(0.0)
+        .height(TOP_BAR_H)
+        .shrink(0.0)
+        .padding_xy(pad, 0.0)
+        .gap(12.0)
+        .align(Align::Center)
+        .justify(Justify::Between)
+        .background(t.paper)
+        .child(Box::new(left));
+    if let Some(button) = update_button(st, t) {
+        bar = bar.child(button);
+    }
+    Box::new(bar.child(phone_summary(st, t)))
+}
+
+fn update_button(st: &Rc<UiState>, t: &UpliftoTokens) -> Option<BoxedWidget> {
+    let version = st.update_notice()?;
+    let st = st.clone();
+    Some(widgets::bar_button(
+        "↓",
+        &format!("Versión {version} disponible"),
+        move || st.open_url(update_check::RELEASES_URL),
+        t,
+    ))
 }
 
 /// Nombre, batería y temperatura que informa el teléfono conectado.

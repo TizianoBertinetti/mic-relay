@@ -195,21 +195,6 @@ pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
         t,
     );
 
-    let st_hw = st.clone();
-    let chk_hw = widgets::labeled_checkbox(
-        "Decodificar con la GPU (recomendado para 4K)",
-        s.cam_hw_decode,
-        true,
-        move |v| {
-            st_hw.settings.borrow_mut().cam_hw_decode = v;
-            st_hw.video.set_hw_decode(v);
-            st_hw.schedule_save();
-            st_hw.show_message("ok", "Se aplicará al reconectar la cámara");
-            st_hw.bump();
-        },
-        t,
-    );
-
     // --- Imagen ---
     let rot_idx = match s.cam_rotation {
         90 => 1,
@@ -700,7 +685,6 @@ pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
                 let r = phone::camera_rows(st, t);
                 stream.extend([r.aspect, r.codec, r.bitrate]);
             }
-            stream.push(chk_hw);
             out.push(widgets::section("Transmisión", vec![], stream, t));
             out.extend([webcam_panel, link_panel, idle_panel]);
         }

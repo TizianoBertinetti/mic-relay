@@ -552,28 +552,32 @@ fn pending_lock() -> &'static Mutex<HashMap<String, usize>> {
 }
 
 /// Cupo de handshake en curso; se libera al soltarlo.
-struct PendingSlot(String);
+struct PendingSlot(&'static Mutex<HashMap<String, usize>>, String);
 
 impl PendingSlot {
     fn acquire(ip: &str) -> Option<Self> {
-        let mut map = pending_lock().lock().unwrap_or_else(|e| e.into_inner());
+        Self::acquire_in(pending_lock(), ip)
+    }
+
+    fn acquire_in(pending: &'static Mutex<HashMap<String, usize>>, ip: &str) -> Option<Self> {
+        let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
         let total: usize = map.values().sum();
         let of_ip = map.get(ip).copied().unwrap_or(0);
         if total >= MAX_PENDING_HANDSHAKES || of_ip >= MAX_PENDING_PER_IP {
             return None;
         }
         map.insert(ip.to_string(), of_ip + 1);
-        Some(Self(ip.to_string()))
+        Some(Self(pending, ip.to_string()))
     }
 }
 
 impl Drop for PendingSlot {
     fn drop(&mut self) {
-        let mut map = pending_lock().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = map.get_mut(&self.0) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = map.get_mut(&self.1) {
             *n -= 1;
             if *n == 0 {
-                map.remove(&self.0);
+                map.remove(&self.1);
             }
         }
     }
@@ -807,13 +811,16 @@ mod tests {
 
     #[test]
     fn test_pending_slots_are_limited_per_ip_and_released() {
-        let take = |ip: &str| (0..MAX_PENDING_PER_IP).map(|_| PendingSlot::acquire(ip).unwrap()).collect::<Vec<_>>();
+        // Contador propio: el global lo usan a la vez los tests que hacen handshakes
+        static OWN: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+        let acquire = |ip: &str| PendingSlot::acquire_in(OWN.get_or_init(Default::default), ip);
+        let take = |ip: &str| (0..MAX_PENDING_PER_IP).map(|_| acquire(ip).unwrap()).collect::<Vec<_>>();
         let a = take("test-a");
-        assert!(PendingSlot::acquire("test-a").is_none());
+        assert!(acquire("test-a").is_none());
         let b = take("test-b");
-        assert!(PendingSlot::acquire("test-c").is_none()); // tope global
+        assert!(acquire("test-c").is_none()); // tope global
         drop(a);
-        assert!(PendingSlot::acquire("test-c").is_some());
+        assert!(acquire("test-c").is_some());
         drop(b);
     }
 

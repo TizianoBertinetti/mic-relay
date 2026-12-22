@@ -1,2 +1,5 @@
 [build]
-rustflags = ["-C", "target-cpu=x86-64-v3"]
+# v3 (AVX2): medido con v2, el ajuste de color tarda entre 5 y 6 veces más por cuadro (4K: 43 ms contra 9 ms, más
+# que los 33 ms de un cuadro a 30 fps), y convertir y enfocar, 30 a 90 % más. `src/cpu.rs` avisa si no alcanza.
+# crt-static: el .exe no necesita el redistribuible de Visual C++.
+rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "target-feature=+crt-static"]

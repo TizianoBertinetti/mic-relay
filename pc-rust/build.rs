@@ -7,7 +7,21 @@ fn main() {
         println!("cargo:rerun-if-changed=assets/icon.ico");
         let mut res = winres::WindowsResource::new();
         res.set_icon("assets/icon.ico");
-        let _ = res.compile();
+        // La versión del archivo y del producto salen de Cargo.toml
+        res.set("ProductName", "Mic Relay");
+        res.set("FileDescription", "Mic Relay");
+        res.set("CompanyName", "Tiziano Bertinetti");
+        res.set("LegalCopyright", "Copyright (c) 2026 Tiziano Bertinetti. MIT");
+        res.set("OriginalFilename", "mic_relay.exe");
+        if let Err(e) = res.compile() {
+            println!("cargo:warning=el .exe quedó sin ícono ni datos de versión: {e}");
+        }
+    }
+    // Las ediciones N de Windows no traen mfplat.dll: con carga diferida la app igual abre (ver
+    // `src/mf_decoder.rs`) y la cámara queda en JPEG
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:mfplat.dll");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     embed_phone_app();
 }
@@ -30,7 +44,12 @@ fn embed_phone_app() {
             .iter()
             .map(|p| outputs.join(p))
             .find(|p| p.exists()),
-    };
+    }
+    // Un `MICRELAY_APK` que no existe compila sin la app, aunque al lado haya metadatos de Gradle
+    .filter(|p| p.exists());
+    if let Some(path) = &apk {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let code = match apk.as_deref().and_then(|p| Some((p, version(p)?))) {
         Some((path, (code, name))) => {

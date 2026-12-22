@@ -334,7 +334,7 @@ fn summary(st: &UiState, row: Row) -> (&'static str, String) {
     if st.any_peer() {
         return ("ok", "Conectado, sin control desde la PC".to_string());
     }
-    if st.settings.borrow().paired_devices.is_empty() {
+    if !st.settings.borrow().has_paired {
         return ("warn", "Falta emparejarlo con el QR".to_string());
     }
     ("idle", "Sin conectar".to_string())

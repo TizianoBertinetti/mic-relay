@@ -195,6 +195,8 @@ pub struct Settings {
     pub muted: bool,
     pub theme: String,
     pub auto_listen: bool,
+    /// Preguntar a GitHub al abrir si hay una versión nueva.
+    pub check_updates: bool,
     pub close_to_tray: bool,
     pub windows_startup: bool,
     // cámara
@@ -216,7 +218,6 @@ pub struct Settings {
     pub cam_sharpness: i32,
     pub cam_grid: bool,
     pub cam_hide_preview: bool,
-    pub cam_hw_decode: bool,
     pub cam_ptz_presets: Vec<PtzPreset>,
     pub cam_idle_image: String,
     // teléfono como parlante
@@ -229,6 +230,8 @@ pub struct Settings {
     // emparejamiento y dispositivos
     pub pair_key: String,
     pub paired_devices: Vec<PairedDevice>,
+    /// Ya se emparejó un teléfono. No guarda datos suyos: sobrevive a «Borrar esta lista».
+    pub has_paired: bool,
     /// Se cargó una configuración con teléfonos bloqueados por IP: hubo que descartar la clave.
     #[serde(skip)]
     pub revoked_on_load: bool,
@@ -256,6 +259,7 @@ impl Default for Settings {
             muted: false,
             theme: "light".to_string(),
             auto_listen: true,
+            check_updates: true,
             close_to_tray: true,
             windows_startup: false,
             cam_port: crate::video::DEFAULT_CAM_PORT,
@@ -276,7 +280,6 @@ impl Default for Settings {
             cam_sharpness: 0,
             cam_grid: false,
             cam_hide_preview: false,
-            cam_hw_decode: true,
             cam_ptz_presets: default_ptz_presets(),
             cam_idle_image: String::new(),
             speaker_enabled: true,
@@ -286,6 +289,7 @@ impl Default for Settings {
             control_port: crate::control::DEFAULT_CONTROL_PORT,
             pair_key: String::new(),
             paired_devices: Vec::new(),
+            has_paired: false,
             revoked_on_load: false,
             hotkey_mute_enabled: true,
             ptt_enabled: false,
@@ -366,6 +370,7 @@ impl Settings {
             muted: get_bool(obj, "muted", def.muted),
             theme: get_str(obj, "theme", def.theme),
             auto_listen: get_bool(obj, "auto_listen", def.auto_listen),
+            check_updates: get_bool(obj, "check_updates", def.check_updates),
             close_to_tray: get_bool(obj, "close_to_tray", def.close_to_tray),
             windows_startup: get_bool(obj, "windows_startup", def.windows_startup),
             cam_port: get_port(obj, "cam_port", def.cam_port),
@@ -386,7 +391,6 @@ impl Settings {
             cam_sharpness: get_i32(obj, "cam_sharpness", def.cam_sharpness).clamp(0, 100),
             cam_grid: get_bool(obj, "cam_grid", def.cam_grid),
             cam_hide_preview: get_bool(obj, "cam_hide_preview", def.cam_hide_preview),
-            cam_hw_decode: get_bool(obj, "cam_hw_decode", def.cam_hw_decode),
             cam_ptz_presets: obj
                 .get("cam_ptz_presets")
                 .and_then(|v| serde_json::from_value::<Vec<PtzPreset>>(v.clone()).ok())
@@ -403,6 +407,7 @@ impl Settings {
                 .get("paired_devices")
                 .and_then(|v| serde_json::from_value::<Vec<PairedDevice>>(v.clone()).ok())
                 .unwrap_or(def.paired_devices),
+            has_paired: get_bool(obj, "has_paired", def.has_paired),
             revoked_on_load: false,
             hotkey_mute_enabled: get_bool(obj, "hotkey_mute_enabled", def.hotkey_mute_enabled),
             ptt_enabled: get_bool(obj, "ptt_enabled", def.ptt_enabled),
@@ -434,12 +439,26 @@ impl Settings {
         if s.paired_devices.iter().any(|d| !d.allowed) {
             s.pair_key = String::new();
             s.paired_devices.clear();
+            s.has_paired = false;
             s.revoked_on_load = true;
         }
+        // Configuraciones anteriores a la marca
+        s.has_paired |= !s.paired_devices.is_empty();
         if s.theme != "light" && s.theme != "dark" {
             s.theme = "light".to_string();
         }
         s
+    }
+
+    /// Borra nombre, IP y última conexión de los teléfonos y guarda. La clave no cambia: siguen
+    /// emparejados. Si no se pudo escribir, la lista queda como estaba, igual que en el disco.
+    pub fn forget_phones_to(&mut self, path: &Path) -> io::Result<()> {
+        let devices = std::mem::take(&mut self.paired_devices);
+        self.save_to(path).inspect_err(|_| self.paired_devices = devices)
+    }
+
+    pub fn forget_phones(&mut self) -> io::Result<()> {
+        self.forget_phones_to(&config_file())
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -573,6 +592,42 @@ mod tests {
 
         let loaded = Settings::load_from(&path);
         assert_eq!(loaded, s);
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn borrar_telefonos_los_saca_del_disco_y_conserva_la_clave() {
+        let path = temp_config("forget");
+        let mut s = Settings { pair_key: "q".repeat(43), has_paired: true, ..Settings::default() };
+        s.paired_devices.push(PairedDevice {
+            name: "Pixel".to_string(),
+            ip: "192.168.0.9".to_string(),
+            last_seen: "10:00:00".to_string(),
+            allowed: true,
+        });
+        s.save_to(&path).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("192.168.0.9"));
+        // Un archivo donde debería haber una carpeta: no se puede escribir y la lista no se vacía
+        assert!(s.forget_phones_to(&path.join("config.json")).is_err());
+        assert_eq!(s.paired_devices.len(), 1);
+        s.forget_phones_to(&path).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("192.168.0.9") && !raw.contains("Pixel"));
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.pair_key, s.pair_key);
+        assert!(loaded.has_paired && loaded.paired_devices.is_empty());
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn configuracion_anterior_con_telefonos_cuenta_como_emparejada() {
+        let path = temp_config("paired-mark");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"paired_devices":[{"name":"x","ip":"192.168.0.9","last_seen":"","allowed":true}]}"#)
+            .unwrap();
+        assert!(Settings::load_from(&path).has_paired);
+        fs::write(&path, "{}").unwrap();
+        assert!(!Settings::load_from(&path).has_paired);
         let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 

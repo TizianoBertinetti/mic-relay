@@ -10,6 +10,7 @@
 mod audio_recovery;
 mod auth;
 mod control;
+mod cpu;
 mod crash;
 mod discovery;
 mod hotkeys;
@@ -21,6 +22,7 @@ mod settings;
 mod speaker;
 mod tray;
 mod ui;
+mod update_check;
 mod video;
 mod voice_fx;
 
@@ -48,7 +50,7 @@ fn attach_parent_console() {}
 
 fn print_help() {
     println!(
-        "Mic Relay (Rust nativo)\n\n\
+        "Mic Relay {}\n\n\
          Uso:\n  \
            mic_relay.exe                  Abre la interfaz gráfica\n  \
            mic_relay.exe --minimized      Inicia minimizada en la bandeja del sistema\n  \
@@ -58,7 +60,8 @@ fn print_help() {
            --port <PUERTO>     Puerto TCP/UDP (default 5005)\n  \
            --device <TEXTO>    Índice o parte del nombre de la salida (default: CABLE Input)\n  \
            --latency <MS>      Búfer objetivo en ms (default 60)\n  \
-           --gain <FACTOR>     Ganancia del micrófono (default 1.0)"
+           --gain <FACTOR>     Ganancia del micrófono (default 1.0)",
+        env!("CARGO_PKG_VERSION")
     );
 }
 
@@ -123,6 +126,13 @@ fn run_headless(port: u16, device_hint: Option<String>, latency: u32, gain: f32)
 }
 
 fn main() {
+    // Primero, y con `main` mínimo: el resto del programa ya usa AVX2
+    cpu::require();
+    run();
+}
+
+#[inline(never)]
+fn run() {
     crash::install(settings::config_dir().join("panic.log"));
 
     let args: Vec<String> = std::env::args().skip(1).collect();

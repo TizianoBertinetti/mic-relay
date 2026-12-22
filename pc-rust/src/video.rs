@@ -18,8 +18,6 @@ use std::time::{Duration, Instant};
 
 use image::codecs::jpeg::JpegEncoder;
 use image::{ColorType, ImageFormat};
-use openh264::decoder::Decoder as H264Decoder;
-use openh264::formats::YUVSource;
 
 use crate::auth::SecureSocket;
 use crate::mf_decoder::{MfCodec, MfVideoDecoder};
@@ -758,7 +756,6 @@ struct Inner {
     sharpness: AtomicI32,
     paused: AtomicBool,
     frozen: AtomicBool,
-    hw_decode: AtomicBool,
     idle_image_path: Mutex<String>,
     out_size: Mutex<(u32, u32)>,
     out_fps: AtomicU32,
@@ -965,7 +962,6 @@ impl VideoEngine {
                 sharpness: AtomicI32::new(0),
                 paused: AtomicBool::new(false),
                 frozen: AtomicBool::new(false),
-                hw_decode: AtomicBool::new(true),
                 idle_image_path: Mutex::new(String::new()),
                 out_size: Mutex::new((1280, 720)),
                 out_fps: AtomicU32::new(30),
@@ -1063,10 +1059,6 @@ impl VideoEngine {
 
     pub fn is_frozen(&self) -> bool {
         self.inner.frozen.load(Ordering::Relaxed)
-    }
-
-    pub fn set_hw_decode(&self, enabled: bool) {
-        self.inner.hw_decode.store(enabled, Ordering::Relaxed);
     }
 
     pub fn save_snapshot(&self) -> Result<std::path::PathBuf, String> {
@@ -1349,41 +1341,24 @@ impl VideoEngine {
         codec: u8,
         slot: &Arc<LatestSlot>,
     ) -> Result<(), String> {
-        enum NalDecoder {
-            Mf(MfVideoDecoder),
-            OpenH264(H264Decoder),
-        }
-
-        let mut nal_dec: Option<NalDecoder> = match codec {
+        // Solo los decodificadores de Windows: no se distribuye ningún códec de video propio
+        let mut nal_dec: Option<MfVideoDecoder> = match codec {
             CODEC_H264 => {
-                if inner.hw_decode.load(Ordering::Relaxed) {
-                    match MfVideoDecoder::new(MfCodec::H264) {
-                        Ok(mf) => {
-                            *inner.codec_name.lock().unwrap() = "H.264 · GPU/MF".to_string();
-                            inner.log("ok", "Decodificador H.264 acelerado (Media Foundation) activo");
-                            Some(NalDecoder::Mf(mf))
-                        }
-                        Err(e) => {
-                            inner.log(
-                                "warn",
-                                format!("Media Foundation no disponible ({e}), usando OpenH264 (CPU)"),
-                            );
-                            Some(NalDecoder::OpenH264(
-                                H264Decoder::new().map_err(|err| format!("H264 init: {err:?}"))?,
-                            ))
-                        }
-                    }
-                } else {
-                    Some(NalDecoder::OpenH264(
-                        H264Decoder::new().map_err(|err| format!("H264 init: {err:?}"))?,
-                    ))
-                }
+                let mf = MfVideoDecoder::new(MfCodec::H264).map_err(|e| {
+                    format!(
+                        "falta el decodificador H.264 de Windows ({e}). En Windows N instalá el \
+                         «Media Feature Pack», o elegí JPEG en el teléfono"
+                    )
+                })?;
+                *inner.codec_name.lock().unwrap() = "H.264 · Windows".to_string();
+                inner.log("ok", "Decodificador H.264 de Windows (Media Foundation) activo");
+                Some(mf)
             }
             CODEC_HEVC => {
                 let mf = MfVideoDecoder::new(MfCodec::Hevc)?;
-                *inner.codec_name.lock().unwrap() = "H.265 · GPU/MF".to_string();
+                *inner.codec_name.lock().unwrap() = "H.265 · Windows".to_string();
                 inner.log("ok", "Decodificador H.265 (HEVC Media Foundation) activo");
-                Some(NalDecoder::Mf(mf))
+                Some(mf)
             }
             _ => None,
         };
@@ -1436,46 +1411,19 @@ impl VideoEngine {
                     &h264_payload
                 };
 
-                match dec {
-                    NalDecoder::Mf(mf) => {
-                        let mut yf = slot.take_reusable_yuv();
-                        yf.rotation = rotation;
-                        match mf.decode(pkt_slice, &mut yf) {
-                            Ok(true) if yf.width > 0 && yf.height > 0 => {
-                                slot.put(RawSlotItem::Yuv(yf));
-                            }
-                            Ok(_) => {
-                                slot.recycle_yuv(yf);
-                            }
-                            Err(_) => {
-                                slot.recycle_yuv(yf);
-                                have_key = false;
-                            }
-                        }
+                let mut yf = slot.take_reusable_yuv();
+                yf.rotation = rotation;
+                match dec.decode(pkt_slice, &mut yf) {
+                    Ok(true) if yf.width > 0 && yf.height > 0 => {
+                        slot.put(RawSlotItem::Yuv(yf));
                     }
-                    NalDecoder::OpenH264(oh) => match oh.decode(pkt_slice) {
-                        Ok(Some(yuv)) => {
-                            let (w, h) = yuv.dimensions();
-                            let (y_stride, uv_stride, _) = yuv.strides();
-                            let mut yf = slot.take_reusable_yuv();
-                            yf.width = w;
-                            yf.height = h;
-                            yf.y_stride = y_stride;
-                            yf.uv_stride = uv_stride;
-                            yf.rotation = rotation;
-                            yf.y.clear();
-                            yf.y.extend_from_slice(yuv.y());
-                            yf.u.clear();
-                            yf.u.extend_from_slice(yuv.u());
-                            yf.v.clear();
-                            yf.v.extend_from_slice(yuv.v());
-                            slot.put(RawSlotItem::Yuv(yf));
-                        }
-                        Ok(None) => {}
-                        Err(_) => {
-                            have_key = false;
-                        }
-                    },
+                    Ok(_) => {
+                        slot.recycle_yuv(yf);
+                    }
+                    Err(_) => {
+                        slot.recycle_yuv(yf);
+                        have_key = false;
+                    }
                 }
             } else {
                 let mut payload = vec![0u8; length];

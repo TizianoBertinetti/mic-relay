@@ -366,40 +366,55 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, more: bool) -> Vec<BoxedWidget
             ));
         }
 
-        let st_ask = st.clone();
+        let st_forget = st.clone();
         diag_children.push(Box::new(Flex::row().child(Box::new(Button::styled(
             ButtonVariant::Secondary,
             ButtonSize::Sm,
-            "Revocar teléfonos",
+            "Borrar esta lista",
             ButtonState::Normal,
-            move || st_ask.confirm_revoke.update(|v| *v = !*v),
+            move || st_forget.forget_phones(),
         )))));
-        if st.confirm_revoke.get() {
-            let st_yes = st.clone();
-            let st_no = st.clone();
-            diag_children.push(widgets::note_text(
-                "Revocar genera una clave nueva: todos los teléfonos tienen que volver a escanear el QR.",
-                t,
-            ));
-            diag_children.push(Box::new(
-                Flex::row()
-                    .gap(8.0)
-                    .child(Box::new(Button::styled(
-                        ButtonVariant::Destructive,
-                        ButtonSize::Sm,
-                        "Sí, revocar",
-                        ButtonState::Normal,
-                        move || st_yes.generate_new_key(),
-                    )))
-                    .child(Box::new(Button::styled(
-                        ButtonVariant::Secondary,
-                        ButtonSize::Sm,
-                        "Cancelar",
-                        ButtonState::Normal,
-                        move || st_no.confirm_revoke.set(false),
-                    ))),
-            ));
-        }
+        diag_children.push(widgets::note_text(
+            "Borrar la lista quita nombre, IP y última conexión guardados en esta PC; los teléfonos siguen \
+             emparejados y se vuelven a anotar al conectarse.",
+            t,
+        ));
+    }
+
+    // Aunque la lista esté vacía: los teléfonos siguen teniendo la clave
+    let st_ask = st.clone();
+    diag_children.push(Box::new(Flex::row().child(Box::new(Button::styled(
+        ButtonVariant::Secondary,
+        ButtonSize::Sm,
+        "Revocar teléfonos",
+        ButtonState::Normal,
+        move || st_ask.confirm_revoke.update(|v| *v = !*v),
+    )))));
+    if st.confirm_revoke.get() {
+        let st_yes = st.clone();
+        let st_no = st.clone();
+        diag_children.push(widgets::note_text(
+            "Revocar genera una clave nueva: todos los teléfonos tienen que volver a escanear el QR.",
+            t,
+        ));
+        diag_children.push(Box::new(
+            Flex::row()
+                .gap(8.0)
+                .child(Box::new(Button::styled(
+                    ButtonVariant::Destructive,
+                    ButtonSize::Sm,
+                    "Sí, revocar",
+                    ButtonState::Normal,
+                    move || st_yes.generate_new_key(),
+                )))
+                .child(Box::new(Button::styled(
+                    ButtonVariant::Secondary,
+                    ButtonSize::Sm,
+                    "Cancelar",
+                    ButtonState::Normal,
+                    move || st_no.confirm_revoke.set(false),
+                ))),
+        ));
     }
 
     let panel_diag = widgets::section(

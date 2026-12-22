@@ -77,6 +77,22 @@ pub fn basic(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
         t,
     );
 
+    let st_upd = st.clone();
+    let chk_updates = widgets::labeled_checkbox(
+        "Avisar si hay una versión nueva (consulta GitHub al abrir)",
+        s.check_updates,
+        true,
+        move |v| {
+            st_upd.settings.borrow_mut().check_updates = v;
+            st_upd.schedule_save();
+            if v {
+                st_upd.check_updates();
+            }
+            st_upd.bump();
+        },
+        t,
+    );
+
     let viewing = st.stage.get() == Stage::Log;
     let st_log = st.clone();
     let btn_log = Button::styled(
@@ -92,6 +108,8 @@ pub fn basic(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
         chk_auto,
         chk_tray,
         widgets::note_text("El cambio de la bandeja se aplica al reiniciar Mic Relay.", t),
+        chk_updates,
+        widgets::note_text(concat!("Mic Relay ", env!("CARGO_PKG_VERSION")), t),
         Box::new(Flex::row().child(Box::new(btn_log))),
     ]
 }

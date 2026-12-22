@@ -1,8 +1,10 @@
-//! Decodificador de video H.264 / H.265 (HEVC) acelerado vía Windows Media Foundation.
+//! Decodificador de video H.264 / H.265 (HEVC) vía Windows Media Foundation.
 //!
 //! Usa el MFT nativo de Windows (`CLSID_CMSH264DecoderMFT` para H.264 y `MFTEnumEx` para HEVC)
-//! con salida NV12 convertida directamente a `YuvFrame` (I420). Si falla la inicialización en
-//! cualquier sistema, el llamador cae automáticamente al decodificador por software `openh264`.
+//! con salida NV12 convertida directamente a `YuvFrame` (I420). Es el único decodificador
+//! de H.264 / H.265 de la app: no se distribuye ningún códec propio (patentes). Si Windows no lo
+//! tiene (ediciones N sin Media Feature Pack), la cámara solo funciona en JPEG.
+//! `mfplat.dll` se enlaza con carga diferida (`build.rs`): no llamar a nada suyo antes de `new`.
 
 #[cfg(windows)]
 mod imp {
@@ -17,8 +19,8 @@ mod imp {
         MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
         MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO,
         MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION,
-        MFSTARTUP_LITE,
+        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+        MF_MT_SUBTYPE, MF_VERSION, MFSTARTUP_LITE,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER,
@@ -26,6 +28,14 @@ mod imp {
     };
 
     use crate::video::YuvFrame;
+
+    /// Sin la DLL, la primera llamada con carga diferida cerraría la app: se comprueba antes.
+    fn load_mfplat() -> Result<(), String> {
+        use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+        unsafe { LoadLibraryExW(windows::core::w!("mfplat.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+            .map(drop)
+            .map_err(|e| format!("mfplat.dll: {e}"))
+    }
 
     // CLSID_CMSH264DecoderMFT = {62CE7E72-4C71-4D20-B15D-452831A87D9D}
     const CLSID_MS_H264_DECODER: GUID = GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
@@ -42,6 +52,8 @@ mod imp {
         mft: IMFTransform,
         width: usize,
         height: usize,
+        /// Área visible: el cuadro decodificado viene rellenado a múltiplos de 16 (1080 -> 1088).
+        visible: (usize, usize),
         stride: usize,
         pts_100ns: i64,
         out_buf_size: u32,
@@ -50,6 +62,7 @@ mod imp {
 
     impl MfVideoDecoder {
         pub fn new(codec: MfCodec) -> Result<Self, String> {
+            load_mfplat()?;
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 MFStartup(MF_VERSION, MFSTARTUP_LITE)
@@ -90,6 +103,7 @@ mod imp {
                     mft,
                     width: 0,
                     height: 0,
+                    visible: (0, 0),
                     stride: 0,
                     pts_100ns: 0,
                     out_buf_size: 0,
@@ -166,6 +180,16 @@ mod imp {
                     self.stride = (s as i32).unsigned_abs() as usize;
                 } else {
                     self.stride = self.width;
+                }
+                // MFVideoArea: dos MFOffset (4 bytes cada uno) y después ancho y alto en i32
+                let mut area = [0u8; 16];
+                self.visible = (self.width, self.height);
+                if cur.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None).is_ok() {
+                    let side = |at: usize| usize::try_from(i32::from_le_bytes([area[at], area[at + 1], area[at + 2], area[at + 3]])).unwrap_or(0);
+                    let (w, h) = (side(8), side(12));
+                    if (1..=self.width).contains(&w) && (1..=self.height).contains(&h) {
+                        self.visible = (w, h);
+                    }
                 }
             }
 
@@ -270,13 +294,13 @@ mod imp {
                 .map_err(|e| format!("Lock out: {e}"))?;
             let data = std::slice::from_raw_parts(src_ptr, cur_len as usize);
 
-            let w = self.width;
-            let h = self.height;
-            let stride = self.stride.max(w);
+            let (w, h) = self.visible;
+            let stride = self.stride.max(self.width);
             let uv_w = w / 2;
             let uv_h = h / 2;
 
-            if w > 0 && h > 0 && data.len() >= stride * (h + uv_h) {
+            // El plano UV empieza después del alto decodificado, no del visible
+            if w > 0 && h > 0 && data.len() >= stride * (self.height + self.height / 2) {
                 out.width = w;
                 out.height = h;
                 out.y_stride = w;
@@ -291,7 +315,7 @@ mod imp {
                     out.y[d_off..d_off + w].copy_from_slice(&data[s_off..s_off + w]);
                 }
 
-                let uv_base = stride * h;
+                let uv_base = stride * self.height;
                 for row in 0..uv_h {
                     let s_row = &data[uv_base + row * stride..uv_base + row * stride + uv_w * 2];
                     let u_dst = &mut out.u[row * uv_w..row * uv_w + uv_w];
@@ -337,5 +361,44 @@ impl MfVideoDecoder {
     }
     pub fn decode(&mut self, _nal: &[u8], _out: &mut crate::video::YuvFrame) -> Result<bool, String> {
         Ok(false)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::video::YuvFrame;
+
+    /// Separa un flujo Annex B en cuadros por el delimitador de acceso (NAL 9).
+    fn access_units(stream: &[u8]) -> Vec<&[u8]> {
+        let mut starts: Vec<usize> = stream
+            .windows(5)
+            .enumerate()
+            .filter(|(_, w)| w[..4] == [0, 0, 0, 1] && w[4] & 0x1F == 9)
+            .map(|(i, _)| i)
+            .collect();
+        starts.push(stream.len());
+        starts.windows(2).map(|p| &stream[p[0]..p[1]]).collect()
+    }
+
+    /// Sin decodificador propio de respaldo, H.264 depende de este camino. 320x180 no es múltiplo
+    /// de 16: también comprueba que no se cuelen las filas de relleno.
+    #[test]
+    fn decodifica_h264_con_media_foundation() {
+        let stream = include_bytes!("../testdata/rojo_320x180.h264");
+        let mut dec = MfVideoDecoder::new(MfCodec::H264).expect("sin decodificador H.264 de Windows");
+        let mut frame = YuvFrame::default();
+        let mut frames = 0;
+        for unit in access_units(stream) {
+            if dec.decode(unit, &mut frame).expect("no decodificó") && frame.width > 0 {
+                frames += 1;
+            }
+        }
+        assert!(frames > 0, "no salió ningún cuadro");
+        assert_eq!((frame.width, frame.height), (320, 180));
+        let mid = 90 * frame.y_stride + 160;
+        let uv_mid = 45 * frame.uv_stride + 80;
+        assert!((70..=95).contains(&frame.y[mid]), "Y={}", frame.y[mid]);
+        assert!(frame.u[uv_mid] < 110 && frame.v[uv_mid] > 220, "U={} V={}", frame.u[uv_mid], frame.v[uv_mid]);
     }
 }

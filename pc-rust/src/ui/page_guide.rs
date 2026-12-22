@@ -1,4 +1,4 @@
-//! Guía de primer uso: emparejar el teléfono, ver qué falta en Windows y elegir los dispositivos.
+//! Guía de primer uso: instalar la app del celular, emparejar el teléfono, ver qué falta en Windows y elegir los dispositivos.
 
 use std::rc::Rc;
 
@@ -10,6 +10,7 @@ use creamui::widgets::{Button, ButtonSize, ButtonState, ButtonVariant};
 use crate::mic;
 use crate::ui::theme::UpliftoTokens;
 use crate::ui::{page_phone, phone_update, widgets, UiState, View, OBS_URL, VBCABLE_URL};
+use crate::update_check::RELEASES_URL;
 use crate::video;
 
 fn text(txt: &str, t: &UpliftoTokens) -> BoxedWidget {
@@ -55,6 +56,53 @@ fn requirement(
     })
 }
 
+/// Cómo conseguir la app sin compilar: descarga desde el teléfono o instalación por USB.
+fn phone_app_steps(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
+    let show = st.app_qr.get();
+    let (st_qr, st_open) = (st.clone(), st.clone());
+    let mut steps = vec![
+        text(
+            "Escaneá este código con la cámara del celular, descargá el archivo MicRelay-….apk y abrilo. \
+             Android te va a pedir permitir apps de origen desconocido para tu navegador.",
+            t,
+        ),
+        Box::new(
+            Flex::row()
+                .gap(8.0)
+                .child(Box::new(Button::styled(
+                    ButtonVariant::Secondary,
+                    ButtonSize::Md,
+                    if show { "Ocultar QR" } else { "QR de descarga" },
+                    ButtonState::Normal,
+                    move || {
+                        st_qr.show_qr(false);
+                        st_qr.app_qr.set(!show);
+                        st_qr.bump();
+                    },
+                )))
+                .child(Box::new(Button::styled(
+                    ButtonVariant::Tertiary,
+                    ButtonSize::Sm,
+                    "Abrir la página en la PC",
+                    ButtonState::Normal,
+                    move || st_open.open_url(RELEASES_URL),
+                ))),
+        ) as BoxedWidget,
+    ];
+    if show {
+        steps.push(widgets::qr_canvas(RELEASES_URL, 210.0));
+    }
+    if let Some(usb) = phone_update::section(st, t) {
+        steps.push(widgets::note_text(
+            "También se puede por cable: activá la depuración USB en el celular. Hace falta adb \
+             (Android Platform Tools) en la PC.",
+            t,
+        ));
+        steps.push(usb);
+    }
+    steps
+}
+
 pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget {
     let qr_vis = st.qr_visible.get();
     let st_qr = st.clone();
@@ -80,13 +128,11 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         t,
     ));
 
-    pair.extend(phone_update::section(st, t));
-
     let st_ref = st.clone();
     let st_vb = st.clone();
     let st_obs = st.clone();
     let windows = widgets::panel(
-        "2. Lo que necesita Windows",
+        "3. Lo que necesita Windows",
         vec![Box::new(Button::styled(
             ButtonVariant::Tertiary,
             ButtonSize::Sm,
@@ -117,7 +163,7 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         Box::new(RawText::new(txt, t.ink, 13.0).bold(true).flex_shrink(0.0))
     };
     let choose = widgets::panel(
-        "3. Elegilos en tus programas",
+        "4. Elegilos en tus programas",
         vec![],
         vec![
             text("En Discord, Meet o tus juegos:", t),
@@ -139,7 +185,10 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
             .min_width(0.0)
             .gap(14.0)
             .child(widgets::columns(
-                vec![widgets::panel("1. Emparejá el teléfono", vec![], pair, t)],
+                vec![
+                    widgets::panel("1. Instalá la app en el celular", vec![], phone_app_steps(st, t), t),
+                    widgets::panel("2. Emparejá el teléfono", vec![], pair, t),
+                ],
                 1.0,
                 vec![windows, choose],
                 1.0,
