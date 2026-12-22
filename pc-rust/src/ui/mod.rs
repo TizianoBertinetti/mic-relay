@@ -1,13 +1,17 @@
 //! Interfaz gráfica principal de Mic Relay sobre `sammwyy/creamui` con estética Uplifto.
 
-pub mod page_audio;
+pub mod device;
 pub mod page_camera;
-pub mod page_conn;
-pub mod page_control;
+pub mod page_guide;
+pub mod page_home;
 pub mod page_log;
+pub mod page_mic;
+pub mod page_phone;
 pub mod page_settings;
 pub mod page_speaker;
 pub mod page_voice;
+pub mod phone;
+pub mod phone_update;
 pub mod theme;
 pub mod widgets;
 
@@ -39,24 +43,29 @@ use crate::net_common::{self, EngineEvent, NetDiagnostic};
 use crate::settings::{PairedDevice, Settings};
 use crate::speaker::{self, SpeakerEngine};
 use crate::tray::{self, AppTray, SingleInstanceGuard, TrayCmd};
+use crate::ui::page_home::Row;
 use crate::ui::theme::{uplifto_theme, UpliftoTokens};
-use crate::video::{self, VideoEngine};
+use crate::video::VideoEngine;
 use crate::voice_fx::{self, Voice};
 
 pub const VBCABLE_URL: &str = "https://vb-audio.com/Cable/";
 pub const OBS_URL: &str = "https://obsproject.com/download";
 pub const MAX_LOG_LINES: usize = 500;
 
-pub const SECTIONS: [(&str, &str, &str, &str); 8] = [
-    ("link", "00", "Conexión", "Recibí el micrófono y la cámara del celular en la PC."),
-    ("audio", "01", "Audio", "Salida de audio, latencia y prueba del cable virtual."),
-    ("voice", "02", "Voz", "Efectos del micrófono: ecualizador, reducción de ruido, compresor y preajustes."),
-    ("camera", "03", "Cámara", "Vista previa y salidas de la cámara del celular: webcam virtual y OBS."),
-    ("speaker", "04", "Parlante", "Usá el teléfono como parlante de la PC: el audio de la PC suena también en el celular."),
-    ("control", "05", "Control", "Manejá la cámara, el micrófono y el parlante del teléfono desde la PC."),
-    ("log", "06", "Registro", "Lo que va pasando con las conexiones."),
-    ("settings", "07", "Ajustes", "Apariencia, puertos e inicio de la aplicación."),
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Main,
+    /// Guía de primer uso.
+    Guide,
+}
+
+/// Qué ocupa el lugar grande de la pantalla principal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Camera,
+    Voice,
+    Log,
+}
 
 pub enum UiMsg {
     Engine(EngineEvent),
@@ -117,8 +126,12 @@ pub struct UiState {
     pub window_visible: Cell<bool>,
 
     // Señales reactivas de CreamUI
-    pub active_section: Signal<usize>,
-    pub conn_tab: Signal<usize>,
+    pub view: Signal<View>,
+    pub stage: Signal<Stage>,
+    pub open_row: Signal<Option<Row>>,
+    /// «Más ajustes» de la fila abierta.
+    pub more_open: Signal<bool>,
+    pub cam_tab: Signal<usize>,
     pub theme_mode: Signal<String>,
     pub rev: Signal<u64>,
     pub mic_level: Signal<f32>,
@@ -135,6 +148,7 @@ pub struct UiState {
 
     // Estado interno no-Send
     pub status: RefCell<ConnStatus>,
+    pub phone_update: RefCell<phone_update::Progress>,
     pub local_ips: RefCell<Vec<String>>,
     pub devices: RefCell<Vec<OutputDevice>>,
     pub spk_sources: RefCell<(Vec<String>, String)>,
@@ -172,6 +186,8 @@ pub struct UiState {
     pub log_scroll: ScrollController,
     pub device_select: SelectController,
     pub spk_select: SelectController,
+    pub voice_select: SelectController,
+    pub stage_scroll: ScrollController,
     pub voice_search: TextController,
     pub voice_save_name: TextController,
     pub latency_ctrl: TextController,
@@ -192,6 +208,32 @@ pub struct UiState {
 impl UiState {
     pub fn bump(&self) {
         self.rev.update(|v| *v = v.wrapping_add(1));
+    }
+
+    pub fn go(&self, view: View) {
+        self.preview_id.set(0);
+        self.view.set(view);
+        self.page_scroll.set(0.0);
+    }
+
+    pub fn show_stage(&self, stage: Stage) {
+        self.preview_id.set(0);
+        self.stage.set(stage);
+        self.stage_scroll.set(0.0);
+        // En ventanas angostas el visor está arriba de las filas
+        self.page_scroll.set(0.0);
+    }
+
+    pub fn toggle_row(&self, row: Row) {
+        let next = (self.open_row.peek() != Some(row)).then_some(row);
+        self.open_row.set(next);
+        self.more_open.set(false);
+    }
+
+    /// `true` si llega o sale señal por algún canal, aunque el control no esté conectado.
+    pub fn any_peer(&self) -> bool {
+        let c = self.status.borrow();
+        !(c.mic_peer.is_empty() && c.cam_peer.is_empty() && c.spk_peer.is_empty())
     }
 
     pub fn tokens(&self) -> UpliftoTokens {
@@ -293,73 +335,124 @@ impl UiState {
     }
 
     pub fn start_receiver(&self) {
-        let s = self.settings.borrow().clone();
-        {
-            let mut st = self.status.borrow_mut();
-            st.mic_error.clear();
-            st.cam_error.clear();
-            st.spk_error.clear();
-        }
-
-        let devices = self.devices.borrow().clone();
-        let dev = mic::resolve_device(&s.device, &devices);
-        let mut mic_err = String::new();
-        let mut cam_err = String::new();
-
-        if let Some(d) = dev {
-            if let Err(e) = self.mic.start(s.port, Some(d)) {
-                mic_err = net_common::port_busy_error("micrófono", s.port, &e);
-                self.add_log("error", &format!("Micrófono: no se pudo abrir el puerto {} ({e})", s.port));
-            }
-        } else {
-            mic_err = if s.device.is_empty() {
-                "No encontré CABLE Input (VB-Cable).".to_string()
-            } else {
-                "La salida de audio elegida no está disponible.".to_string()
-            };
-            self.add_log("error", &mic_err);
-        }
-
-        if let Err(e) = self.video.start(s.cam_port) {
-            cam_err = net_common::port_busy_error("cámara", s.cam_port, &e);
-            self.add_log("error", &format!("Cámara: no se pudo abrir el puerto {} ({e})", s.cam_port));
-        }
-
-        if s.speaker_enabled {
+        let mic_ok = self.start_mic_engine();
+        let cam_ok = self.start_camera_engine();
+        if self.settings.borrow().speaker_enabled {
             self.start_speaker();
         }
-
-        {
-            let mut st = self.status.borrow_mut();
-            st.mic_error = mic_err.clone();
-            st.cam_error = cam_err.clone();
-        }
-
-        if !mic_err.is_empty() && !cam_err.is_empty() {
-            self.show_message("error", "No se pudo iniciar el receptor");
-        } else if !mic_err.is_empty() {
+        if !mic_ok && !cam_ok {
+            self.show_message("error", "No se pudo empezar a recibir");
+        } else if !mic_ok {
             self.show_message("warn", "El micrófono no se pudo iniciar; la cámara sí");
         }
         self.refresh_tray();
         self.bump();
     }
 
-    pub fn start_speaker(&self) {
+    /// Abre la recepción del micrófono. Si falla, deja el motivo en `status` y devuelve `false`.
+    pub fn start_mic_engine(&self) -> bool {
+        let (key, port) = {
+            let s = self.settings.borrow();
+            (s.device.clone(), s.port)
+        };
+        let dev = mic::resolve_device(&key, &self.devices.borrow());
+        let err = match dev {
+            Some(d) => match self.mic.start(port, Some(d)) {
+                Ok(_) => String::new(),
+                Err(e) => {
+                    self.add_log("error", &format!("Micrófono: no se pudo abrir el puerto {port} ({e})"));
+                    net_common::port_busy_error("micrófono", port, &e)
+                }
+            },
+            None => {
+                let msg = if key.is_empty() {
+                    "No encontré CABLE Input (VB-Cable)."
+                } else {
+                    "La salida de audio elegida no está disponible."
+                };
+                self.add_log("error", msg);
+                msg.to_string()
+            }
+        };
+        let ok = err.is_empty();
+        self.status.borrow_mut().mic_error = err;
+        ok
+    }
+
+    pub fn start_camera_engine(&self) -> bool {
+        let port = self.settings.borrow().cam_port;
+        let err = match self.video.start(port) {
+            Ok(_) => String::new(),
+            Err(e) => {
+                self.add_log("error", &format!("Cámara: no se pudo abrir el puerto {port} ({e})"));
+                net_common::port_busy_error("cámara", port, &e)
+            }
+        };
+        let ok = err.is_empty();
+        self.status.borrow_mut().cam_error = err;
+        ok
+    }
+
+    pub fn start_speaker(&self) -> bool {
         let port = self.settings.borrow().speaker_port;
-        if let Err(e) = self.speaker.start(port) {
-            let msg = net_common::port_busy_error("parlante", port, &e);
-            self.status.borrow_mut().spk_error = msg;
-            self.add_log("error", &format!("Parlante: no se pudo abrir el puerto {port} ({e})"));
+        let err = match self.speaker.start(port) {
+            Ok(_) => String::new(),
+            Err(e) => {
+                self.add_log("error", &format!("Parlante: no se pudo abrir el puerto {port} ({e})"));
+                net_common::port_busy_error("parlante", port, &e)
+            }
+        };
+        let ok = err.is_empty();
+        self.status.borrow_mut().spk_error = err;
+        ok
+    }
+
+    /// Reabre la salida de audio elegida sin cortar la cámara ni el parlante. También saca del
+    /// error de «sin salida» al elegir una que funciona.
+    pub fn restart_mic(&self) {
+        let failed = !self.status.borrow().mic_error.is_empty();
+        if self.mic.state() != "stopped" || failed {
+            self.mic.stop();
+            self.start_mic_engine();
+            self.refresh_tray();
+            self.bump();
         }
     }
 
+    /// Reabre solo lo que estaba recibiendo (por ejemplo, al cambiar los puertos).
     pub fn restart_if_running(&self) {
-        if self.is_running() {
-            self.mic.stop();
-            self.video.stop();
-            self.speaker.stop();
-            self.start_receiver();
+        let (mic_on, cam_on, spk_on) = {
+            let st = self.status.borrow();
+            (
+                self.mic.state() != "stopped" || !st.mic_error.is_empty(),
+                self.video.state() != "stopped" || !st.cam_error.is_empty(),
+                self.speaker.state() != "stopped" || !st.spk_error.is_empty(),
+            )
+        };
+        self.mic.stop();
+        self.video.stop();
+        self.speaker.stop();
+        if mic_on {
+            self.start_mic_engine();
         }
+        if cam_on {
+            self.start_camera_engine();
+        }
+        if spk_on {
+            self.start_speaker();
+        }
+        self.refresh_tray();
+        self.bump();
+    }
+
+    pub fn enable_vcam(&self, enabled: bool) {
+        self.settings.borrow_mut().vcam_enabled = enabled;
+        self.schedule_save();
+        self.video.set_vcam(enabled);
+        if !enabled {
+            self.status.borrow_mut().vcam_error.clear();
+        }
+        self.bump();
     }
 
     pub fn refresh_devices(&self) {
@@ -447,6 +540,9 @@ impl UiState {
         self.mic.chain().set_enabled(enabled);
         self.mic.chain().set_voice(voice.clone());
         self.hp_ctrl.set_value(format!("{}", voice.hp.round() as i32));
+        if let Some(idx) = self.all_voices().iter().position(|v| v.id == voice.id) {
+            self.voice_select.select(idx);
+        }
         self.bump();
     }
 
@@ -732,6 +828,7 @@ impl UiState {
                     self.ctl_cameras.borrow_mut().clear();
                     self.ctl_camera_id.borrow_mut().clear();
                     self.ctl_black_screen.set(false);
+                    phone_update::on_disconnected(self);
                 }
                 self.refresh_tray();
                 self.bump();
@@ -743,11 +840,12 @@ impl UiState {
                         self.record_paired_device(&peer, name);
                     }
                 }
-                page_control::on_hello(self, data);
+                phone::on_hello(self, data);
+                phone_update::on_hello(self);
                 self.bump();
             }
             EngineEvent::ControlPhoneState(data) => {
-                page_control::on_phone_state(self, data);
+                phone::on_phone_state(self, data);
                 self.bump();
             }
             EngineEvent::ControlResult { ok, msg } => {
@@ -757,6 +855,9 @@ impl UiState {
                 self.show_message(st, &msg);
                 self.bump();
             }
+            EngineEvent::UpdateSent { sent, total } => phone_update::on_progress(self, sent, total),
+            EngineEvent::UpdateFinished { error: None } => phone_update::on_ready(self),
+            EngineEvent::UpdateFinished { error: Some(msg) } => phone_update::on_error(self, &msg),
             EngineEvent::Vcam { running: _, error } => {
                 self.status.borrow_mut().vcam_error = error;
                 self.bump();
@@ -810,7 +911,8 @@ impl UiState {
             }
         }
 
-        let section = self.active_section.peek();
+        let on_main = self.window_visible.get() && self.view.peek() == View::Main;
+        let on_stage = on_main && self.stage.peek() == Stage::Camera;
         let mic_conn = self.mic.state() == "connected";
         let cam_conn = self.video.state() == "connected";
         let spk_conn = self.speaker.state() == "connected";
@@ -821,7 +923,7 @@ impl UiState {
         let target = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
         let next_lvl = target.max(self.raw_mic_level.get() - 0.05).max(0.0);
         self.raw_mic_level.set(next_lvl);
-        if section == 0 && (next_lvl - self.mic_level.peek()).abs() > 0.005 {
+        if on_stage && (next_lvl - self.mic_level.peek()).abs() > 0.005 {
             self.mic_level.set(next_lvl);
         }
 
@@ -831,23 +933,23 @@ impl UiState {
         let starget = ((sdb + 60.0) / 60.0).clamp(0.0, 1.0);
         let snext = starget.max(self.raw_spk_level.get() - 0.05).max(0.0);
         self.raw_spk_level.set(snext);
-        if section == 4 && (snext - self.spk_level.peek()).abs() > 0.005 {
+        if on_stage && (snext - self.spk_level.peek()).abs() > 0.005 {
             self.spk_level.set(snext);
         }
 
         // Refresco de textos de kbps cada ~500ms (15 ticks) solo con sesión conectada
         let tc = self.tick_count.get().wrapping_add(1);
         self.tick_count.set(tc);
-        if tc.is_multiple_of(15) && ((section == 0 && mic_conn) || (section == 4 && spk_conn)) {
+        if tc.is_multiple_of(15) && on_main && (mic_conn || cam_conn || spk_conn) {
             self.bump();
         }
 
-        // Vista previa de cámara (solo si la ventana es visible, estamos en Cámara y no está oculta)
+        // Vista previa de cámara (solo con el visor a la vista y sin ocultar)
         let (hide_preview, show_grid) = {
             let s = self.settings.borrow();
             (s.cam_hide_preview, s.cam_grid)
         };
-        if section == 3 && !hide_preview && self.window_visible.get() {
+        if on_stage && !hide_preview {
             let fid = self.video.frame_id();
             if fid != self.preview_id.get() {
                 self.preview_id.set(fid);
@@ -1153,8 +1255,15 @@ pub fn run_gui(start_minimized: bool) {
         ctl_iso: Cell::new(0),
         ptt_capturing: Cell::new(false),
         window_visible: Cell::new(!start_minimized),
-        active_section: Signal::new(0),
-        conn_tab: Signal::new(0),
+        view: Signal::new(if initial_settings.paired_devices.is_empty() {
+            View::Guide
+        } else {
+            View::Main
+        }),
+        stage: Signal::new(Stage::Camera),
+        open_row: Signal::new(Some(Row::Camera)),
+        more_open: Signal::new(false),
+        cam_tab: Signal::new(0),
         theme_mode: Signal::new(theme_mode_str),
         rev: Signal::new(0),
         mic_level: Signal::new(0.0),
@@ -1169,6 +1278,7 @@ pub fn run_gui(start_minimized: bool) {
         confirm_delete_preset: Signal::new(false),
         status_msg: Signal::new(String::new()),
         status: RefCell::new(ConnStatus::default()),
+        phone_update: RefCell::new(phone_update::Progress::default()),
         local_ips: RefCell::new(net_common::local_ips()),
         devices: RefCell::new(Vec::new()),
         spk_sources: RefCell::new((Vec::new(), String::new())),
@@ -1203,6 +1313,8 @@ pub fn run_gui(start_minimized: bool) {
         log_scroll: ScrollController::new(0.0),
         device_select: SelectController::new(0),
         spk_select: SelectController::new(0),
+        voice_select: SelectController::new(0),
+        stage_scroll: ScrollController::new(0.0),
         voice_search: TextController::new(""),
         voice_save_name: TextController::new(""),
         latency_ctrl: TextController::new(&lat_str),
@@ -1316,382 +1428,191 @@ pub fn run_gui(start_minimized: bool) {
         .run();
 }
 
+const TOP_BAR_H: f32 = 54.0;
+const STATUS_BAR_H: f32 = 28.0;
+/// Desde este ancho el visor queda fijo a la izquierda y las filas a la derecha.
+const TWO_COLUMNS_W: f32 = 860.0;
+const GUIDE_MAX_W: f32 = 1080.0;
+/// Lo que ocupa la barra de desplazamiento.
+const SCROLL_W: f32 = 10.0;
+
 fn build_root(st: &Rc<UiState>, viewport: Size) -> BoxedWidget {
     let _ = st.rev.get();
     let _ = st.theme_mode.get();
-    let active_idx = st.active_section.get();
+    let view = st.view.get();
     let t = st.tokens();
 
-    let s = st.settings.borrow().clone();
-    let conn = st.status.borrow();
-
-    // Sidebar
-    let mut nav_items: Vec<BoxedWidget> = Vec::new();
-    for (idx, (_key, num, title, _desc)) in SECTIONS.iter().enumerate() {
-        if idx == 7 {
-            nav_items.push(widgets::nav_separator(&t));
+    let w = viewport.width;
+    let pad = if w < 760.0 { 14.0 } else { 18.0 };
+    let body_h = (viewport.height - TOP_BAR_H - STATUS_BAR_H - 2.0).max(200.0);
+    let body = match view {
+        View::Main => main_body(st, &t, w, body_h, pad),
+        View::Guide => {
+            let guide_w = (w - SCROLL_W - pad * 2.0).clamp(220.0, GUIDE_MAX_W);
+            let content = Flex::column()
+                .width(guide_w + pad * 2.0)
+                .min_width(0.0)
+                .padding(pad)
+                .child(page_guide::build(st, &t, guide_w));
+            scroll(&st.page_scroll, &t, w, body_h, Box::new(content))
         }
-        let st_c = st.clone();
-        nav_items.push(widgets::sidebar_item(
-            num,
-            title,
-            active_idx == idx,
-            Rc::new(move || {
-                st_c.active_section.set(idx);
-                st_c.page_scroll.set(0.0);
-            }),
-            &t,
-        ));
-    }
-
-    let peers: Vec<String> = [
-        &conn.mic_peer,
-        &conn.cam_peer,
-        &conn.spk_peer,
-        &st.control.peer(),
-    ]
-    .into_iter()
-    .filter(|p| !p.is_empty())
-    .cloned()
-    .collect();
-
-    let phone_name = st
-        .control
-        .hello()
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let side_phone = if !phone_name.is_empty() {
-        phone_name
-    } else if !peers.is_empty() {
-        "Teléfono conectado".to_string()
-    } else {
-        "Sin teléfono".to_string()
     };
-    let running = st.is_running();
-    let side_addr = if let Some(first) = peers.first() {
-        first.clone()
-    } else if running {
-        format!(
-            "Escuchando · puertos {}, {} y {}",
-            s.port, s.cam_port, s.speaker_port
-        )
-    } else {
-        String::new()
-    };
-
-    let side_batt = {
-        let ps = st.ctl_phone_state.borrow();
-        ps.get("battery").and_then(|b| {
-            let pct = b.get("pct")?.as_i64()?;
-            let chg = b.get("charging").and_then(|v| v.as_bool()).unwrap_or(false);
-            let temp = b.get("temp_c").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let icon = if chg { "Cargando" } else { "Batería" };
-            let txt = if temp > 1.0 {
-                format!("{icon} {pct}% · {temp:.1} °C")
-            } else {
-                format!("{icon} {pct}%")
-            };
-            let warn = pct <= 15 || temp >= 43.0;
-            Some((txt, warn))
-        })
-    };
-
-    drop(conn);
-
-    let sidebar_w = if viewport.width < 860.0 { 188.0 } else { 224.0 };
-    let main_w = (viewport.width - sidebar_w - 1.0).max(280.0);
-    let page_pad = if main_w < 640.0 { 14.0 } else { 24.0 };
-    let scroll_inner_w = (main_w - 10.0).max(260.0);
-    let content_w = (scroll_inner_w - page_pad * 2.0).max(220.0);
-    let compact_h = viewport.height < 640.0;
-    let side_pad_y = if compact_h { 10.0 } else { 18.0 };
-    let side_gap_h = if compact_h { 10.0 } else { 22.0 };
-    let side_pad_x = if sidebar_w < 200.0 { 12.0 } else { 18.0 };
-
-    let sidebar = Flex::column()
-        .width(sidebar_w)
-        .full_height()
-        .shrink(0.0)
-        .background(t.sidebar)
-        .padding_xy(0.0, side_pad_y)
-        .child(Box::new(
-            Flex::row()
-                .full_width()
-                .min_width(0.0)
-                .padding_xy(side_pad_x, 0.0)
-                .gap(10.0)
-                .align(Align::Center)
-                .child(widgets::seal_mark(36.0, &t))
-                .child(Box::new(
-                    Flex::column()
-                        .grow(1.0)
-                        .basis(0.0)
-                        .min_width(0.0)
-                        .gap(1.0)
-                        .child(Box::new(
-                            RawText::new("Mic Relay", t.ink, 15.0)
-                                .bold(true)
-                                .width("100%")
-                                .min_width(0.0),
-                        ))
-                        .child(Box::new(
-                            RawText::new("Micrófono y cámara", t.ink_3, 11.5)
-                                .width("100%")
-                                .min_width(0.0),
-                        )),
-                )),
-        ))
-        .child(Box::new(RawView::new(Style::default()).height(side_gap_h)))
-        .child(Box::new(
-            Flex::column()
-                .full_width()
-                .min_width(0.0)
-                .grow(1.0)
-                .with_children(nav_items),
-        ))
-        .child(widgets::nav_separator(&t))
-        .child(Box::new(
-            Flex::column()
-                .full_width()
-                .min_width(0.0)
-                .padding_xy(side_pad_x, 6.0)
-                .gap(2.0)
-                .child(Box::new(
-                    RawText::new(&side_phone, t.ink, 12.5)
-                        .bold(true)
-                        .width("100%")
-                        .min_width(0.0),
-                ))
-                .child(Box::new(
-                    RawText::new(&side_addr, t.ink_3, 11.0)
-                        .width("100%")
-                        .min_width(0.0),
-                ))
-                .with_children(if let Some((btxt, bwarn)) = side_batt {
-                    vec![Box::new(
-                        RawText::new(btxt, if bwarn { t.warn_ink } else { t.ok_ink }, 11.0)
-                            .bold(bwarn)
-                            .width("100%")
-                            .min_width(0.0),
-                    ) as BoxedWidget]
-                } else {
-                    vec![]
-                }),
-        ))
-        .child(Box::new(
-            Flex::row()
-                .full_width()
-                .min_width(0.0)
-                .padding_xy(side_pad_x, 4.0)
-                .child(widgets::theme_switcher(
-                    t.is_dark,
-                    {
-                        let st_th = st.clone();
-                        move |mode| st_th.set_theme_mode(mode)
-                    },
-                    &t,
-                )),
-        ));
-
-    // Encabezado de página
-    let (_key, num, title, desc) = SECTIONS[active_idx];
-    let mut header = Flex::row()
-        .width(main_w)
-        .min_width(0.0)
-        .padding_xy(page_pad, if compact_h { 12.0 } else { 18.0 })
-        .gap(12.0)
-        .align(Align::Center)
-        .justify(Justify::Between)
-        .background(t.paper)
-        .child(Box::new(
-            Flex::column()
-                .gap(2.0)
-                .grow(1.0)
-                .basis(0.0)
-                .min_width(0.0)
-                .child(Box::new(
-                    Flex::row()
-                        .full_width()
-                        .min_width(0.0)
-                        .gap(8.0)
-                        .align(Align::Center)
-                        .child(Box::new(
-                            RawText::new(num, t.shu_text, 12.5)
-                                .font_family("Consolas")
-                                .bold(true)
-                                .flex_shrink(0.0),
-                        ))
-                        .child(Box::new(
-                            RawText::new(title, t.ink, 20.0)
-                                .bold(true)
-                                .flex_grow(1.0)
-                                .flex_shrink(1.0)
-                                .min_width(0.0),
-                        )),
-                ))
-                .child(Box::new(
-                    RawText::new(desc, t.ink_2, 12.5)
-                        .width("100%")
-                        .min_width(0.0),
-                )),
-        ));
-
-    if active_idx == 0 {
-        let mic_s = st.mic.state();
-        let cam_s = st.video.state();
-        let spk_s = st.speaker.state();
-        let (badge_st, badge_txt) = if mic_s == "connected" || cam_s == "connected" || spk_s == "connected" {
-            ("ok", "Teléfono conectado")
-        } else if mic_s == "listening" || cam_s == "listening" || spk_s == "listening" {
-            ("warn", "Esperando al teléfono")
-        } else {
-            ("idle", "Detenido")
-        };
-        header = header.child(widgets::status_badge(badge_txt, badge_st, &t));
-    }
-
-    // Contenido de la página activa
-    let page_content: BoxedWidget = match active_idx {
-        0 => page_conn::build(st, &t, content_w),
-        1 => page_audio::build(st, &t, content_w),
-        2 => page_voice::build(st, &t, content_w),
-        3 => page_camera::build(st, &t, content_w),
-        4 => page_speaker::build(st, &t, content_w),
-        5 => page_control::build(st, &t, content_w),
-        6 => page_log::build(st, &t, (main_w - page_pad * 2.0).max(220.0)),
-        _ => page_settings::build(st, &t, content_w),
-    };
-
-    let main_body: BoxedWidget = if active_idx == 6 {
-        Box::new(
-            Flex::column()
-                .width(main_w)
-                .min_width(0.0)
-                .grow(1.0)
-                .padding_xy(page_pad, 14.0)
-                .child(page_content),
-        )
-    } else {
-        Box::new(
-            ScrollView::controlled(Style::default(), st.page_scroll.clone())
-                .flex_grow(1.0)
-                .width(main_w)
-                .min_width(0.0)
-                .background(t.paper)
-                .child(Box::new(
-                    Flex::column()
-                        .width(scroll_inner_w)
-                        .min_width(0.0)
-                        .padding(page_pad)
-                        .gap(14.0)
-                        .child(page_content),
-                )),
-        )
-    };
-
-    // Barra de estado inferior
-    let status_bar = build_status_bar(st, &t, main_w);
-
-    let main_col = Flex::column()
-        .width(main_w)
-        .full_height()
-        .min_width(0.0)
-        .background(t.paper)
-        .child(Box::new(header))
-        .child(widgets::hrule(&t))
-        .child(main_body)
-        .child(widgets::hrule(&t))
-        .child(status_bar);
 
     Box::new(
-        Flex::row()
+        Flex::column()
             .size(viewport.width, viewport.height)
             .background(t.paper)
-            .child(Box::new(sidebar))
-            .child(Box::new(
-                RawView::new(Style::default())
-                    .width(1.0)
-                    .height("100%")
-                    .background(t.line),
-            ))
-            .child(Box::new(main_col)),
+            .child(build_top_bar(st, &t, view, w, pad))
+            .child(widgets::hrule(&t))
+            .child(body)
+            .child(widgets::hrule(&t))
+            .child(build_status_bar(st, &t, w, pad)),
     )
 }
 
-fn build_status_bar(st: &Rc<UiState>, t: &UpliftoTokens, main_w: f32) -> BoxedWidget {
-    let mic_s = st.mic.state();
-    let cam_s = st.video.state();
-    let spk_s = st.speaker.state();
-    let (rec_st, rec_lbl) = if mic_s == "connected" || cam_s == "connected" || spk_s == "connected" {
-        ("ok", "conectado")
-    } else if mic_s == "listening" || cam_s == "listening" || spk_s == "listening" {
-        ("warn", "escuchando")
-    } else {
-        ("idle", "detenido")
-    };
+fn scroll(ctrl: &ScrollController, t: &UpliftoTokens, w: f32, h: f32, content: BoxedWidget) -> BoxedWidget {
+    Box::new(
+        ScrollView::controlled(Style::default(), ctrl.clone())
+            .width(w)
+            .height(h)
+            .flex_shrink(0.0)
+            .min_width(0.0)
+            .background(t.paper)
+            .child(content),
+    )
+}
 
-    let has_cable = mic::find_cable(&st.devices.borrow()).is_some();
-    let (cable_st, cable_lbl) = if has_cable {
-        ("ok", "detectado")
-    } else {
-        ("warn", "no detectado")
-    };
+/// Visor y filas: al lado si hay lugar, una arriba de la otra si no.
+fn main_body(st: &Rc<UiState>, t: &UpliftoTokens, w: f32, h: f32, pad: f32) -> BoxedWidget {
+    if w < TWO_COLUMNS_W {
+        let inner = w - SCROLL_W;
+        let content = Flex::column()
+            .width(inner)
+            .min_width(0.0)
+            .child(Box::new(
+                Flex::column()
+                    .full_width()
+                    .min_width(0.0)
+                    .padding(pad)
+                    .child(page_home::stage(st, t, inner - pad * 2.0, h * 0.9)),
+            ))
+            .child(widgets::hrule(t))
+            .child(page_home::rows(st, t, pad));
+        return scroll(&st.page_scroll, t, w, h, Box::new(content));
+    }
 
-    let (vcam_avail, _) = video::vcam_available();
-    let vcam_err = &st.status.borrow().vcam_error;
-    let (vcam_st, vcam_lbl) = if st.video.vcam_running() {
-        ("ok", "activa")
-    } else if !vcam_err.is_empty() {
-        ("error", "error")
-    } else if vcam_avail {
-        ("idle", "desactivada")
-    } else {
-        ("warn", "no disponible")
-    };
-
-    let msg = st.status_msg.get();
-
-    let status_item = |prefix: &str, lbl: &str, state: &str| -> BoxedWidget {
-        let (_, _, dot, mark) = t.state_colors(state);
-        Box::new(
-            Flex::row()
-                .gap(5.0)
-                .align(Align::Center)
-                .child(Box::new(RawText::new(mark, dot, 11.0).bold(true)))
-                .child(Box::new(
-                    RawText::new(format!("{prefix}: {lbl}"), t.ink_2, 11.5),
-                )),
-        )
-    };
-
-    let compact_bar = main_w < 680.0;
+    let rows_w = (w * 0.44).clamp(430.0, 600.0);
+    let stage_w = w - rows_w - 1.0;
+    let stage = Flex::column()
+        .width(stage_w - SCROLL_W)
+        .min_width(0.0)
+        .padding(pad)
+        .child(page_home::stage(st, t, stage_w - SCROLL_W - pad * 2.0, h - pad * 2.0));
+    let rows = Flex::column()
+        .width(rows_w - SCROLL_W)
+        .min_width(0.0)
+        .child(page_home::rows(st, t, pad));
     Box::new(
         Flex::row()
-            .width(main_w)
-            .min_width(0.0)
-            .height(28.0)
+            .width(w)
+            .height(h)
             .shrink(0.0)
-            .padding_xy(if compact_bar { 10.0 } else { 16.0 }, 0.0)
+            .min_width(0.0)
+            .child(scroll(&st.stage_scroll, t, stage_w, h, Box::new(stage)))
+            .child(Box::new(
+                RawView::new(Style::default()).width(1.0).height(h).background(t.line),
+            ))
+            .child(scroll(&st.page_scroll, t, rows_w, h, Box::new(rows))),
+    )
+}
+
+fn build_top_bar(st: &Rc<UiState>, t: &UpliftoTokens, view: View, w: f32, pad: f32) -> BoxedWidget {
+    let mut left = Flex::row()
+        .grow(1.0)
+        .basis(0.0)
+        .min_width(0.0)
+        .gap(10.0)
+        .align(Align::Center);
+    left = if view == View::Main {
+        left.child(widgets::seal_mark(30.0, t))
+    } else {
+        let st_back = st.clone();
+        left.child(widgets::bar_button("←", "Volver", move || st_back.go(View::Main), t))
+    };
+    left = left.child(Box::new(
+        RawText::new(
+            if view == View::Main { "Mic Relay" } else { "Conectá tu teléfono" },
+            t.ink,
+            18.0,
+        )
+        .bold(true)
+        .flex_shrink(0.0),
+    ));
+    Box::new(
+        Flex::row()
+            .width(w)
+            .min_width(0.0)
+            .height(TOP_BAR_H)
+            .shrink(0.0)
+            .padding_xy(pad, 0.0)
+            .gap(12.0)
+            .align(Align::Center)
+            .justify(Justify::Between)
+            .background(t.paper)
+            .child(Box::new(left))
+            .child(phone_summary(st, t)),
+    )
+}
+
+/// Nombre, batería y temperatura que informa el teléfono conectado.
+fn phone_summary(st: &UiState, t: &UpliftoTokens) -> BoxedWidget {
+    let name = phone::phone_name(st);
+    let (mark, dot, label) = if !name.is_empty() {
+        ("○", t.ok_dot, name)
+    } else if st.any_peer() {
+        ("○", t.ok_dot, "Teléfono conectado".to_string())
+    } else {
+        ("-", t.idle_dot, "Sin teléfono".to_string())
+    };
+    let mut row = Flex::row()
+        .gap(6.0)
+        .shrink(0.0)
+        .align(Align::Center)
+        .child(Box::new(RawText::new(mark, dot, 12.0).bold(true)))
+        .child(Box::new(RawText::new(label, t.ink, 13.0)));
+    if let Some((txt, warn)) = phone::battery(st) {
+        row = row.child(Box::new(RawText::new(
+            format!("· {txt}"),
+            if warn { t.warn_ink } else { t.ink_2 },
+            12.5,
+        )));
+    }
+    Box::new(row)
+}
+
+fn build_status_bar(st: &Rc<UiState>, t: &UpliftoTokens, w: f32, pad: f32) -> BoxedWidget {
+    let address = match st.local_ips.borrow().first() {
+        Some(ip) if st.is_running() => format!("Recibiendo en {ip}"),
+        Some(_) => "Esta PC no está recibiendo".to_string(),
+        None => "Sin red".to_string(),
+    };
+    Box::new(
+        Flex::row()
+            .width(w)
+            .min_width(0.0)
+            .height(STATUS_BAR_H)
+            .shrink(0.0)
+            .padding_xy(pad, 0.0)
             .gap(10.0)
             .align(Align::Center)
             .justify(Justify::Between)
             .background(t.sidebar)
             .child(Box::new(
-                Flex::row()
-                    .gap(if compact_bar { 10.0 } else { 18.0 })
-                    .shrink(0.0)
-                    .align(Align::Center)
-                    .child(status_item("Receptor", rec_lbl, rec_st))
-                    .child(status_item("Cable virtual", cable_lbl, cable_st))
-                    .child(status_item("Cámara virtual", vcam_lbl, vcam_st)),
-            ))
-            .child(Box::new(
-                RawText::new(&msg, t.ink_2, 11.5)
+                RawText::new(st.status_msg.get(), t.ink, 12.0)
+                    .flex_grow(1.0)
                     .flex_shrink(1.0)
                     .min_width(0.0),
-            )),
+            ))
+            .child(Box::new(RawText::new(address, t.ink_3, 11.5).flex_shrink(0.0))),
     )
 }

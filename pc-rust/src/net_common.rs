@@ -41,6 +41,15 @@ pub enum EngineEvent {
     },
     ControlHello(Value),
     ControlPhoneState(Value),
+    /// Actualización de la app del teléfono: bytes ya pedidos y total.
+    UpdateSent {
+        sent: usize,
+        total: usize,
+    },
+    /// El teléfono la tiene entera (`None`) o explica por qué no se pudo.
+    UpdateFinished {
+        error: Option<String>,
+    },
     ControlResult {
         ok: bool,
         msg: String,
@@ -276,7 +285,7 @@ impl Drop for TcpChannelServer {
 // Túnel USB (ADB) y diagnóstico de red
 // ---------------------------------------------------------------------------
 
-fn hidden_command(program: &str) -> Command {
+pub fn hidden_command(program: &str) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
@@ -287,7 +296,7 @@ fn hidden_command(program: &str) -> Command {
     cmd
 }
 
-fn adb_program() -> String {
+pub fn adb_program() -> String {
     if hidden_command("adb")
         .arg("version")
         .output()

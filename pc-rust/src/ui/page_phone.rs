@@ -1,58 +1,48 @@
-//! Página `00 Conexión` (pestañas "Receptor" y "Cómo conectar").
+//! Teléfono: emparejamiento, control desde la PC, recepción y red.
 
 use std::rc::Rc;
 
 use creamui::core::{BoxedWidget, Styled};
 use creamui::widgets::layout::{Align, Flex};
 use creamui::widgets::raw::RawText;
-use creamui::widgets::{Button, ButtonSize, ButtonState, ButtonVariant, SegmentedControl, Slider};
+use creamui::widgets::{Button, ButtonSize, ButtonState, ButtonVariant};
 
 use crate::auth;
 use crate::net_common;
 use crate::ui::theme::UpliftoTokens;
-use crate::ui::widgets;
-use crate::ui::UiState;
+use crate::ui::{phone, phone_update, widgets, UiState, View};
 
-pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget {
-    let tab_idx = st.conn_tab.get();
-    let st_tab = st.clone();
-    let seg = SegmentedControl::new(tab_idx, move |idx| {
-        st_tab.conn_tab.set(idx);
-    })
-    .option("Receptor")
-    .option("Cómo conectar");
-
-    let content = if tab_idx == 0 {
-        build_receiver_tab(st, t, content_w)
-    } else {
-        build_howto_tab(t)
-    };
-
-    Box::new(
-        Flex::column()
-            .full_width()
-            .min_width(0.0)
-            .gap(14.0)
-            .child(Box::new(seg))
-            .child(content),
-    )
+/// QR con la dirección y la clave de esta PC.
+pub fn qr(st: &UiState, size: f32) -> BoxedWidget {
+    let s = st.settings.borrow();
+    let uri = net_common::pairing_uri(
+        &net_common::primary_ip(),
+        &net_common::hostname(),
+        s.port,
+        s.cam_port,
+        s.speaker_port,
+        s.control_port,
+        &s.pair_key,
+    );
+    widgets::qr_canvas(&uri, size)
 }
 
-fn build_receiver_tab(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget {
+/// Primero lo de todos los días (control y emparejar) y aparte la recepción y la red.
+pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, more: bool) -> Vec<BoxedWidget> {
     let s = st.settings.borrow().clone();
     let conn = st.status.borrow();
 
     // --- Panel Receptor ---
     let running = st.is_running();
     let btn_variant = if running {
-        ButtonVariant::Destructive
+        ButtonVariant::Secondary
     } else {
         ButtonVariant::Primary
     };
     let btn_label = if running {
-        "Detener receptor"
+        "Dejar de recibir"
     } else {
-        "Iniciar receptor"
+        "Empezar a recibir"
     };
     let st_toggle = st.clone();
     let btn_toggle = Button::styled(
@@ -133,12 +123,12 @@ fn build_receiver_tab(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> Bo
             };
             (sev, lines.join("\n"))
         } else {
-            ("idle", "El receptor está detenido.".to_string())
+            ("idle", "Esta PC no está recibiendo.".to_string())
         };
 
     drop(conn);
 
-    let mut rec_children: Vec<BoxedWidget> = vec![Box::new(btn_toggle)];
+    let mut rec_children: Vec<BoxedWidget> = vec![Box::new(Flex::row().child(Box::new(btn_toggle)))];
     if !paired_ident.is_empty() {
         rec_children.push(Box::new(
             RawText::new(format!("Emparejado con {paired_ident}"), t.ink_2, 12.5)
@@ -147,7 +137,7 @@ fn build_receiver_tab(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> Bo
         ));
     }
     rec_children.push(widgets::status_text(sev, &phone_lines, t));
-    let panel_receiver = widgets::panel("Receptor", vec![], rec_children, t);
+    let panel_receiver = widgets::section("Recepción en esta PC", vec![], rec_children, t);
 
     // --- Panel Dirección para la app ---
     let st_newk = st.clone();
@@ -214,9 +204,10 @@ fn build_receiver_tab(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> Bo
         ));
     }
 
+    let mut manual: Vec<BoxedWidget> = Vec::new();
     let ips = st.local_ips.borrow().clone();
     if ips.is_empty() {
-        addr_children.push(widgets::status_text(
+        manual.push(widgets::status_text(
             "warn",
             "△ No encontré una IP de red. ¿Estás conectado al WiFi?",
             t,
@@ -224,7 +215,7 @@ fn build_receiver_tab(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> Bo
     } else {
         for ip in &ips {
             let st_cp = st.clone();
-            addr_children.push(widgets::copy_field(
+            manual.push(widgets::copy_field(
                 ip,
                 move |txt| st_cp.copy_to_clipboard(&txt, "IP copiada al portapapeles"),
                 t,
@@ -234,7 +225,7 @@ fn build_receiver_tab(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> Bo
 
     let fp = auth::fingerprint(&s.pair_key);
     let fp_short: String = fp.chars().take(8).collect();
-    addr_children.push(Box::new(
+    manual.push(Box::new(
         RawText::new(
             format!(
                 "Puertos: micrófono {} · cámara {} · parlante {} · control {} · huella {}",
@@ -262,6 +253,14 @@ fn build_receiver_tab(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> Bo
             st_qr.show_qr(!qr_vis);
         },
     );
+    let st_guide = st.clone();
+    let btn_guide = Button::styled(
+        ButtonVariant::Tertiary,
+        ButtonSize::Sm,
+        "Ver la guía",
+        ButtonState::Normal,
+        move || st_guide.go(View::Guide),
+    );
     let st_usb = st.clone();
     let btn_usb = Button::styled(
         ButtonVariant::Secondary,
@@ -287,111 +286,20 @@ fn build_receiver_tab(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> Bo
     }
 
     if qr_vis {
-        let uri = net_common::pairing_uri(
-            &net_common::primary_ip(),
-            &net_common::hostname(),
-            s.port,
-            s.cam_port,
-            s.speaker_port,
-            s.control_port,
-            &s.pair_key,
-        );
-        addr_children.push(widgets::qr_canvas(&uri, 190.0));
+        addr_children.push(qr(st, 190.0));
     }
 
-    addr_children.push(widgets::note_text(
-        "Escaneá el QR una vez desde la app («Escanear QR de la PC») o con la cámara del teléfono. \
-         Lleva la clave de emparejamiento: se oculta solo al minuto o cuando el teléfono se conecta. \
-         Si alguien lo vio (por ejemplo en el stream), tocá «Clave nueva».",
-        t,
-    ));
-    addr_children.push(widgets::note_text(
-        "Las dos tienen que estar en la misma red WiFi. El audio y el video viajan cifrados.",
-        t,
-    ));
-
-    let panel_address = widgets::panel(
-        "Dirección para la app",
-        vec![Box::new(btn_new_key), Box::new(btn_refresh)],
-        addr_children,
-        t,
-    );
-
-    // --- Panel Nivel del micrófono ---
-    let lvl = st.mic_level.get();
-    let mode = st.mic.mode_name();
-    let audio_info = if mic_s == "connected" && !mode.is_empty() {
-        let lost = st.mic.lost();
-        let lost_txt = if lost > 0 {
-            format!(" · perdidos {lost}")
-        } else {
-            String::new()
-        };
-        format!(
-            "{mode} · {:.0} kbps · búfer {} ms{lost_txt}",
-            st.mic.kbps(),
-            st.mic.buffer_ms()
-        )
-    } else {
-        "Sin audio".to_string()
-    };
-
-    let st_gain = st.clone();
-    let gain_slider = Slider::new((s.gain_pct as f32 / 300.0).clamp(0.0, 1.0), move |val| {
-        let pct = (val * 300.0).round() as i32;
-        st_gain.mic.set_gain(pct as f32 / 100.0);
-        st_gain.settings.borrow_mut().gain_pct = pct;
-        st_gain.schedule_save();
-        st_gain.bump();
-    })
-    .width("100%")
-    .min_width(0.0)
-    .flex_grow(1.0)
-    .flex_shrink(1.0);
-
-    let gain_row = Flex::row()
-        .full_width()
-        .min_width(0.0)
-        .gap(10.0)
-        .align(Align::Center)
-        .child(Box::new(gain_slider))
-        .child(Box::new(
-            RawText::new(format!("{} %", s.gain_pct), t.ink_2, 12.5)
-                .width(48.0)
-                .flex_shrink(0.0),
+    if qr_vis {
+        addr_children.push(widgets::note_text(
+            "Lleva la clave de esta PC: se oculta al minuto o al conectarse. Si alguien lo vio, tocá «Clave nueva».",
+            t,
         ));
+    }
 
-    let st_mute = st.clone();
-    let chk_mute = widgets::labeled_checkbox(
-        "Silenciar el micrófono",
-        s.muted,
-        true,
-        move |muted| {
-            st_mute.mic.set_muted(muted);
-            st_mute.settings.borrow_mut().muted = muted;
-            st_mute.sync_overlay();
-            st_mute.refresh_tray();
-            st_mute.schedule_save();
-            st_mute.bump();
-        },
-        t,
-    );
-
-    let panel_level = widgets::panel(
-        "Nivel del micrófono",
-        vec![],
-        vec![
-            widgets::form_row("Entrada", widgets::meter_bar(lvl, t), None, t),
-            widgets::form_row(
-                "Enlace",
-                Box::new(RawText::new(&audio_info, t.ink_2, 12.5).width("100%").min_width(0.0)),
-                None,
-                t,
-            ),
-            widgets::form_row("Volumen", Box::new(gain_row), None, t),
-            chk_mute,
-            widgets::note_text("Hablá cerca del celular: las barras tienen que moverse sin llegar al rojo.", t),
-        ],
+    let panel_address = widgets::section(
+        "Emparejar",
+        vec![Box::new(btn_guide), Box::new(btn_new_key)],
+        addr_children,
         t,
     );
 
@@ -459,13 +367,13 @@ fn build_receiver_tab(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> Bo
         }
 
         let st_ask = st.clone();
-        diag_children.push(Box::new(Button::styled(
+        diag_children.push(Box::new(Flex::row().child(Box::new(Button::styled(
             ButtonVariant::Secondary,
             ButtonSize::Sm,
             "Revocar teléfonos",
             ButtonState::Normal,
             move || st_ask.confirm_revoke.update(|v| *v = !*v),
-        )));
+        )))));
         if st.confirm_revoke.get() {
             let st_yes = st.clone();
             let st_no = st.clone();
@@ -494,74 +402,28 @@ fn build_receiver_tab(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> Bo
         }
     }
 
-    let panel_diag = widgets::panel(
-        "Dispositivos y diagnóstico",
+    let panel_diag = widgets::section(
+        "Red y teléfonos conocidos",
         vec![Box::new(btn_diag)],
         diag_children,
         t,
     );
 
-    widgets::columns(
-        vec![panel_receiver, panel_address],
-        1.0,
-        vec![panel_level, panel_diag],
-        1.0,
-        content_w,
-    )
-}
-
-fn build_howto_tab(t: &UpliftoTokens) -> BoxedWidget {
-    let step_row = |num: &str, txt: &str| -> BoxedWidget {
-        Box::new(
-            Flex::row()
-                .full_width()
-                .min_width(0.0)
-                .gap(10.0)
-                .align(Align::Start)
-                .child(Box::new(
-                    RawText::new(num, t.shu_text, 13.0)
-                        .bold(true)
-                        .width(22.0)
-                        .flex_shrink(0.0),
-                ))
-                .child(Box::new(
-                    RawText::new(txt, t.ink, 13.0)
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .min_width(0.0),
-                )),
-        )
-    };
-
-    let pc_panel = widgets::panel(
-        "En la PC",
-        vec![],
-        vec![
-            step_row("①", "Para el micrófono, instalá VB-Cable (gratis, una sola vez) y reiniciá la PC. Crea la salida CABLE Input y el micrófono CABLE Output."),
-            step_row("②", "Para la cámara como webcam, instalá OBS Studio: trae la «OBS Virtual Camera». Activala en la sección Cámara."),
-            step_row("③", "Dejá Mic Relay abierto con el receptor iniciado. Si Windows pregunta por el Firewall, permití redes privadas."),
-            step_row("④", "En Discord, juegos, etc. elegí CABLE Output como micrófono y OBS Virtual Camera como cámara. En OBS podés usar el enlace de la sección Cámara."),
-        ],
-        t,
-    );
-
-    let phone_panel = widgets::panel(
-        "En el celular",
-        vec![],
-        vec![
-            step_row("①", "Abrí la app Mic Relay y escaneá el QR de la pestaña Receptor."),
-            step_row("②", "Tocá Iniciar micrófono y/o Iniciar cámara: cada uno funciona por separado. Aparece una notificación fija mientras transmite."),
-            step_row("③", "Para sesiones largas, tocá «Evitar que Android corte la transmisión» y permití la excepción de batería."),
-            widgets::note_text("Si se corta el WiFi, la app reconecta sola apenas vuelve la señal. No hay límite de tiempo.", t),
-        ],
-        t,
-    );
-
-    Box::new(
-        Flex::column()
-            .full_width()
-            .gap(14.0)
-            .child(pc_panel)
-            .child(phone_panel),
-    )
+    if more {
+        manual.push(widgets::note_text(
+            "Para conectar a mano: los dos en la misma red WiFi. El audio y el video viajan cifrados.",
+            t,
+        ));
+        let panel_manual =
+            widgets::section("Dirección de esta PC", vec![Box::new(btn_refresh)], manual, t);
+        vec![panel_manual, panel_receiver, panel_diag]
+    } else {
+        let mut out = vec![panel_address, phone::build_panel(st, t)];
+        if let Some(app) = phone_update::section(st, t) {
+            // Si hay una versión nueva, va primero
+            let at = if phone_update::available(st) { 0 } else { out.len() };
+            out.insert(at, app);
+        }
+        out
+    }
 }

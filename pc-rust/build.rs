@@ -1,3 +1,6 @@
+use std::path::{Path, PathBuf};
+use std::{env, fs};
+
 fn main() {
     #[cfg(windows)]
     {
@@ -6,4 +9,49 @@ fn main() {
         res.set_icon("assets/icon.ico");
         let _ = res.compile();
     }
+    embed_phone_app();
+}
+
+/// Mete el APK dentro del `.exe` para poder instalarlo o actualizarlo desde la PC. Toma el de
+/// `MICRELAY_APK` o el último compilado en `../android`. Sin APK la app compila igual, sin esa función.
+fn embed_phone_app() {
+    let outputs = Path::new("../android/app/build/outputs/apk");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=MICRELAY_APK");
+    // Un `rerun-if-changed` sobre algo que no existe recompilaría siempre
+    if outputs.exists() {
+        println!("cargo:rerun-if-changed={}", outputs.display());
+    }
+
+    let apk = match env::var_os("MICRELAY_APK") {
+        Some(path) => Some(PathBuf::from(path)),
+        // El de release sale sin firmar (`-unsigned`) si falta la clave: ese no se puede instalar
+        None => ["release/app-release.apk", "debug/app-debug.apk"]
+            .iter()
+            .map(|p| outputs.join(p))
+            .find(|p| p.exists()),
+    };
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let code = match apk.as_deref().and_then(|p| Some((p, version(p)?))) {
+        Some((path, (code, name))) => {
+            fs::copy(path, out.join("mic-relay.apk")).expect("no se pudo copiar el APK");
+            format!(
+                "Some(PhoneApk {{ version_code: {code}, version: {name:?}, \
+                 bytes: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/mic-relay.apk\")) }})"
+            )
+        }
+        None => "None".to_string(),
+    };
+    fs::write(out.join("phone_apk.rs"), code).expect("no se pudo escribir phone_apk.rs");
+}
+
+/// `versionCode` y `versionName` que Gradle deja en `output-metadata.json`, al lado del APK.
+fn version(apk: &Path) -> Option<(u32, String)> {
+    let meta = fs::read_to_string(apk.with_file_name("output-metadata.json")).ok()?;
+    let field = |key: &str| -> Option<String> {
+        let rest = meta.split_once(&format!("\"{key}\""))?.1.split_once(':')?.1;
+        let value = rest.split([',', '\n', '}']).next()?;
+        Some(value.trim().trim_matches('"').to_string())
+    };
+    Some((field("versionCode")?.parse().ok()?, field("versionName")?))
 }

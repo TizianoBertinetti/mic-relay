@@ -1,4 +1,4 @@
-//! Página `03 Cámara`: vista previa 16:9, giro/espejo/resolución, OBS Virtual Camera y enlace MJPEG.
+//! Cámara: la imagen del visor, sus botones y los ajustes del teléfono y de la PC.
 
 use std::rc::Rc;
 
@@ -11,100 +11,64 @@ use creamui::widgets::{
 };
 
 use crate::ui::theme::UpliftoTokens;
-use crate::ui::widgets;
-use crate::ui::{UiState, OBS_URL};
+use crate::ui::{phone, widgets, UiState, OBS_URL};
 use crate::video;
 
-pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget {
+/// La imagen de la cámara con alto fijo.
+pub fn preview(st: &Rc<UiState>, t: &UpliftoTokens, preview_h: f32) -> BoxedWidget {
     let _ = st.cam_frame_id.get();
-    let s = st.settings.borrow().clone();
+    let paused = st.video.is_paused();
+    let hidden = st.settings.borrow().cam_hide_preview;
+    let frame = Flex::row()
+        .full_width()
+        .min_width(0.0)
+        .height(preview_h)
+        .shrink(0.0)
+        .background(t.preview_bg)
+        .corner_radius(4.0)
+        .align(Align::Center)
+        .justify(Justify::Center);
 
-    let preview_h = if content_w < 540.0 { 220.0 } else { 310.0 };
+    if !hidden {
+        if let Some((_, img)) = st.cam_preview.borrow().as_ref() {
+            return Box::new(
+                frame
+                    .child(Box::new(
+                        Image::new(img.clone())
+                            .fit(ImageFit::Contain)
+                            .width("100%")
+                            .height("100%"),
+                    ))
+                    .child(widgets::viewfinder_corners(t)),
+            );
+        }
+    }
+    let text = if hidden {
+        "Vista previa oculta (ahorra CPU)"
+    } else if paused {
+        "Cámara en pausa: se ve la imagen «Sin señal»"
+    } else {
+        "Sin señal del teléfono"
+    };
+    Box::new(
+        frame
+            .child(Box::new(
+                RawText::new(text, t.preview_ink, 13.0).text_align(TextAlign::Center),
+            ))
+            .child(widgets::viewfinder_corners(t)),
+    )
+}
 
-    // --- Vista previa ---
+/// Pausar, congelar y sacar una foto: van debajo de la imagen.
+pub fn stage_buttons(st: &Rc<UiState>) -> BoxedWidget {
     let paused = st.video.is_paused();
     let frozen = st.video.is_frozen();
-    let preview_box: BoxedWidget = if s.cam_hide_preview {
-        Box::new(
-            Flex::row()
-                .full_width()
-                .min_width(0.0)
-                .height(84.0)
-                .background(t.preview_bg)
-                .border(t.line_strong, 1.0)
-                .align(Align::Center)
-                .justify(Justify::Center)
-                .child(Box::new(
-                    RawText::new("Vista previa oculta (ahorrando CPU/GPU)", t.preview_ink, 13.0)
-                        .text_align(TextAlign::Center),
-                )),
-        )
-    } else if let Some((_, img_data)) = st.cam_preview.borrow().as_ref() {
-        Box::new(
-            Flex::row()
-                .full_width()
-                .min_width(0.0)
-                .height(preview_h)
-                .background(t.preview_bg)
-                .border(t.line_strong, 1.0)
-                .align(Align::Center)
-                .justify(Justify::Center)
-                .child(Box::new(
-                    Image::new(img_data.clone())
-                        .fit(ImageFit::Contain)
-                        .width("100%")
-                        .height("100%"),
-                )),
-        )
-    } else {
-        Box::new(
-            Flex::row()
-                .full_width()
-                .min_width(0.0)
-                .height(preview_h)
-                .background(t.preview_bg)
-                .border(t.line_strong, 1.0)
-                .align(Align::Center)
-                .justify(Justify::Center)
-                .child(Box::new(
-                    RawText::new(
-                        if paused {
-                            "Cámara en pausa (mostrando imagen «Sin señal»)"
-                        } else {
-                            "Sin señal del teléfono"
-                        },
-                        t.preview_ink,
-                        14.0,
-                    )
-                    .text_align(TextAlign::Center),
-                )),
-        )
-    };
-
-    let (sw, sh) = st.video.source_size();
-    let cam_info = if sw > 0 && sh > 0 {
-        let extra = if paused {
-            " · EN PAUSA"
-        } else if frozen {
-            " · CONGELADA"
-        } else {
-            ""
-        };
-        format!(
-            "Entrada {sw}×{sh} · {:.0} fps · {:.1} Mbps · {}{extra}",
-            st.video.fps(),
-            st.video.mbps(),
-            st.video.codec_name()
-        )
-    } else {
-        "Sin señal".to_string()
-    };
 
     let st_pause = st.clone();
     let btn_pause = Button::styled(
         if paused { ButtonVariant::Primary } else { ButtonVariant::Secondary },
         ButtonSize::Sm,
-        if paused { "Reanudar cámara" } else { "Pausar cámara" },
+        if paused { "Reanudar" } else { "Pausar" },
         ButtonState::Normal,
         move || {
             let next = !st_pause.video.is_paused();
@@ -120,7 +84,7 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
     let btn_freeze = Button::styled(
         if frozen { ButtonVariant::Primary } else { ButtonVariant::Secondary },
         ButtonSize::Sm,
-        if frozen { "Descongelar" } else { "Congelar cuadro" },
+        if frozen { "Descongelar" } else { "Congelar" },
         ButtonState::Normal,
         move || {
             let next = !st_freeze.video.is_frozen();
@@ -133,7 +97,7 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
     let btn_snap = Button::styled(
         ButtonVariant::Secondary,
         ButtonSize::Sm,
-        "Capturar foto (PNG)",
+        "Sacar foto",
         ButtonState::Normal,
         move || match st_snap.video.save_snapshot() {
             Ok(path) => {
@@ -147,9 +111,61 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         },
     );
 
+    Box::new(
+        Flex::row()
+            .full_width()
+            .min_width(0.0)
+            .gap(8.0)
+            .child(Box::new(btn_pause))
+            .child(Box::new(btn_freeze))
+            .child(Box::new(btn_snap)),
+    )
+}
+
+/// Lo que más se toca: lente, resolución, zoom y si se muestra como webcam.
+pub fn basic(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
+    let mut rows = if phone::is_connected(st) {
+        let r = phone::camera_rows(st, t);
+        let mut rows = vec![r.lens, r.resolution, r.fps, r.quick_zoom, r.zoom, r.focus];
+        rows.extend(r.focus_dist);
+        rows.push(r.torch);
+        rows
+    } else {
+        vec![phone::missing_note(t)]
+    };
+    let st_vcam = st.clone();
+    rows.push(widgets::labeled_checkbox(
+        "Mostrarla como webcam (OBS Virtual Camera)",
+        st.settings.borrow().vcam_enabled,
+        true,
+        move |enabled| st_vcam.enable_vcam(enabled),
+        t,
+    ));
+    let (avail, reason) = video::vcam_available();
+    let err = st.status.borrow().vcam_error.clone();
+    if !err.is_empty() {
+        rows.push(widgets::status_text("error", &format!("× {err}"), t));
+    } else if !avail {
+        let st_obs = st.clone();
+        rows.push(widgets::status_text("warn", &format!("△ {reason}"), t));
+        rows.push(Box::new(Flex::row().child(Box::new(Button::styled(
+            ButtonVariant::Secondary,
+            ButtonSize::Sm,
+            "Descargar OBS Studio",
+            ButtonState::Normal,
+            move || st_obs.open_url(OBS_URL),
+        )))));
+    }
+    rows
+}
+
+/// El resto, en tres pestañas.
+pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
+    let s = st.settings.borrow().clone();
+
     let st_grid = st.clone();
     let chk_grid = widgets::labeled_checkbox(
-        "Grilla de tercios (3×3)",
+        "Grilla de tercios",
         s.cam_grid,
         true,
         move |v| {
@@ -181,7 +197,7 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
 
     let st_hw = st.clone();
     let chk_hw = widgets::labeled_checkbox(
-        "Decodificación GPU (Media Foundation, ideal 4K)",
+        "Decodificar con la GPU (recomendado para 4K)",
         s.cam_hw_decode,
         true,
         move |v| {
@@ -194,32 +210,6 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         t,
     );
 
-    let preview_panel = widgets::panel(
-        "Vista previa",
-        vec![],
-        vec![
-            preview_box,
-            Box::new(
-                RawText::new(&cam_info, t.ink_2, 12.5)
-                    .width("100%")
-                    .min_width(0.0),
-            ),
-            Box::new(
-                Flex::row()
-                    .full_width()
-                    .min_width(0.0)
-                    .gap(8.0)
-                    .child(Box::new(btn_pause))
-                    .child(Box::new(btn_freeze))
-                    .child(Box::new(btn_snap)),
-            ),
-            chk_grid,
-            chk_hide,
-            chk_hw,
-        ],
-        t,
-    );
-
     // --- Imagen ---
     let rot_idx = match s.cam_rotation {
         90 => 1,
@@ -228,7 +218,10 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         _ => 0,
     };
     let st_rot = st.clone();
-    let seg_rot = SegmentedControl::new(rot_idx, move |idx| {
+    let seg_rot = widgets::choices(
+        &["0°", "90°", "180°", "270°"],
+        Some(rot_idx),
+        move |idx| {
         let deg = match idx {
             1 => 90,
             2 => 180,
@@ -239,11 +232,9 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         st_rot.settings.borrow_mut().cam_rotation = deg;
         st_rot.schedule_save();
         st_rot.bump();
-    })
-    .option("0°")
-    .option("90°")
-    .option("180°")
-    .option("270°");
+    },
+        t,
+    );
 
     let out_idx = if s.cam_out_height >= 1080 { 1 } else { 0 };
     let st_out = st.clone();
@@ -297,75 +288,10 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         t,
     );
 
-    let image_panel = widgets::panel(
-        "Imagen",
-        vec![],
-        vec![
-            widgets::form_row(
-                "Girar",
-                Box::new(seg_rot),
-                Some("Se suma al giro automático según cómo sostengas el celular."),
-                t,
-            ),
-            widgets::form_row(
-                "Salida",
-                Box::new(seg_out),
-                Some("Tamaño de la webcam virtual. Se aplica la próxima vez que el teléfono inicie la cámara."),
-                t,
-            ),
-            widgets::form_row(
-                "Cuadros/s",
-                Box::new(seg_fps),
-                Some("Poné 60 si el celular manda 60 fps; con 30 se descarta la mitad."),
-                t,
-            ),
-            chk_mirror,
-        ],
-        t,
-    );
-
     // --- Salidas ---
-    let st_obs = st.clone();
-    let btn_obs = Button::styled(
-        ButtonVariant::Tertiary,
-        ButtonSize::Sm,
-        "Descargar OBS Studio",
-        ButtonState::Normal,
-        move || st_obs.open_url(OBS_URL),
-    );
-
-    let st_vcam = st.clone();
-    let chk_vcam = widgets::labeled_checkbox(
-        "Enviar a la cámara virtual (OBS Virtual Camera)",
-        s.vcam_enabled,
-        true,
-        move |enabled| {
-            st_vcam.settings.borrow_mut().vcam_enabled = enabled;
-            st_vcam.schedule_save();
-            st_vcam.video.set_vcam(enabled);
-            if !enabled {
-                st_vcam.status.borrow_mut().vcam_error.clear();
-            }
-            st_vcam.bump();
-        },
-        t,
-    );
-
-    let (avail, reason) = video::vcam_available();
-    let err = &st.status.borrow().vcam_error;
-    let vcam_badge = if st.video.vcam_running() {
-        widgets::status_badge("Cámara virtual activa", "ok", t)
-    } else if !err.is_empty() {
-        widgets::status_badge(&err.chars().take(70).collect::<String>(), "error", t)
-    } else if avail {
-        widgets::status_badge("Disponible, desactivada", "idle", t)
-    } else {
-        widgets::status_badge(&reason.chars().take(70).collect::<String>(), "warn", t)
-    };
-
     let st_link = st.clone();
     let chk_link = widgets::labeled_checkbox(
-        "Habilitar enlace para OBS",
+        "Habilitar el enlace",
         s.obs_link_enabled,
         true,
         move |enabled| {
@@ -390,7 +316,7 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
     let btn_idle_apply = Button::styled(
         ButtonVariant::Secondary,
         ButtonSize::Sm,
-        "Aplicar imagen «Sin señal»",
+        "Aplicar",
         ButtonState::Normal,
         move || {
             let path = st_idle_apply.cam_idle_path_ctrl.value();
@@ -429,25 +355,47 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         .width("100%")
         .min_width(0.0);
 
-    let outputs_panel = widgets::panel(
-        "Salidas",
-        vec![Box::new(btn_obs)],
+    let webcam_panel = widgets::section(
+        "Webcam de Windows",
+        vec![],
         vec![
-            chk_vcam,
-            vcam_badge,
+            widgets::form_row(
+                "Tamaño",
+                Box::new(seg_out),
+                Some("Se aplica la próxima vez que el teléfono inicie la cámara."),
+                t,
+            ),
+            widgets::form_row(
+                "Cuadros/s",
+                Box::new(seg_fps),
+                Some("Poné 60 si el celular manda 60 fps; con 30 se descarta la mitad."),
+                t,
+            ),
             widgets::note_text(
                 "Discord, Meet, Zoom y juegos la ven como «OBS Virtual Camera». Si OBS está abierto con su propia cámara virtual, cerrala antes.",
                 t,
             ),
-            widgets::hrule(t),
+        ],
+        t,
+    );
+    let link_panel = widgets::section(
+        "Enlace para OBS",
+        vec![],
+        vec![
             chk_link,
             copy_link,
             widgets::note_text(
-                "En OBS: Fuentes → + → Navegador → pegá el enlace (ancho 1280, alto 720).",
+                "En OBS: Fuentes, +, Navegador, y pegá el enlace (ancho 1280, alto 720).",
                 t,
             ),
-            widgets::hrule(t),
-            widgets::form_row("Imagen en reposo", Box::new(idle_input), None, t),
+        ],
+        t,
+    );
+    let idle_panel = widgets::section(
+        "Imagen «Sin señal»",
+        vec![],
+        vec![
+            widgets::form_row("Archivo", Box::new(idle_input), None, t),
             Box::new(
                 Flex::row()
                     .full_width()
@@ -482,55 +430,53 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         )
     };
 
-    // Presets PTZ (3 encuadres rápidos + guardar posición actual)
-    let mut ptz_apply_row = Flex::row().full_width().min_width(0.0).gap(6.0);
-    let mut ptz_save_row = Flex::row().full_width().min_width(0.0).gap(6.0);
-    for (idx, preset) in s.cam_ptz_presets.iter().enumerate() {
-        let p = preset.clone();
-        let st_p = st.clone();
-        let active = s.cam_zoom_pct == p.zoom_pct
-            && s.cam_pan_x == p.pan_x
-            && s.cam_pan_y == p.pan_y;
-        ptz_apply_row = ptz_apply_row.child(Box::new(Button::styled(
-            if active { ButtonVariant::Primary } else { ButtonVariant::Secondary },
-            ButtonSize::Sm,
-            &p.name,
-            ButtonState::Normal,
-            move || {
-                {
-                    let mut sg = st_p.settings.borrow_mut();
-                    sg.cam_zoom_pct = p.zoom_pct;
-                    sg.cam_pan_x = p.pan_x;
-                    sg.cam_pan_y = p.pan_y;
-                }
-                st_p.video.set_ptz(p.zoom_pct, p.pan_x, p.pan_y);
-                st_p.schedule_save();
-                st_p.bump();
-            },
-        )));
-        let st_sv = st.clone();
-        let save_lbl = format!("Guardar en #{}", idx + 1);
-        ptz_save_row = ptz_save_row.child(Box::new(Button::styled(
-            ButtonVariant::Tertiary,
-            ButtonSize::Sm,
-            &save_lbl,
-            ButtonState::Normal,
-            move || {
-                {
-                    let mut sg = st_sv.settings.borrow_mut();
-                    let (z, px, py) = (sg.cam_zoom_pct, sg.cam_pan_x, sg.cam_pan_y);
-                    if let Some(slot) = sg.cam_ptz_presets.get_mut(idx) {
-                        slot.zoom_pct = z;
-                        slot.pan_x = px;
-                        slot.pan_y = py;
-                    }
-                }
-                st_sv.schedule_save();
-                st_sv.show_message("ok", &format!("Encuadre guardado en #{}", idx + 1));
-                st_sv.bump();
-            },
-        )));
-    }
+    // Tres encuadres guardados: aplicarlos, o pisar uno con el actual
+    let names: Vec<&str> = s.cam_ptz_presets.iter().map(|p| p.name.as_str()).collect();
+    let current = s.cam_ptz_presets.iter().position(|p| {
+        s.cam_zoom_pct == p.zoom_pct && s.cam_pan_x == p.pan_x && s.cam_pan_y == p.pan_y
+    });
+    let st_p = st.clone();
+    let ptz_apply_row = widgets::choices(
+        &names,
+        current,
+        move |idx| {
+            let Some(p) = st_p.settings.borrow().cam_ptz_presets.get(idx).cloned() else {
+                return;
+            };
+            {
+                let mut sg = st_p.settings.borrow_mut();
+                sg.cam_zoom_pct = p.zoom_pct;
+                sg.cam_pan_x = p.pan_x;
+                sg.cam_pan_y = p.pan_y;
+            }
+            st_p.video.set_ptz(p.zoom_pct, p.pan_x, p.pan_y);
+            st_p.schedule_save();
+            st_p.bump();
+        },
+        t,
+    );
+    let st_sv = st.clone();
+    let ptz_save_row = widgets::choices(
+        &names,
+        None,
+        move |idx| {
+            let name = {
+                let mut sg = st_sv.settings.borrow_mut();
+                let (z, px, py) = (sg.cam_zoom_pct, sg.cam_pan_x, sg.cam_pan_y);
+                let Some(slot) = sg.cam_ptz_presets.get_mut(idx) else {
+                    return;
+                };
+                slot.zoom_pct = z;
+                slot.pan_x = px;
+                slot.pan_y = py;
+                slot.name.clone()
+            };
+            st_sv.schedule_save();
+            st_sv.show_message("ok", &format!("Encuadre guardado en «{name}»"));
+            st_sv.bump();
+        },
+        t,
+    );
 
     let st_zoom = st.clone();
     let zoom_row = slider_row(
@@ -675,17 +621,30 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         },
     );
 
-    let fx_panel = widgets::panel(
-        "Encuadre PTZ y color (PC)",
+    let framing_panel = widgets::section(
+        "Encuadre en la PC",
         vec![Box::new(btn_fx_reset)],
         vec![
-            widgets::form_row("Encuadres", Box::new(ptz_apply_row), None, t),
-            Box::new(ptz_save_row),
-            widgets::hrule(t),
+            widgets::form_row("Usar", ptz_apply_row, None, t),
+            widgets::form_row("Guardar actual en", ptz_save_row, None, t),
             widgets::form_row("Zoom digital", zoom_row, None, t),
-            widgets::form_row("Pan X", pan_x_row, None, t),
-            widgets::form_row("Tilt Y", pan_y_row, None, t),
-            widgets::hrule(t),
+            widgets::form_row("Horizontal", pan_x_row, None, t),
+            widgets::form_row("Vertical", pan_y_row, None, t),
+            widgets::form_row(
+                "Girar",
+                seg_rot,
+                Some("Se suma al giro automático según cómo sostengas el celular."),
+                t,
+            ),
+            chk_mirror,
+        ],
+        t,
+    );
+    let viewer_panel = widgets::section("Visor", vec![], vec![chk_grid, chk_hide], t);
+    let color_panel = widgets::section(
+        "Color en la PC",
+        vec![],
+        vec![
             widgets::form_row("Brillo", bri_row, None, t),
             widgets::form_row("Contraste", con_row, None, t),
             widgets::form_row("Saturación", sat_row, None, t),
@@ -695,11 +654,56 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         t,
     );
 
-    widgets::columns(
-        vec![preview_panel, fx_panel],
-        3.0,
-        vec![image_panel, outputs_panel],
-        2.0,
-        content_w,
-    )
+    let tab = st.cam_tab.get();
+    let st_tab = st.clone();
+    let tabs = SegmentedControl::new(tab, move |idx| st_tab.cam_tab.set(idx))
+        .option("Imagen")
+        .option("Encuadre")
+        .option("Salida");
+    let mut out: Vec<BoxedWidget> = vec![Box::new(tabs)];
+    match tab {
+        0 => {
+            if phone::is_connected(st) {
+                let r = phone::camera_rows(st, t);
+                out.push(widgets::section(
+                    "En el teléfono",
+                    vec![],
+                    vec![
+                        r.iso,
+                        r.exposure,
+                        r.white_balance,
+                        r.antibanding,
+                        r.noise,
+                        r.ae_lock,
+                        r.stabilization,
+                    ],
+                    t,
+                ));
+            }
+            out.push(color_panel);
+        }
+        1 => out.extend([framing_panel, viewer_panel]),
+        _ => {
+            let (sw, sh) = st.video.source_size();
+            let signal = if sw > 0 && sh > 0 {
+                format!("{sw}×{sh} · {}", st.video.codec_name())
+            } else {
+                "Sin señal".to_string()
+            };
+            let mut stream = vec![widgets::form_row(
+                "Señal",
+                widgets::line(signal, t.ink, 12.5),
+                None,
+                t,
+            )];
+            if phone::is_connected(st) {
+                let r = phone::camera_rows(st, t);
+                stream.extend([r.aspect, r.codec, r.bitrate]);
+            }
+            stream.push(chk_hw);
+            out.push(widgets::section("Transmisión", vec![], stream, t));
+            out.extend([webcam_panel, link_panel, idle_panel]);
+        }
+    }
+    out
 }

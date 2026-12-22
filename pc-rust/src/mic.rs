@@ -1154,7 +1154,7 @@ impl MicEngine {
         let Some(dev) = device else {
             return Err(io::Error::new(
                 ErrorKind::NotFound,
-                "No hay salida de audio elegida (instalá VB-Cable o elegí una en Audio).",
+                "No hay salida de audio elegida (instalá VB-Cable o elegí una en Micrófono).",
             ));
         };
 

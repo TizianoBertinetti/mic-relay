@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::auth::SecureSocket;
 use crate::net_common::{Emit, EngineEvent, TcpChannelServer, AUTH_FAIL};
+use crate::phone_app::PhoneApk;
 
 pub const DEFAULT_CONTROL_PORT: u16 = 5009;
 pub const MAX_LINE: usize = 64 * 1024;
@@ -28,6 +29,8 @@ struct Inner {
     phone_state: Value,
     conn: Option<Arc<SecureSocket>>,
     outbox: Option<SyncSender<Vec<u8>>>,
+    /// APK que se ofreció en esta sesión: solo entonces se atienden los pedidos del teléfono.
+    update: Option<PhoneApk>,
     stop: Arc<AtomicBool>,
     emit: Emit,
 }
@@ -57,6 +60,7 @@ impl ControlServer {
                 phone_state: Value::Null,
                 conn: None,
                 outbox: None,
+                update: None,
                 stop: Arc::new(AtomicBool::new(false)),
                 emit,
             })),
@@ -158,6 +162,12 @@ impl ControlServer {
         }
     }
 
+    /// Ofrece actualizar la app; después el teléfono pide los pedazos de a uno.
+    pub fn offer_update(&self, apk: PhoneApk) -> bool {
+        self.inner.lock().unwrap().update = Some(apk);
+        self.send(&apk.offer())
+    }
+
     /// Encola una orden para el teléfono; `false` si no hay conexión o dejó de leer.
     pub fn send(&self, message: &Value) -> bool {
         let Ok(mut payload) = serde_json::to_vec(message) else {
@@ -189,6 +199,7 @@ impl ControlServer {
             inn.conn = Some(conn.clone());
             let (outbox, queued) = mpsc::sync_channel::<Vec<u8>>(OUTBOX_SIZE);
             inn.outbox = Some(outbox);
+            inn.update = None;
             let writer = conn.clone();
             let _ = thread::Builder::new()
                 .name("ctl-writer".to_string())
@@ -311,6 +322,35 @@ impl ControlServer {
                 let emit = inner.lock().unwrap().emit.clone();
                 emit(EngineEvent::ControlResult { ok, msg: text });
             }
+            "update_get" => {
+                let offset = msg.get("offset").and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
+                let inn = inner.lock().unwrap();
+                let (Some(apk), Some(outbox)) = (inn.update, inn.outbox.clone()) else {
+                    return;
+                };
+                let emit = inn.emit.clone();
+                drop(inn);
+                let Some(chunk) = apk.chunk(offset) else {
+                    return;
+                };
+                let _ = outbox.try_send(format!("{chunk}\n").into_bytes());
+                emit(EngineEvent::UpdateSent {
+                    sent: offset as usize,
+                    total: apk.bytes.len(),
+                });
+            }
+            "update_ready" | "update_error" => {
+                let error = (evt == "update_error").then(|| {
+                    let text = msg.get("msg").and_then(|v| v.as_str()).unwrap_or("Error desconocido");
+                    text.chars().take(200).collect()
+                });
+                let emit = {
+                    let mut inn = inner.lock().unwrap();
+                    inn.update = None;
+                    inn.emit.clone()
+                };
+                emit(EngineEvent::UpdateFinished { error });
+            }
             _ => {}
         }
     }
@@ -364,6 +404,46 @@ mod tests {
             }
         }
         assert!(rejected);
+        srv.stop();
+    }
+
+    #[test]
+    fn test_update_is_served_only_after_the_offer() {
+        let _guard = auth::test_global_key_guard();
+        let key_str = auth::new_key();
+        auth::set_key(&key_str);
+        let key = auth::decode_key(&key_str).unwrap();
+        let events = Arc::new(Mutex::new(Vec::<EngineEvent>::new()));
+        let ev_c = events.clone();
+        let srv = ControlServer::new(Arc::new(move |e| ev_c.lock().unwrap().push(e)));
+        let port = srv.start(0).unwrap();
+        let raw = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let phone = auth::client_handshake(raw, "ctl", &key).unwrap();
+        let read_line = || {
+            let (mut line, mut b) = (Vec::new(), [0u8; 1]);
+            while b[0] != b'\n' {
+                phone.read_exact(&mut b).unwrap();
+                line.push(b[0]);
+            }
+            serde_json::from_slice::<Value>(&line).unwrap()
+        };
+        // Pedir antes de la oferta no devuelve nada: lo primero que llega es la oferta
+        phone.send_all(b"{\"evt\":\"update_get\",\"offset\":0}\n{\"evt\":\"hello\",\"name\":\"P\"}\n").unwrap();
+        assert!(wait_until(|| srv.state() == "connected"));
+
+        let bytes: &'static [u8] = vec![9u8; crate::phone_app::CHUNK + 5].leak();
+        assert!(srv.offer_update(PhoneApk { version_code: 2, version: "1.1", bytes }));
+        assert_eq!(read_line()["action"], "offer");
+        phone.send_all(b"{\"evt\":\"update_get\",\"offset\":32768}\n").unwrap();
+        let chunk = read_line();
+        assert_eq!((&chunk["action"], &chunk["offset"]), (&json!("data"), &json!(32768)));
+
+        phone.send_all(b"{\"evt\":\"update_ready\"}\n").unwrap();
+        assert!(wait_until(|| events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, EngineEvent::UpdateFinished { error: None }))));
         srv.stop();
     }
 

@@ -20,6 +20,7 @@ cuentas, publicidad ni analíticas, y no manda nada a internet.
 - **Micrófono y cámara:** solo mientras transmitís; Android muestra una notificación fija todo ese tiempo.
 - **Notificaciones:** para esa notificación y el botón «Detener».
 - **Red y WiFi:** para conectarse a la PC y encontrarla en la red.
+- **Instalar apps:** solo para actualizar Mic Relay con la versión que manda tu PC; Android te pide confirmarlo.
 - **Escaneo del QR:** usa el escáner de Google Play Services; la imagen de la cámara no sale del teléfono.
 
 ## Lo que no hace

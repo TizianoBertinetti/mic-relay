@@ -1,9 +1,9 @@
-//! Página `04 Parlante`: teléfono como parlante de la PC (loopback WASAPI).
+//! Parlante: el teléfono como parlante de la PC (loopback WASAPI).
 
 use std::rc::Rc;
 
 use creamui::core::{BoxedWidget, Styled};
-use creamui::widgets::raw::RawText;
+use creamui::widgets::layout::Flex;
 use creamui::widgets::{Button, ButtonSize, ButtonState, ButtonVariant, Select};
 
 use crate::speaker;
@@ -11,7 +11,7 @@ use crate::ui::theme::UpliftoTokens;
 use crate::ui::widgets;
 use crate::ui::UiState;
 
-pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget {
+pub fn basic(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
     let s = st.settings.borrow().clone();
     let (avail, reason) = speaker::available();
     let (names, default_name) = st.spk_sources.borrow().clone();
@@ -81,61 +81,18 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         move || st_ref.refresh_spk_sources(),
     );
 
-    let spk_state = st.speaker.state();
-    let (badge_st, badge_txt) = match spk_state.as_str() {
-        "connected" => ("ok", "Teléfono conectado"),
-        "listening" => ("warn", "Esperando al teléfono"),
-        _ => ("idle", "Detenido"),
-    };
-    let spk_badge = widgets::status_badge(badge_txt, badge_st, t);
-
-    let spk_lvl = st.spk_level.get();
-    let spk_info = if spk_state == "connected" {
-        format!("{} · {:.0} kbps", st.speaker.format_text(), st.speaker.kbps())
-    } else {
-        "Sin conexión".to_string()
-    };
-
     let mut children: Vec<BoxedWidget> = vec![
-        chk_spk,
         widgets::form_row("Origen", Box::new(combo_spk), None, t),
-        widgets::form_row("Estado", spk_badge, None, t),
-        widgets::form_row("Nivel", widgets::meter_bar(spk_lvl, t), None, t),
-        widgets::form_row(
-            "Enlace",
-            Box::new(
-                RawText::new(&spk_info, t.ink_2, 12.5)
-                    .width("100%")
-                    .min_width(0.0),
-            ),
-            None,
-            t,
-        ),
+        chk_spk,
     ];
     if !avail {
         children.push(widgets::status_text("warn", &format!("△ {reason}"), t));
     }
 
-    let main_panel = widgets::panel("Teléfono como parlante", vec![Box::new(btn_ref)], children, t);
-
-    let how_panel = widgets::panel(
-        "Cómo funciona",
-        vec![],
-        vec![
-            Box::new(
-                RawText::new(
-                    "En la app del celular tocá «Iniciar parlante»: lo que suene en la PC se escucha también en el teléfono.",
-                    t.ink,
-                    13.0,
-                )
-                .width("100%")
-                .min_width(0.0),
-            ),
-            widgets::note_text("La PC sigue sonando; para escuchar solo en el celular, bajá el volumen de la PC.", t),
-            widgets::note_text("Hay una demora de ~100 ms: para ver video conviene tener el celular cerca.", t),
-        ],
+    children.push(widgets::note_text(
+        "La PC sigue sonando y en el celular llega ~100 ms después. Para escuchar solo en el celular, bajá el volumen de la PC.",
         t,
-    );
-
-    widgets::columns(vec![main_panel], 3.0, vec![how_panel], 2.0, content_w)
+    ));
+    children.push(Box::new(Flex::row().child(Box::new(btn_ref))));
+    children
 }

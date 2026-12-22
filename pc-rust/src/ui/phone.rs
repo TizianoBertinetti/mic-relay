@@ -1,4 +1,5 @@
-//! Página `05 Control`: maneja la cámara, el micrófono y el parlante del teléfono desde la PC.
+//! Control del teléfono desde la PC: estado que informa, comandos y los controles que usan
+//! las páginas de Cámara y Micrófono.
 
 use std::rc::Rc;
 
@@ -15,25 +16,8 @@ use crate::ui::widgets;
 use crate::ui::UiState;
 
 const MAX_JPEG_HEIGHT: u32 = 1440;
-
-fn phase_light(phase: &str) -> &'static str {
-    match phase {
-        "CONNECTING" => "warn",
-        "STREAMING" => "ok",
-        "RETRYING" => "error",
-        _ => "idle",
-    }
-}
-
-fn phase_text(phase: &str) -> &str {
-    match phase {
-        "IDLE" => "Detenido",
-        "CONNECTING" => "Conectando",
-        "STREAMING" => "Transmitiendo",
-        "RETRYING" => "Sin conexión",
-        other => other,
-    }
-}
+/// Desde esta temperatura se avisa y se ofrece bajar la calidad.
+const HOT_C: f64 = 43.0;
 
 fn active_camera_caps(st: &UiState) -> Value {
     let cams = st.ctl_cameras.borrow();
@@ -277,7 +261,7 @@ fn fill_sizes(st: &UiState, select_height: Option<u32>, select_fps: Option<u32>)
     st.ctl_fps_ctrl.select(fps_idx);
 }
 
-fn send_cmd(st: &UiState, msg: Value) {
+pub fn send_cmd(st: &UiState, msg: Value) {
     if !st.control.send(&msg) {
         *st.ctl_result.borrow_mut() = (
             "error".to_string(),
@@ -337,14 +321,97 @@ fn cam_params(st: &UiState) -> (bool, u32, u32, String) {
     (front, h, fps, codec)
 }
 
-pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget {
-    let connected = st.control.state() == "connected";
-    let hello = st.control.hello();
-    let name = hello
+pub fn is_connected(st: &UiState) -> bool {
+    st.control.state() == "connected"
+}
+
+/// Nombre del teléfono conectado al control; vacío si no hay ninguno.
+pub fn phone_name(st: &UiState) -> String {
+    st.control
+        .hello()
         .get("name")
         .and_then(|v| v.as_str())
         .unwrap_or("")
-        .to_string();
+        .trim()
+        .to_string()
+}
+
+/// Batería y temperatura que informa el teléfono, y si conviene avisar.
+pub fn battery(st: &UiState) -> Option<(String, bool)> {
+    battery_text(st.ctl_phone_state.borrow().get("battery")?)
+}
+
+fn battery_text(b: &Value) -> Option<(String, bool)> {
+    let pct = b.get("pct")?.as_i64().filter(|p| (0..=100).contains(p))?;
+    let charging = b.get("charging").and_then(|v| v.as_bool()).unwrap_or(false);
+    // 0 es lo que manda Android cuando no la conoce
+    let temp = b.get("temp_c").and_then(|v| v.as_f64()).filter(|c| *c > 1.0);
+    let mut txt = format!("{pct} %");
+    if charging {
+        txt.push_str(" cargando");
+    }
+    if let Some(c) = temp {
+        txt.push_str(&format!(" · {c:.0} °C"));
+    }
+    Some((txt, (pct <= 15 && !charging) || temp.is_some_and(|c| c >= HOT_C)))
+}
+
+/// Fase que informa el teléfono para un canal (`cam`, `mic` o `spk`).
+pub fn channel_phase(st: &UiState, channel: &str) -> Option<String> {
+    if !is_connected(st) {
+        return None;
+    }
+    let ps = st.ctl_phone_state.borrow();
+    let phase = ps.get(channel)?.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+    Some(if phase.is_empty() { "IDLE" } else { phase }.to_string())
+}
+
+pub fn camera_label(st: &UiState) -> String {
+    let cams = st.ctl_cameras.borrow();
+    cams.get(st.ctl_cam_ctrl.peek_selected())
+        .and_then(|c| c.get("label"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn mic_params(st: &UiState) -> (String, String) {
+    let mode = st.ctl_audio_mode.borrow().clone();
+    let key = st
+        .ctl_mic_keys
+        .borrow()
+        .get(st.ctl_mic_ctrl.peek_selected())
+        .cloned()
+        .unwrap_or_default();
+    (mode, key)
+}
+
+pub fn start_camera(st: &UiState) {
+    let (f, h, fps, c) = cam_params(st);
+    let cid = st.ctl_camera_id.borrow().clone();
+    send_cmd(
+        st,
+        json!({"cmd": "camera", "action": "start", "camera_id": cid, "front": f, "height": h, "fps": fps, "codec": c}),
+    );
+}
+
+pub fn start_mic(st: &UiState) {
+    let (mode, mic) = mic_params(st);
+    send_cmd(st, json!({"cmd": "mic", "action": "start", "mode": mode, "mic": mic}));
+}
+
+pub fn start_speaker(st: &UiState) {
+    send_cmd(st, json!({"cmd": "speaker", "action": "start"}));
+}
+
+pub fn stop(st: &UiState, cmd: &str) {
+    send_cmd(st, json!({"cmd": cmd, "action": "stop"}));
+}
+
+/// Panel «Control desde la PC»: datos del teléfono, batería y pantalla negra.
+pub fn build_panel(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
+    let connected = is_connected(st);
+    let name = phone_name(st);
     let pstate = st.ctl_phone_state.borrow().clone();
 
     let badge = if connected {
@@ -372,49 +439,37 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
             .min_width(0.0),
     )];
 
-    if connected {
-        if let Some(batt) = pstate.get("battery") {
-            let pct = batt.get("pct").and_then(|v| v.as_i64()).unwrap_or(-1);
-            let chg = batt.get("charging").and_then(|v| v.as_bool()).unwrap_or(false);
-            let temp = batt.get("temp_c").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            if pct >= 0 {
-                let icon = if chg { "Cargando" } else { "Batería" };
-                let label = if temp > 1.0 {
-                    format!("{icon} {pct}% · {temp:.1} °C")
-                } else {
-                    format!("{icon} {pct}%")
-                };
-                let level = if temp >= 43.0 || pct <= 15 { "warn" } else { "ok" };
-                let mut row = Flex::row()
-                    .full_width()
-                    .min_width(0.0)
-                    .gap(8.0)
-                    .align(Align::Center)
-                    .child(widgets::status_badge(&label, level, t));
-                if temp >= 43.0 {
-                    let st_cool = st.clone();
-                    row = row.child(Box::new(Button::styled(
-                        ButtonVariant::Secondary,
-                        ButtonSize::Sm,
-                        "Bajar a 1080p 30fps",
-                        ButtonState::Normal,
-                        move || {
-                            send_cmd(
-                                &st_cool,
-                                json!({
-                                    "cmd": "camera",
-                                    "action": "set",
-                                    "height": 1080,
-                                    "fps": 30,
-                                    "bitrate_profile": "eco"
-                                }),
-                            );
-                        },
-                    )));
-                }
-                phone_children.push(Box::new(row));
-            }
-        }
+    // La batería está siempre arriba; acá solo aparece la salida si se recalienta
+    let hot = pstate
+        .get("battery")
+        .and_then(|b| b.get("temp_c"))
+        .and_then(|v| v.as_f64())
+        .filter(|c| connected && *c >= HOT_C);
+    if let Some(c) = hot {
+        let st_cool = st.clone();
+        phone_children.push(widgets::status_text(
+            "warn",
+            &format!("△ El teléfono está a {c:.0} °C."),
+            t,
+        ));
+        phone_children.push(Box::new(Flex::row().child(Box::new(Button::styled(
+            ButtonVariant::Secondary,
+            ButtonSize::Sm,
+            "Bajar a 1080p 30fps",
+            ButtonState::Normal,
+            move || {
+                send_cmd(
+                    &st_cool,
+                    json!({
+                        "cmd": "camera",
+                        "action": "set",
+                        "height": 1080,
+                        "fps": 30,
+                        "bitrate_profile": "eco"
+                    }),
+                );
+            },
+        )))));
     }
 
     let st_blk = st.clone();
@@ -435,66 +490,43 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         t,
     ));
 
-    phone_children.push(widgets::note_text(
-        "En la app del celular tocá «Activar control desde la PC». Para iniciar la cámara o el micrófono desde cero, \
-         la app tiene que estar abierta en el teléfono; cambiar o detener lo que ya corre funciona aunque la pantalla esté apagada.",
-        t,
-    ));
-    phone_children.push(widgets::status_text(&res_st, &res_txt, t));
+    if !connected {
+        phone_children.push(widgets::note_text(
+            "En la app del celular tocá «Activar control remoto». Para iniciar algo desde cero, la app tiene que estar abierta.",
+            t,
+        ));
+    }
+    if !res_txt.is_empty() {
+        phone_children.push(widgets::status_text(&res_st, &res_txt, t));
+    }
 
-    let phone_panel = widgets::panel("Teléfono", vec![badge], phone_children, t);
+    widgets::section("Control desde la PC", vec![badge], phone_children, t)
+}
 
-    // --- Parlante ---
-    let spk_obj = pstate.get("spk");
-    let spk_phase = spk_obj
-        .and_then(|s| s.get("phase"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("IDLE");
-    let spk_detail = spk_obj
-        .and_then(|s| s.get("detail"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let spk_running = spk_phase != "IDLE";
-    let st_spk = st.clone();
-    let btn_spk = Button::styled(
-        if spk_running {
-            ButtonVariant::Destructive
-        } else {
-            ButtonVariant::Primary
-        },
-        ButtonSize::Md,
-        if spk_running {
-            "Detener parlante"
-        } else {
-            "Iniciar parlante"
-        },
-        ButtonState::Normal,
-        move || {
-            let action = if spk_running { "stop" } else { "start" };
-            send_cmd(&st_spk, json!({"cmd": "speaker", "action": action}));
-        },
-    )
-    .disabled(!connected);
+/// Controles de la cámara del teléfono, ya armados como filas de formulario.
+pub struct CameraRows {
+    pub lens: BoxedWidget,
+    pub aspect: BoxedWidget,
+    pub resolution: BoxedWidget,
+    pub fps: BoxedWidget,
+    pub codec: BoxedWidget,
+    pub bitrate: BoxedWidget,
+    pub quick_zoom: BoxedWidget,
+    pub zoom: BoxedWidget,
+    pub focus: BoxedWidget,
+    pub focus_dist: Option<BoxedWidget>,
+    pub iso: BoxedWidget,
+    pub exposure: BoxedWidget,
+    pub white_balance: BoxedWidget,
+    pub antibanding: BoxedWidget,
+    pub noise: BoxedWidget,
+    pub torch: BoxedWidget,
+    pub ae_lock: BoxedWidget,
+    pub stabilization: BoxedWidget,
+}
 
-    let spk_panel = widgets::panel(
-        "Parlante",
-        vec![widgets::status_badge(phase_text(spk_phase), phase_light(spk_phase), t)],
-        vec![
-            Box::new(
-                RawText::new(
-                    if spk_detail.is_empty() { "-" } else { spk_detail },
-                    t.ink_2,
-                    12.5,
-                )
-                .width("100%")
-                .min_width(0.0),
-            ),
-            Box::new(btn_spk),
-        ],
-        t,
-    );
-
-    // --- Cámara ---
+pub fn camera_rows(st: &Rc<UiState>, t: &UpliftoTokens) -> CameraRows {
+    let connected = is_connected(st);
     let lens_front = st.ctl_lens_front.get();
     let cameras_list = st.ctl_cameras.borrow().clone();
     let lens_ctrl: BoxedWidget = if !cameras_list.is_empty() {
@@ -700,7 +732,10 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         _ => 1,
     };
     let st_bp = st.clone();
-    let seg_bitrate = SegmentedControl::new(bp_idx, move |idx| {
+    let seg_bitrate = widgets::choices(
+        &["Ahorro", "Equilibrado", "Alta"],
+        Some(bp_idx),
+        move |idx| {
         if !connected {
             return;
         }
@@ -712,49 +747,9 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         *st_bp.ctl_bitrate_profile.borrow_mut() = next.to_string();
         send_cam_adv(&st_bp);
         st_bp.bump();
-    })
-    .option("Ahorro")
-    .option("Equilibrado")
-    .option("Alta");
-
-    let cam_obj = pstate.get("cam");
-    let cam_phase = cam_obj
-        .and_then(|s| s.get("phase"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("IDLE");
-    let cam_detail = cam_obj
-        .and_then(|s| s.get("detail"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let cam_running = cam_phase != "IDLE";
-    let st_cam = st.clone();
-    let btn_cam = Button::styled(
-        if cam_running {
-            ButtonVariant::Destructive
-        } else {
-            ButtonVariant::Primary
-        },
-        ButtonSize::Md,
-        if cam_running {
-            "Detener cámara"
-        } else {
-            "Iniciar cámara"
-        },
-        ButtonState::Normal,
-        move || {
-            if cam_running {
-                send_cmd(&st_cam, json!({"cmd": "camera", "action": "stop"}));
-            } else {
-                let (f, h, fps, c) = cam_params(&st_cam);
-                let cid = st_cam.ctl_camera_id.borrow().clone();
-                send_cmd(
-                    &st_cam,
-                    json!({"cmd": "camera", "action": "start", "camera_id": cid, "front": f, "height": h, "fps": fps, "codec": c}),
-                );
-            }
-        },
-    )
-    .disabled(!connected);
+    },
+        t,
+    );
 
     let has_flash = lens_caps
         .get("has_flash")
@@ -931,7 +926,10 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         _ => 0,
     };
     let st_wb = st.clone();
-    let seg_wb = SegmentedControl::new(wb_idx, move |idx| {
+    let seg_wb = widgets::choices(
+        &["Auto", "Día", "Nublado", "Tungsteno", "Fluorescente", "Sombra"],
+        Some(wb_idx),
+        move |idx| {
         if !connected {
             return;
         }
@@ -946,13 +944,9 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         *st_wb.ctl_wb.borrow_mut() = next.to_string();
         send_cam_adv(&st_wb);
         st_wb.bump();
-    })
-    .option("Auto")
-    .option("Día")
-    .option("Nub.")
-    .option("Tung.")
-    .option("Fluor.")
-    .option("Sombra");
+    },
+        t,
+    );
 
     // Enfoque (Auto / Manual + Reenfocar + Distancia manual)
     let focus_mode_cur = st.ctl_focus_mode.borrow().clone();
@@ -1022,7 +1016,10 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
     let iso_cur = st.ctl_iso.get();
     let iso_idx = iso_vals.iter().position(|&v| v == iso_cur).unwrap_or(0);
     let st_iso = st.clone();
-    let seg_iso = SegmentedControl::new(iso_idx, move |idx| {
+    let seg_iso = widgets::choices(
+        &["Auto", "100", "200", "400", "800", "1600", "3200"],
+        Some(iso_idx),
+        move |idx| {
         if !connected {
             return;
         }
@@ -1031,14 +1028,9 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
             send_cam_adv(&st_iso);
             st_iso.bump();
         }
-    })
-    .option("Auto")
-    .option("100")
-    .option("200")
-    .option("400")
-    .option("800")
-    .option("1600")
-    .option("3200");
+    },
+        t,
+    );
 
     // Anti-parpadeo (50 Hz Argentina / 60 Hz)
     let ab_cur = st.ctl_antibanding.borrow().clone();
@@ -1049,7 +1041,10 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         _ => 0,
     };
     let st_ab = st.clone();
-    let seg_ab = SegmentedControl::new(ab_idx, move |idx| {
+    let seg_ab = widgets::choices(
+        &["Auto", "50 Hz", "60 Hz", "Apagado"],
+        Some(ab_idx),
+        move |idx| {
         if !connected {
             return;
         }
@@ -1062,11 +1057,9 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         *st_ab.ctl_antibanding.borrow_mut() = next.to_string();
         send_cam_adv(&st_ab);
         st_ab.bump();
-    })
-    .option("Auto")
-    .option("50 Hz")
-    .option("60 Hz")
-    .option("Off");
+    },
+        t,
+    );
 
     // Reducción de ruido de cámara
     let nr_cur = st.ctl_nr_mode.borrow().clone();
@@ -1076,7 +1069,10 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         _ => 0,
     };
     let st_nr = st.clone();
-    let seg_nr = SegmentedControl::new(nr_idx, move |idx| {
+    let seg_nr = widgets::choices(
+        &["Rápida", "Alta", "Apagado"],
+        Some(nr_idx),
+        move |idx| {
         if !connected {
             return;
         }
@@ -1088,10 +1084,9 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         *st_nr.ctl_nr_mode.borrow_mut() = next.to_string();
         send_cam_adv(&st_nr);
         st_nr.bump();
-    })
-    .option("Rápida")
-    .option("Alta")
-    .option("Off");
+    },
+        t,
+    );
 
     let st_stab = st.clone();
     let chk_stab = widgets::labeled_checkbox(
@@ -1108,55 +1103,41 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         t,
     );
 
-    let mut cam_children: Vec<BoxedWidget> = vec![
-        widgets::form_row("Cámara / Lente", lens_ctrl, None, t),
-        widgets::form_row("Formato", Box::new(seg_aspect), None, t),
-        widgets::form_row("Resolución", Box::new(sel_res), None, t),
-        widgets::form_row("Cuadros/s", Box::new(sel_fps), None, t),
-        widgets::form_row("Códec", Box::new(seg_codec), None, t),
-        widgets::form_row("Bitrate", Box::new(seg_bitrate), None, t),
-        widgets::form_row(
-            "Estado",
-            Box::new(
-                RawText::new(
-                    if cam_detail.is_empty() { "-" } else { cam_detail },
-                    t.ink_2,
-                    12.5,
-                )
-                .width("100%")
-                .min_width(0.0),
-            ),
-            None,
-            t,
-        ),
-        Box::new(btn_cam),
-        widgets::hrule(t),
-        widgets::form_row("Lente rápida", Box::new(quick_zoom_row), None, t),
-        widgets::form_row("Zoom lente", Box::new(zoom_row), None, t),
-        widgets::form_row("Enfoque", Box::new(focus_row), None, t),
-    ];
-    if focus_mode_cur == "manual" {
-        cam_children.push(widgets::form_row("Dist. foco", Box::new(focus_dist_row), None, t));
+    CameraRows {
+        lens: widgets::form_row("Lente", lens_ctrl, None, t),
+        aspect: widgets::form_row("Formato", Box::new(seg_aspect), None, t),
+        resolution: widgets::form_row("Resolución", Box::new(sel_res), None, t),
+        fps: widgets::form_row("Cuadros/s", Box::new(sel_fps), None, t),
+        codec: widgets::form_row("Códec", Box::new(seg_codec), None, t),
+        bitrate: widgets::form_row("Bitrate", seg_bitrate, None, t),
+        quick_zoom: widgets::form_row("Zoom rápido", Box::new(quick_zoom_row), None, t),
+        zoom: widgets::form_row("Zoom", Box::new(zoom_row), None, t),
+        focus: widgets::form_row("Enfoque", Box::new(focus_row), None, t),
+        focus_dist: (focus_mode_cur == "manual")
+            .then(|| widgets::form_row("Distancia", Box::new(focus_dist_row), None, t)),
+        iso: widgets::form_row("ISO", seg_iso, None, t),
+        exposure: widgets::form_row("Exposición", Box::new(ev_row), None, t),
+        white_balance: widgets::form_row("Bal. blancos", seg_wb, None, t),
+        antibanding: widgets::form_row("Anti-parpadeo", seg_ab, None, t),
+        noise: widgets::form_row("Red. ruido", seg_nr, None, t),
+        torch: chk_torch,
+        ae_lock: chk_ae,
+        stabilization: chk_stab,
     }
-    cam_children.extend([
-        widgets::form_row("ISO", Box::new(seg_iso), None, t),
-        widgets::form_row("Exposición", Box::new(ev_row), None, t),
-        widgets::form_row("Bal. blancos", Box::new(seg_wb), None, t),
-        widgets::form_row("Anti-parpadeo", Box::new(seg_ab), None, t),
-        widgets::form_row("Red. ruido", Box::new(seg_nr), None, t),
-        chk_torch,
-        chk_ae,
-        chk_stab,
-    ]);
+}
 
-    let cam_panel = widgets::panel(
-        "Cámara",
-        vec![widgets::status_badge(phase_text(cam_phase), phase_light(cam_phase), t)],
-        cam_children,
-        t,
-    );
+pub fn mic_input_row(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
+    mic_rows(st, t).0
+}
 
-    // --- Micrófono ---
+pub fn mic_mode_row(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
+    mic_rows(st, t).1
+}
+
+/// Entrada y modo de envío del micrófono del teléfono.
+fn mic_rows(st: &Rc<UiState>, t: &UpliftoTokens) -> (BoxedWidget, BoxedWidget) {
+    let connected = is_connected(st);
+    let hello = st.control.hello();
     let audio_mode = st.ctl_audio_mode.borrow().clone();
     let mode_idx = match audio_mode.as_str() {
         "opus" => 1,
@@ -1225,80 +1206,54 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         .flex_grow(1.0)
         .flex_shrink(1.0);
 
-    let mic_obj = pstate.get("mic");
-    let mic_phase = mic_obj
-        .and_then(|s| s.get("phase"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("IDLE");
-    let mic_detail = mic_obj
-        .and_then(|s| s.get("detail"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let mic_running = mic_phase != "IDLE";
-    let st_mic = st.clone();
-    let btn_mic = Button::styled(
-        if mic_running {
-            ButtonVariant::Destructive
-        } else {
-            ButtonVariant::Primary
-        },
-        ButtonSize::Md,
-        if mic_running {
-            "Detener micrófono"
-        } else {
-            "Iniciar micrófono"
-        },
-        ButtonState::Normal,
-        move || {
-            if mic_running {
-                send_cmd(&st_mic, json!({"cmd": "mic", "action": "stop"}));
-            } else {
-                let mode = st_mic.ctl_audio_mode.borrow().clone();
-                let mic_key = st_mic
-                    .ctl_mic_keys
-                    .borrow()
-                    .get(st_mic.ctl_mic_ctrl.peek_selected())
-                    .cloned()
-                    .unwrap_or_default();
-                send_cmd(
-                    &st_mic,
-                    json!({"cmd": "mic", "action": "start", "mode": mode, "mic": mic_key}),
-                );
-            }
-        },
+    (
+        widgets::form_row("Entrada", Box::new(sel_mic), None, t),
+        widgets::form_row(
+            "Envío",
+            Box::new(seg_mode),
+            Some("PCM: máxima calidad. Opus TCP: ~10 veces menos datos. Opus UDP: menor demora."),
+            t,
+        ),
     )
-    .disabled(!connected);
+}
 
-    let mic_panel = widgets::panel(
-        "Micrófono",
-        vec![widgets::status_badge(phase_text(mic_phase), phase_light(mic_phase), t)],
-        vec![
-            widgets::form_row("Modo", Box::new(seg_mode), None, t),
-            widgets::form_row("Entrada", Box::new(sel_mic), None, t),
-            widgets::form_row(
-                "Estado",
-                Box::new(
-                    RawText::new(
-                        if mic_detail.is_empty() { "-" } else { mic_detail },
-                        t.ink_2,
-                        12.5,
-                    )
-                    .width("100%")
-                    .min_width(0.0),
-                ),
-                None,
-                t,
-            ),
-            Box::new(btn_mic),
-        ],
+/// Lo que se muestra en lugar de los controles cuando el teléfono no dejó que la PC lo maneje.
+pub fn missing_note(t: &UpliftoTokens) -> BoxedWidget {
+    widgets::status_text(
+        "warn",
+        "△ Para manejarlo desde acá, abrí la app en el teléfono y tocá «Activar control remoto».",
         t,
-    );
-
-    widgets::columns(
-        vec![phone_panel, spk_panel],
-        2.0,
-        vec![cam_panel, mic_panel],
-        3.0,
-        content_w,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bateria_con_y_sin_temperatura() {
+        let txt = |v| battery_text(&v);
+        assert_eq!(
+            txt(json!({"pct": 80, "charging": false, "temp_c": 31.4})),
+            Some(("80 % · 31 °C".to_string(), false))
+        );
+        assert_eq!(
+            txt(json!({"pct": 80, "charging": true, "temp_c": 0.0})),
+            Some(("80 % cargando".to_string(), false))
+        );
+    }
+
+    #[test]
+    fn bateria_avisa_por_poca_carga_o_calor() {
+        let warn = |v| battery_text(&v).map(|(_, w)| w);
+        assert_eq!(warn(json!({"pct": 12})), Some(true));
+        assert_eq!(warn(json!({"pct": 12, "charging": true})), Some(false));
+        assert_eq!(warn(json!({"pct": 90, "temp_c": 44.0})), Some(true));
+    }
+
+    #[test]
+    fn bateria_desconocida_no_se_muestra() {
+        assert_eq!(battery_text(&json!({"pct": -1})), None);
+        assert_eq!(battery_text(&json!({})), None);
+    }
 }

@@ -7,7 +7,7 @@ object ControlCommands {
     val FPS = 1..240
     val CODECS = setOf("h264", "hevc", "jpeg")
     val MODES = setOf("pcm", "opus", "udp")
-    val ACTIONS = setOf("", "start", "stop", "set", "refocus")
+    val ACTIONS = setOf("", "start", "stop", "set", "refocus", "offer", "data")
     private const val MAX_MIC_KEY = 120
 
     /** null si la orden se puede aplicar; si no, por qué no. */

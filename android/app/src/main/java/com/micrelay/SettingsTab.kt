@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
@@ -106,6 +107,7 @@ internal fun SettingsTab(
                 style = KeyStyle.Ghost,
                 onClick = { requestIgnoreBatteryOptimizations(context) },
             )
+            Note(stringResource(R.string.app_version, remember { Updater.installedVersion(context).second }))
         }
     }
 }

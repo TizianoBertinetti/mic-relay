@@ -1,4 +1,4 @@
-//! Página `01 Audio`: salida hacia VB-Cable, tono de prueba y latencia.
+//! Micrófono: volumen, efectos, entrada del teléfono, salida hacia VB-Cable, latencia y atajos.
 
 use std::rc::Rc;
 use std::thread;
@@ -6,22 +6,21 @@ use std::thread;
 use creamui::core::{BoxedWidget, Styled};
 use creamui::widgets::layout::{Align, Flex, Wrap};
 use creamui::widgets::raw::RawText;
-use creamui::widgets::{Button, ButtonSize, ButtonState, ButtonVariant, NumberInput, Select};
+use creamui::widgets::{
+    Button, ButtonSize, ButtonState, ButtonVariant, NumberInput, Select, Slider,
+};
 
 use crate::mic;
 use crate::net_common::EngineEvent;
 use crate::ui::theme::UpliftoTokens;
-use crate::ui::widgets;
-use crate::ui::{UiMsg, UiState, VBCABLE_URL};
+use crate::ui::{page_settings, page_voice, phone, widgets, Stage, UiMsg, UiState, VBCABLE_URL};
 
-pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, _content_w: f32) -> BoxedWidget {
+/// Lo que más se toca: volumen, efecto de voz y cuándo se escucha.
+pub fn basic(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
     let s = st.settings.borrow().clone();
-    let devices = st.devices.borrow().clone();
-    let cable = mic::find_cable(&devices);
-
+    let cable = mic::find_cable(&st.devices.borrow());
     let mut cols: Vec<BoxedWidget> = Vec::new();
-
-    if cable.is_none() {
+    if cable.is_none() && s.device.is_empty() {
         let st_open = st.clone();
         let btn_vb = Button::styled(
             ButtonVariant::Primary,
@@ -30,7 +29,7 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, _content_w: f32) -> BoxedWidge
             ButtonState::Normal,
             move || st_open.open_url(VBCABLE_URL),
         );
-        cols.push(widgets::panel(
+        cols.push(widgets::section(
             "¿No tenés cable virtual?",
             vec![],
             vec![
@@ -49,11 +48,136 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, _content_w: f32) -> BoxedWidge
         ));
     }
 
+    let st_gain = st.clone();
+    let gain_slider = Slider::new((s.gain_pct as f32 / 300.0).clamp(0.0, 1.0), move |val| {
+        let pct = (val * 300.0).round() as i32;
+        st_gain.mic.set_gain(pct as f32 / 100.0);
+        st_gain.settings.borrow_mut().gain_pct = pct;
+        st_gain.schedule_save();
+        st_gain.bump();
+    })
+    .width("100%")
+    .min_width(0.0)
+    .flex_grow(1.0)
+    .flex_shrink(1.0);
+
+    let gain_row = Flex::row()
+        .full_width()
+        .min_width(0.0)
+        .gap(10.0)
+        .align(Align::Center)
+        .child(Box::new(gain_slider))
+        .child(Box::new(
+            RawText::new(format!("{} %", s.gain_pct), t.ink_2, 12.5)
+                .width(48.0)
+                .flex_shrink(0.0),
+        ));
+
+    cols.push(widgets::form_row("Volumen", Box::new(gain_row), None, t));
+
+    let voices = st.all_voices();
+    let names: Vec<&str> = voices.iter().map(|v| v.name.as_str()).collect();
+    let ids: Vec<String> = voices.iter().map(|v| v.id.clone()).collect();
+    let st_voice = st.clone();
+    let sel_voice = Select::controlled(&names, st.voice_select.clone())
+        .on_select(move |idx| {
+            if let Some(id) = ids.get(idx) {
+                page_voice::select_voice(&st_voice, id);
+            }
+        })
+        .width("100%")
+        .min_width(0.0)
+        .flex_grow(1.0)
+        .flex_shrink(1.0);
+    let editing = st.stage.get() == Stage::Voice;
+    let st_edit = st.clone();
+    let btn_edit = Button::styled(
+        ButtonVariant::Secondary,
+        ButtonSize::Sm,
+        if editing { "Cerrar editor" } else { "Editar" },
+        ButtonState::Normal,
+        move || st_edit.show_stage(if editing { Stage::Camera } else { Stage::Voice }),
+    )
+    .flex_shrink(0.0);
+    cols.push(widgets::form_row(
+        "Efecto de voz",
+        Box::new(
+            Flex::row()
+                .full_width()
+                .min_width(0.0)
+                .gap(8.0)
+                .align(Align::Center)
+                .child(Box::new(sel_voice))
+                .child(Box::new(btn_edit)),
+        ),
+        (!s.voice_enabled).then_some("Los efectos están apagados: se prenden en el editor."),
+        t,
+    ));
+
+    let st_ptt = st.clone();
+    let with_key = format!("Con la tecla {}", s.ptt_key);
+    cols.push(widgets::form_row(
+        "Se escucha",
+        widgets::choices(
+            &["Siempre", &with_key],
+            Some(usize::from(s.ptt_enabled)),
+            move |idx| {
+                let on = idx == 1;
+                if st_ptt.settings.borrow().ptt_enabled == on {
+                    return;
+                }
+                st_ptt.settings.borrow_mut().ptt_enabled = on;
+                st_ptt.apply_hotkeys_config();
+                if !on {
+                    // El push-to-talk lo dejaba silenciado entre pulsaciones
+                    st_ptt.mic.set_muted(false);
+                    st_ptt.settings.borrow_mut().muted = false;
+                    st_ptt.sync_overlay();
+                }
+                st_ptt.refresh_tray();
+                st_ptt.schedule_save();
+                st_ptt.bump();
+            },
+            t,
+        ),
+        None,
+        t,
+    ));
+
+    if phone::is_connected(st) {
+        cols.push(phone::mic_input_row(st, t));
+    }
+    cols
+}
+
+pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
+    let s = st.settings.borrow().clone();
+    let devices = st.devices.borrow().clone();
+    let cable = mic::find_cable(&devices);
+    let mut cols: Vec<BoxedWidget> = Vec::new();
+
+    let mode = st.mic.mode_name();
+    let audio_info = if st.mic.state() == "connected" && !mode.is_empty() {
+        let lost = st.mic.lost();
+        let lost_txt = if lost > 0 {
+            format!(" · perdidos {lost}")
+        } else {
+            String::new()
+        };
+        format!(
+            "{mode} · {:.0} kbps · búfer {} ms{lost_txt}",
+            st.mic.kbps(),
+            st.mic.buffer_ms()
+        )
+    } else {
+        "Sin audio".to_string()
+    };
+
     // Opciones del combo de salidas
     let mut labels: Vec<String> = Vec::new();
     let mut keys: Vec<String> = Vec::new();
     labels.push(match &cable {
-        Some(c) => format!("Automático ({})", c.name),
+        Some(_) => "Automático (VB-Cable)".to_string(),
         None => "Automático (sin CABLE Input)".to_string(),
     });
     keys.push(String::new());
@@ -75,7 +199,7 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, _content_w: f32) -> BoxedWidge
             let key = keys_c.get(idx).cloned().unwrap_or_default();
             st_sel.settings.borrow_mut().device = key;
             st_sel.schedule_save();
-            st_sel.restart_if_running();
+            st_sel.restart_mic();
             st_sel.bump();
         })
         .width("100%")
@@ -141,7 +265,7 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, _content_w: f32) -> BoxedWidge
         .child(cable_badge)
         .child(Box::new(btn_tone));
 
-    cols.push(widgets::panel(
+    cols.push(widgets::section(
         "Salida de audio",
         vec![Box::new(btn_refresh)],
         vec![
@@ -187,10 +311,17 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, _content_w: f32) -> BoxedWidge
         t,
     );
 
-    cols.push(widgets::panel(
-        "Latencia",
-        vec![],
-        vec![
+    let mut latency: Vec<BoxedWidget> = Vec::new();
+    if phone::is_connected(st) {
+        latency.push(phone::mic_mode_row(st, t));
+    }
+    latency.push(widgets::form_row(
+        "Enlace",
+        Box::new(RawText::new(&audio_info, t.ink_2, 12.5).width("100%").min_width(0.0)),
+        None,
+        t,
+    ));
+    latency.extend([
             widgets::form_row(
                 "Búfer mínimo",
                 Box::new(lat_row),
@@ -202,14 +333,9 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, _content_w: f32) -> BoxedWidge
                 "Adaptativo: el búfer sube solo cuando la red falla y vuelve a bajar cuando se estabiliza.",
                 t,
             ),
-        ],
-        t,
-    ));
+    ]);
+    cols.push(widgets::section("Envío y demora", vec![], latency, t));
 
-    Box::new(
-        Flex::column()
-            .full_width()
-            .gap(14.0)
-            .with_children(cols),
-    )
+    cols.push(page_settings::shortcuts_panel(st, t));
+    cols
 }

@@ -1,4 +1,4 @@
-//! Página `07 Ajustes`: tema claro/oscuro, puertos, descubrimiento, bandeja e inicio con Windows.
+//! Sistema: tema, inicio con Windows y puertos. También los atajos del micrófono.
 
 use std::rc::Rc;
 
@@ -11,10 +11,9 @@ use creamui::widgets::{
 
 use crate::settings;
 use crate::ui::theme::UpliftoTokens;
-use crate::ui::widgets;
-use crate::ui::UiState;
+use crate::ui::{widgets, Stage, UiState};
 
-pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget {
+pub fn basic(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
     let s = st.settings.borrow().clone();
 
     // --- Apariencia ---
@@ -27,55 +26,6 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
     .option("Claro")
     .option("Oscuro");
 
-    let appearance_panel = widgets::panel(
-        "Apariencia",
-        vec![],
-        vec![widgets::form_row("Tema", Box::new(seg_theme), None, t)],
-        t,
-    );
-
-    // --- Puertos y comportamiento ---
-    let num_mic = NumberInput::new(&st.port_mic_ctrl, s.port as f64, |_| {})
-        .bounds(Some(1024.0), Some(65535.0))
-        .step(1.0)
-        .precision(0);
-    let num_cam = NumberInput::new(&st.port_cam_ctrl, s.cam_port as f64, |_| {})
-        .bounds(Some(1024.0), Some(65535.0))
-        .step(1.0)
-        .precision(0);
-    let num_spk = NumberInput::new(&st.port_spk_ctrl, s.speaker_port as f64, |_| {})
-        .bounds(Some(1024.0), Some(65535.0))
-        .step(1.0)
-        .precision(0);
-    let num_ctl = NumberInput::new(&st.port_ctl_ctrl, s.control_port as f64, |_| {})
-        .bounds(Some(1024.0), Some(65535.0))
-        .step(1.0)
-        .precision(0);
-    let num_obs = NumberInput::new(&st.port_obs_ctrl, s.obs_link_port as f64, |_| {})
-        .bounds(Some(1024.0), Some(65535.0))
-        .step(1.0)
-        .precision(0);
-
-    let parse_port = |txt: &str| -> Option<u16> {
-        let v = txt.trim().parse::<u16>().ok()?;
-        (1024..=65535).contains(&v).then_some(v)
-    };
-    let dirty_ports = parse_port(&st.port_mic_ctrl.value()) != Some(s.port)
-        || parse_port(&st.port_cam_ctrl.value()) != Some(s.cam_port)
-        || parse_port(&st.port_spk_ctrl.value()) != Some(s.speaker_port)
-        || parse_port(&st.port_ctl_ctrl.value()) != Some(s.control_port)
-        || parse_port(&st.port_obs_ctrl.value()) != Some(s.obs_link_port);
-
-    let st_apply = st.clone();
-    let btn_apply_ports = Button::styled(
-        ButtonVariant::Primary,
-        ButtonSize::Sm,
-        "Aplicar puertos",
-        ButtonState::Normal,
-        move || apply_ports(&st_apply),
-    )
-    .disabled(!dirty_ports);
-
     let st_auto = st.clone();
     let chk_auto = widgets::labeled_checkbox(
         "Empezar a escuchar al abrir la aplicación",
@@ -85,24 +35,6 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
             st_auto.settings.borrow_mut().auto_listen = v;
             st_auto.schedule_save();
             st_auto.bump();
-        },
-        t,
-    );
-
-    let st_disc = st.clone();
-    let chk_discovery = widgets::labeled_checkbox(
-        "Permitir que el celular encuentre esta PC en la red",
-        s.discovery_enabled,
-        true,
-        move |v| {
-            st_disc.settings.borrow_mut().discovery_enabled = v;
-            if v {
-                st_disc.beacon.borrow_mut().start();
-            } else {
-                st_disc.beacon.borrow_mut().stop();
-            }
-            st_disc.schedule_save();
-            st_disc.bump();
         },
         t,
     );
@@ -145,59 +77,115 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         t,
     );
 
-    let startup_panel = widgets::panel(
-        "Receptor e inicio",
+    let viewing = st.stage.get() == Stage::Log;
+    let st_log = st.clone();
+    let btn_log = Button::styled(
+        ButtonVariant::Secondary,
+        ButtonSize::Sm,
+        if viewing { "Cerrar registro" } else { "Ver registro" },
+        ButtonState::Normal,
+        move || st_log.show_stage(if viewing { Stage::Camera } else { Stage::Log }),
+    );
+    vec![
+        widgets::form_row("Tema", Box::new(seg_theme), None, t),
+        chk_startup,
+        chk_auto,
+        chk_tray,
+        widgets::note_text("El cambio de la bandeja se aplica al reiniciar Mic Relay.", t),
+        Box::new(Flex::row().child(Box::new(btn_log))),
+    ]
+}
+
+/// Puertos y si la PC se anuncia en la red.
+pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
+    let s = st.settings.borrow().clone();
+    let st_disc = st.clone();
+    let chk_discovery = widgets::labeled_checkbox(
+        "Permitir que el celular encuentre esta PC en la red",
+        s.discovery_enabled,
+        true,
+        move |v| {
+            st_disc.settings.borrow_mut().discovery_enabled = v;
+            if v {
+                st_disc.beacon.borrow_mut().start();
+            } else {
+                st_disc.beacon.borrow_mut().stop();
+            }
+            st_disc.schedule_save();
+            st_disc.bump();
+        },
+        t,
+    );
+
+    vec![chk_discovery, build_ports(st, t)]
+}
+
+fn build_ports(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
+    let s = st.settings.borrow().clone();
+
+    let num_mic = NumberInput::new(&st.port_mic_ctrl, s.port as f64, |_| {})
+        .bounds(Some(1024.0), Some(65535.0))
+        .step(1.0)
+        .precision(0);
+    let num_cam = NumberInput::new(&st.port_cam_ctrl, s.cam_port as f64, |_| {})
+        .bounds(Some(1024.0), Some(65535.0))
+        .step(1.0)
+        .precision(0);
+    let num_spk = NumberInput::new(&st.port_spk_ctrl, s.speaker_port as f64, |_| {})
+        .bounds(Some(1024.0), Some(65535.0))
+        .step(1.0)
+        .precision(0);
+    let num_ctl = NumberInput::new(&st.port_ctl_ctrl, s.control_port as f64, |_| {})
+        .bounds(Some(1024.0), Some(65535.0))
+        .step(1.0)
+        .precision(0);
+    let num_obs = NumberInput::new(&st.port_obs_ctrl, s.obs_link_port as f64, |_| {})
+        .bounds(Some(1024.0), Some(65535.0))
+        .step(1.0)
+        .precision(0);
+
+    let parse_port = |txt: &str| -> Option<u16> {
+        let v = txt.trim().parse::<u16>().ok()?;
+        (1024..=65535).contains(&v).then_some(v)
+    };
+    let dirty_ports = parse_port(&st.port_mic_ctrl.value()) != Some(s.port)
+        || parse_port(&st.port_cam_ctrl.value()) != Some(s.cam_port)
+        || parse_port(&st.port_spk_ctrl.value()) != Some(s.speaker_port)
+        || parse_port(&st.port_ctl_ctrl.value()) != Some(s.control_port)
+        || parse_port(&st.port_obs_ctrl.value()) != Some(s.obs_link_port);
+
+    let st_apply = st.clone();
+    let btn_apply_ports = Button::styled(
+        ButtonVariant::Primary,
+        ButtonSize::Sm,
+        "Aplicar puertos",
+        ButtonState::Normal,
+        move || apply_ports(&st_apply),
+    )
+    .disabled(!dirty_ports);
+
+    widgets::section(
+        "Puertos",
         vec![Box::new(btn_apply_ports)],
         vec![
             widgets::form_row(
-                "Puerto del micrófono",
+                "Micrófono",
                 Box::new(num_mic),
                 Some("El mismo que en la app del celular. Por defecto 5005."),
                 t,
             ),
-            widgets::form_row(
-                "Puerto de la cámara",
-                Box::new(num_cam),
-                Some("Por defecto 5006."),
-                t,
-            ),
-            widgets::form_row(
-                "Puerto del parlante",
-                Box::new(num_spk),
-                Some("Por defecto 5008."),
-                t,
-            ),
-            widgets::form_row(
-                "Puerto de control",
-                Box::new(num_ctl),
-                Some("Por defecto 5009."),
-                t,
-            ),
-            widgets::form_row(
-                "Puerto enlace OBS",
-                Box::new(num_obs),
-                Some("Por defecto 5007."),
-                t,
-            ),
-            widgets::hrule(t),
-            chk_auto,
-            chk_discovery,
-            chk_tray,
-            chk_startup,
-            Box::new(
-                RawText::new(
-                    "Si cambiás «Seguir funcionando en la bandeja», se aplicará al cerrar/reiniciar.",
-                    t.ink_3,
-                    11.5,
-                )
-                .width("100%")
-                .min_width(0.0),
-            ),
+            widgets::form_row("Cámara", Box::new(num_cam), Some("Por defecto 5006."), t),
+            widgets::form_row("Enlace OBS", Box::new(num_obs), Some("Por defecto 5007."), t),
+            widgets::form_row("Parlante", Box::new(num_spk), Some("Por defecto 5008."), t),
+            widgets::form_row("Control", Box::new(num_ctl), Some("Por defecto 5009."), t),
         ],
         t,
-    );
+    )
+}
 
-    // --- Atajos e indicador ---
+/// Atajos globales, push-to-talk e indicador flotante. Se muestra en el detalle de Micrófono.
+pub fn shortcuts_panel(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
+    let s = st.settings.borrow().clone();
     let st_hk = st.clone();
     let chk_hk = widgets::labeled_checkbox(
         "Atajos globales (Ctrl+Shift+M silenciar, Ctrl+Shift+P preset)",
@@ -208,20 +196,6 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
             st_hk.apply_hotkeys_config();
             st_hk.schedule_save();
             st_hk.bump();
-        },
-        t,
-    );
-
-    let st_ptt = st.clone();
-    let chk_ptt = widgets::labeled_checkbox(
-        "Push-to-Talk (mantener tecla para hablar)",
-        s.ptt_enabled,
-        true,
-        move |v| {
-            st_ptt.settings.borrow_mut().ptt_enabled = v;
-            st_ptt.apply_hotkeys_config();
-            st_ptt.schedule_save();
-            st_ptt.bump();
         },
         t,
     );
@@ -286,14 +260,13 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         t,
     );
 
-    let hotkeys_panel = widgets::panel(
+    widgets::section(
         "Atajos e indicador",
         vec![],
         vec![
             chk_hk,
-            chk_ptt,
             widgets::form_row(
-                "Tecla Push-to-Talk",
+                "Tecla para hablar",
                 Box::new(ptt_key_row),
                 Some("Acepta cualquier tecla del teclado o botones laterales del mouse (Mouse4 / Mouse5)."),
                 t,
@@ -305,14 +278,6 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
             ),
         ],
         t,
-    );
-
-    widgets::columns(
-        vec![appearance_panel, hotkeys_panel],
-        1.0,
-        vec![startup_panel],
-        2.0,
-        content_w,
     )
 }
 

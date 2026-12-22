@@ -3,11 +3,11 @@
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use creamui::core::layout::{Dimension, Style};
+use creamui::core::layout::{Dimension, Position, Style};
 use creamui::core::{BoxedWidget, Point, Rect, StateStyle, Styled, TextAlign};
 use creamui::image::{Image, ImageData, ImageFit};
 use creamui::theme::Color;
-use creamui::widgets::layout::{Align, Flex, Justify};
+use creamui::widgets::layout::{Align, Flex, Justify, Wrap};
 use creamui::widgets::raw::{RawButton, RawCanvas, RawText, RawView};
 use creamui::widgets::{Button, ButtonSize, ButtonState, ButtonVariant, Checkbox};
 use qrcode::{Color as QrModule, QrCode};
@@ -96,7 +96,7 @@ pub fn columns(
     right_stretch: f32,
     content_w: f32,
 ) -> BoxedWidget {
-    if content_w < 680.0 {
+    if content_w < 820.0 {
         let mut all = Vec::with_capacity(left.len() + right.len());
         all.extend(left);
         all.extend(right);
@@ -108,18 +108,21 @@ pub fn columns(
                 .with_children(all),
         )
     } else {
+        // Con anchos exactos los textos que ocupan varias líneas miden bien su alto
+        let usable = content_w - 14.0;
+        let left_w = usable * left_stretch / (left_stretch + right_stretch);
         let left_col: BoxedWidget = Box::new(
             Flex::column()
-                .grow(left_stretch)
-                .basis(0.0)
+                .width(left_w)
+                .shrink(0.0)
                 .min_width(0.0)
                 .gap(14.0)
                 .with_children(left),
         );
         let right_col: BoxedWidget = Box::new(
             Flex::column()
-                .grow(right_stretch)
-                .basis(0.0)
+                .width(usable - left_w)
+                .shrink(0.0)
                 .min_width(0.0)
                 .gap(14.0)
                 .with_children(right),
@@ -146,7 +149,7 @@ pub fn hrule(t: &UpliftoTokens) -> BoxedWidget {
     )
 }
 
-/// Panel Uplifto: franja de título (`panel_head`), acciones opcionales y cuerpo (`panel`).
+/// Panel: título, acciones opcionales y cuerpo sobre una misma superficie.
 pub fn panel(
     title: &str,
     actions: Vec<BoxedWidget>,
@@ -156,44 +159,173 @@ pub fn panel(
     let mut head = Flex::row()
         .full_width()
         .min_width(0.0)
-        .padding_xy(14.0, 9.0)
+        .height(42.0)
+        .shrink(0.0)
+        .padding_xy(16.0, 0.0)
         .align(Align::Center)
         .justify(Justify::Between)
         .gap(8.0)
-        .background(t.panel_head)
         .child(Box::new(
-            RawText::new(title.to_uppercase(), t.ink_2, 11.5)
+            RawText::new(title, t.ink, 14.0)
                 .bold(true)
                 .min_width(0.0)
                 .flex_shrink(1.0),
         ));
-
     if !actions.is_empty() {
-        let act_row = Flex::row()
-            .gap(6.0)
-            .shrink(0.0)
-            .align(Align::Center)
-            .with_children(actions);
-        head = head.child(Box::new(act_row));
+        head = head.child(Box::new(
+            Flex::row()
+                .gap(6.0)
+                .shrink(0.0)
+                .align(Align::Center)
+                .with_children(actions),
+        ));
     }
-
-    let body = Flex::column()
-        .full_width()
-        .min_width(0.0)
-        .gap(10.0)
-        .padding_xy(14.0, 12.0)
-        .with_children(children);
-
     Box::new(
         Flex::column()
             .full_width()
             .min_width(0.0)
             .background(t.panel)
             .border(t.line, 1.0)
-            .corner_radius(3.0)
+            .corner_radius(4.0)
             .child(Box::new(head))
-            .child(hrule(t))
-            .child(Box::new(body)),
+            .child(Box::new(
+                Flex::column()
+                    .full_width()
+                    .min_width(0.0)
+                    .gap(10.0)
+                    .padding_xy(16.0, 2.0)
+                    .with_children(children),
+            ))
+            .child(Box::new(RawView::new(Style::default()).height(14.0))),
+    )
+}
+
+/// Grupo de controles dentro de una fila desplegable: título chico y contenido, sin recuadro.
+pub fn section(
+    title: &str,
+    actions: Vec<BoxedWidget>,
+    children: Vec<BoxedWidget>,
+    t: &UpliftoTokens,
+) -> BoxedWidget {
+    let mut head = Flex::row()
+        .full_width()
+        .min_width(0.0)
+        .height(30.0)
+        .shrink(0.0)
+        .gap(8.0)
+        .align(Align::Center)
+        .justify(Justify::Between)
+        .child(Box::new(RawText::new(title, t.ink, 13.0).bold(true).flex_shrink(0.0)));
+    if !actions.is_empty() {
+        head = head.child(Box::new(
+            Flex::row()
+                .gap(2.0)
+                .shrink(0.0)
+                .align(Align::Center)
+                .with_children(actions),
+        ));
+    }
+    let mut all: Vec<BoxedWidget> = vec![Box::new(head)];
+    all.extend(children);
+    stack(all, 10.0)
+}
+
+/// Columna a todo el ancho.
+pub fn stack(children: Vec<BoxedWidget>, gap: f32) -> BoxedWidget {
+    Box::new(
+        Flex::column()
+            .full_width()
+            .min_width(0.0)
+            .gap(gap)
+            .with_children(children),
+    )
+}
+
+/// Esquinas de visor sobre la vista previa.
+pub fn viewfinder_corners(t: &UpliftoTokens) -> BoxedWidget {
+    let color = t.shu;
+    let full = Dimension::Percent(1.0);
+    let style = Style {
+        position: Position::Absolute,
+        size: creamui::core::layout::Size { width: full, height: full },
+        ..Default::default()
+    };
+    Box::new(RawCanvas::new(style, move |c| {
+        let (inset, len, w) = (9.0, 16.0, 2.0);
+        for (x, sx) in [(inset, 1.0), (c.width - inset, -1.0)] {
+            for (y, sy) in [(inset, 1.0), (c.height - inset, -1.0)] {
+                c.stroke_line(Point { x, y }, Point { x: x + sx * len, y }, color, w);
+                c.stroke_line(Point { x, y }, Point { x, y: y + sy * len }, color, w);
+            }
+        }
+    }))
+}
+
+/// Opciones excluyentes que bajan de renglón si no entran (a diferencia de `SegmentedControl`).
+/// `selected` es `None` si ninguna coincide con el valor actual.
+pub fn choices(
+    labels: &[&str],
+    selected: Option<usize>,
+    on_select: impl Fn(usize) + 'static,
+    t: &UpliftoTokens,
+) -> BoxedWidget {
+    let cb: Rc<dyn Fn(usize)> = Rc::new(on_select);
+    let mut row = Flex::row()
+        .grow(1.0)
+        .basis(0.0)
+        .min_width(0.0)
+        .wrap(Wrap::Wrap)
+        .gap(6.0);
+    for (idx, label) in labels.iter().enumerate() {
+        let on = selected == Some(idx);
+        let cb = cb.clone();
+        row = row.child(Box::new(
+            RawButton::new(Style::default(), move || cb(idx))
+                .background(if on { t.ink } else { t.field })
+                .border(if on { t.ink } else { t.line_strong }, 1.0)
+                .corner_radius(3.0)
+                .flex_shrink(0.0)
+                .hover_style(StateStyle::new().background(if on { t.ink } else { t.hover }))
+                .child(Box::new(
+                    Flex::row().padding_xy(10.0, 5.0).child(Box::new(
+                        RawText::new(*label, if on { t.paper } else { t.ink_2 }, 12.5),
+                    )),
+                )),
+        ));
+    }
+    Box::new(row)
+}
+
+/// Renglón de texto que ocupa el ancho disponible. El `basis` en 0 evita que el alto se calcule
+/// como si el texto tuviera que partirse.
+pub fn line(text: impl Into<String>, color: Color, size: f32) -> BoxedWidget {
+    Box::new(
+        Flex::row().full_width().min_width(0.0).child(Box::new(
+            Flex::column().grow(1.0).basis(0.0).min_width(0.0).child(Box::new(
+                RawText::new(text, color, size).width("100%").min_width(0.0),
+            )),
+        )),
+    )
+}
+
+/// Botón sin borde de la barra superior, con un signo opcional adelante.
+pub fn bar_button(
+    sign: &str,
+    label: &str,
+    on_click: impl Fn() + 'static,
+    t: &UpliftoTokens,
+) -> BoxedWidget {
+    let mut row = Flex::row().gap(6.0).align(Align::Center).padding_xy(9.0, 6.0);
+    if !sign.is_empty() {
+        row = row.child(Box::new(RawText::new(sign, t.ink_2, 14.0)));
+    }
+    Box::new(
+        RawButton::new(Style::default(), on_click)
+            .background(t.paper)
+            .corner_radius(3.0)
+            .flex_shrink(0.0)
+            .hover_style(StateStyle::new().background(t.hover))
+            .child(Box::new(row.child(Box::new(RawText::new(label, t.ink_2, 13.0))))),
     )
 }
 
@@ -664,61 +796,6 @@ pub fn preset_card(
     )
 }
 
-pub fn nav_separator(t: &UpliftoTokens) -> BoxedWidget {
-    Box::new(
-        Flex::row()
-            .full_width()
-            .padding_xy(16.0, 6.0)
-            .child(hrule(t)),
-    )
-}
-
-pub fn sidebar_item(
-    number: &str,
-    title: &str,
-    active: bool,
-    on_click: Rc<dyn Fn()>,
-    t: &UpliftoTokens,
-) -> BoxedWidget {
-    let bg = if active { t.paper } else { t.sidebar };
-    let num_col = if active { t.shu_text } else { t.ink_3 };
-    let txt_col = if active { t.ink } else { t.ink_2 };
-    let bar_col = if active { t.shu } else { Color::rgba(0, 0, 0, 0) };
-
-    Box::new(
-        RawButton::new(Style::default(), move || on_click())
-            .width("100%")
-            .height(38.0)
-            .background(bg)
-            .hover_style(StateStyle::new().background(if active { t.paper } else { t.hover }))
-            .child(Box::new(
-                Flex::row()
-                    .fill()
-                    .align(Align::Center)
-                    .gap(10.0)
-                    .child(Box::new(
-                        RawView::new(Style::default())
-                            .width(3.0)
-                            .height(22.0)
-                            .background(bar_col),
-                    ))
-                    .child(Box::new(
-                        RawText::new(number, num_col, 11.0)
-                            .font_family("Consolas")
-                            .bold(active)
-                            .width(20.0),
-                    ))
-                    .child(Box::new(
-                        RawText::new(title, txt_col, 13.0)
-                            .bold(active)
-                            .flex_grow(1.0)
-                            .flex_shrink(1.0)
-                            .min_width(0.0),
-                    )),
-            )),
-    )
-}
-
 /// Checkbox con etiqueta clickable.
 pub fn labeled_checkbox(
     label: &str,
@@ -759,62 +836,5 @@ pub fn labeled_checkbox(
                         .min_width(0.0),
                 )),
         )),
-    )
-}
-
-/// Selector compacto de tema Claro / Oscuro para la parte inferior de la barra lateral.
-pub fn theme_switcher(
-    is_dark: bool,
-    on_select: impl Fn(&'static str) + 'static,
-    t: &UpliftoTokens,
-) -> BoxedWidget {
-    let cb: Rc<dyn Fn(&'static str)> = Rc::new(on_select);
-    let cb_l = cb.clone();
-    let cb_d = cb;
-
-    let make_opt = |label: &str, active: bool, cb_opt: Rc<dyn Fn(&'static str)>, mode: &'static str| {
-        let bg = if active { t.ink } else { Color::rgba(0, 0, 0, 0) };
-        let fg = if active { t.paper } else { t.ink_2 };
-        let hover_bg = if active { t.ink } else { t.hover };
-        RawButton::new(Style::default(), move || cb_opt(mode))
-            .background(bg)
-            .hover_style(StateStyle::new().background(hover_bg))
-            .padding(5.0)
-            .corner_radius(2.0)
-            .flex_grow(1.0)
-            .flex_shrink(1.0)
-            .min_width(0.0)
-            .child(Box::new(
-                RawText::new(label, fg, 11.5)
-                    .bold(active)
-                    .text_align(TextAlign::Center)
-                    .width("100%"),
-            ))
-    };
-
-    let btn_light = make_opt("Claro", !is_dark, cb_l, "light");
-    let btn_dark = make_opt("Oscuro", is_dark, cb_d, "dark");
-
-    Box::new(
-        Flex::row()
-            .full_width()
-            .min_width(0.0)
-            .gap(8.0)
-            .align(Align::Center)
-            .child(Box::new(
-                RawText::new("Tema", t.ink_3, 12.0).flex_shrink(0.0),
-            ))
-            .child(Box::new(
-                Flex::row()
-                    .grow(1.0)
-                    .basis(0.0)
-                    .min_width(0.0)
-                    .background(t.panel)
-                    .border(t.line_strong, 1.0)
-                    .corner_radius(3.0)
-                    .padding(1.0)
-                    .child(Box::new(btn_light))
-                    .child(Box::new(btn_dark)),
-            )),
     )
 }

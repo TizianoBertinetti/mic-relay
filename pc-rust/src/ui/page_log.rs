@@ -1,4 +1,4 @@
-//! Página `06 Registro`: visor de hasta 500 eventos con marca `○`/`△`/`×`/`-`, Copiar y Limpiar.
+//! Registro (se abre en el lugar del visor): visor de hasta 500 eventos con marca `○`/`△`/`×`/`-`, Copiar y Limpiar.
 
 use std::rc::Rc;
 
@@ -97,11 +97,10 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, avail_w: f32) -> BoxedWidget {
                 Flex::row()
                     .full_width()
                     .padding_xy(14.0, 9.0)
-                    .background(t.panel_head)
-                    .justify(creamui::widgets::layout::Justify::Between)
+                                        .justify(creamui::widgets::layout::Justify::Between)
                     .align(creamui::widgets::layout::Align::Center)
                     .child(Box::new(
-                        RawText::new("EVENTOS", t.ink_2, 11.5).bold(true),
+                        RawText::new("Eventos", t.ink, 13.5).bold(true),
                     ))
                     .child(Box::new(
                         Flex::row()
@@ -110,7 +109,6 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, avail_w: f32) -> BoxedWidget {
                             .child(Box::new(btn_clear)),
                     )),
             ))
-            .child(widgets::hrule(t))
             .child(Box::new(
                 Flex::column()
                     .fill()

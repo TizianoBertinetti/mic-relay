@@ -56,6 +56,7 @@ class ControlService : Service() {
     private val runner = SessionRunner("control")
     private var foregrounded = false
     private var host = ""
+    private val updater by lazy { Updater(this) }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -191,6 +192,7 @@ class ControlService : Service() {
             } catch (e: RuntimeException) {
                 // una orden rara de la PC no debe cerrar la app: se corta y se reconecta
             } finally {
+                updater.cancel()
                 alive.set(false)
                 runCatching { socket.close() }
             }
@@ -199,6 +201,10 @@ class ControlService : Service() {
         var last = ""
         var lastSent = 0L
         while (session.active && alive.get()) {
+            while (true) {
+                val problem = Updater.outcomes.poll() ?: break
+                send(JSONObject().put("evt", "update_error").put("msg", problem))
+            }
             val json = stateJson()
             val text = json.toString()
             val now = System.currentTimeMillis()
@@ -265,9 +271,12 @@ class ControlService : Service() {
                     .put("has_eis", cam.hasEis)
             }
         )
+        val (versionCode, version) = Updater.installedVersion(this)
         return JSONObject()
             .put("evt", "hello")
             .put("name", Build.MODEL)
+            .put("version_code", versionCode)
+            .put("version", version)
             .put("caps", JSONObject().put("back", lens(false)).put("front", lens(true)))
             .put("cameras", camerasJson)
             .put(
@@ -331,6 +340,7 @@ class ControlService : Service() {
         )?.let { return result(false, it) }
         return when (cmd.optString("cmd")) {
             "get_state" -> null
+            "update" -> updater.handle(cmd)
             "display" -> {
                 if (cmd.has("black_screen")) {
                     AppState.blackScreen.value = cmd.getBoolean("black_screen")

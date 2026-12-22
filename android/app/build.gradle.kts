@@ -22,8 +22,9 @@ android {
         applicationId = "com.micrelay"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        // La PC ofrece actualizar comparando versionCode: subirlo en cada versión que se vaya a instalar
+        versionCode = 2
+        versionName = "1.1"
     }
 
     signingConfigs {

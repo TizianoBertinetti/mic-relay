@@ -1,4 +1,4 @@
-//! Página `02 Voz`: curva EQ, prueba de grabación 5 s, favoritos, navegador de preajustes y editor completo.
+//! Editor de voz (se abre en el lugar del visor): curva EQ, prueba de grabación 5 s, favoritos, navegador de preajustes y editor completo.
 
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -62,7 +62,7 @@ where
     st.bump();
 }
 
-fn select_voice(st: &Rc<UiState>, vid: &str) {
+pub fn select_voice(st: &Rc<UiState>, vid: &str) {
     st.settings.borrow_mut().voice_preset = vid.to_string();
     st.save_now();
     st.apply_voice();
@@ -206,9 +206,16 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
                 .width("100%")
                 .min_width(0.0),
             ),
-            Box::new(btn_rec),
-            Box::new(btn_fx),
-            Box::new(btn_raw),
+            Box::new(
+                Flex::row()
+                    .full_width()
+                    .min_width(0.0)
+                    .wrap(Wrap::Wrap)
+                    .gap(8.0)
+                    .child(Box::new(btn_rec))
+                    .child(Box::new(btn_fx))
+                    .child(Box::new(btn_raw)),
+            ),
             chk_monitor,
             widgets::status_text(&rec_st, &rec_txt, t),
         ],

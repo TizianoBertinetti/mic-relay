@@ -88,4 +88,5 @@
     <string name="notif_speaker">Reproduciendo el audio de la PC</string>
     <string name="notif_remote">La PC puede controlar esta app</string>
     <string name="disable">Desactivar</string>
+    <string name="app_version">Versión %1$s. Se actualiza desde la PC: Teléfono, App del celular.</string>
 </resources>
