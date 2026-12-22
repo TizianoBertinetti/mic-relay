@@ -14,6 +14,12 @@ val keystoreProps: Properties? = rootProject.file("keystore.properties").takeIf 
     Properties().apply { f.inputStream().use { load(it) } }
 }
 
+/** La versión es una sola y vive en `pc-rust/Cargo.toml`: PC y Android la comparten. */
+val appVersion: String = Regex("(?m)^version\\s*=\\s*\"(\\d+\\.\\d+\\.\\d+)\"")
+    .find(rootProject.file("../pc-rust/Cargo.toml").readText())
+    ?.groupValues?.get(1)
+    ?: error("No encontré la versión en pc-rust/Cargo.toml")
+
 android {
     namespace = "com.micrelay"
     compileSdk = 36
@@ -22,9 +28,9 @@ android {
         applicationId = "com.micrelay"
         minSdk = 26
         targetSdk = 36
-        // La PC ofrece actualizar comparando versionCode: subirlo en cada versión que se vaya a instalar
-        versionCode = 2
-        versionName = "1.1"
+        // La PC ofrece actualizar comparando versionCode, que sale de la versión: 1.2.3 -> 10203
+        versionCode = appVersion.split('.').fold(0) { code, part -> code * 100 + part.toInt() }
+        versionName = appVersion
     }
 
     signingConfigs {

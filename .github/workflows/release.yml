@@ -1,0 +1,81 @@
+# Al subir un tag vX.Y.Z: tests, APK, .exe y SHA-256, y deja la release en BORRADOR para revisarla.
+#
+# Firma del APK (opcional): secretos ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD,
+# ANDROID_KEY_ALIAS y ANDROID_KEY_PASSWORD. Sin ellos el paquete sale sin firmar y se avisa.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Paquete y borrador de release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: El tag coincide con la versión
+        shell: pwsh
+        run: |
+          $version = [regex]::Match((Get-Content pc-rust/Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "El tag $env:GITHUB_REF_NAME no coincide con la versión $version" }
+
+      - name: Rust estable
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+
+      - name: Clave de firma, si está en los secretos
+        shell: pwsh
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if (-not $env:KEYSTORE) {
+            Write-Host "::warning::No hay secretos de firma: el paquete sale sin firmar"
+            exit 0
+          }
+          $path = Join-Path $env:RUNNER_TEMP "release.jks"
+          [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:KEYSTORE))
+          # En un .properties la barra invertida escapa: hay que duplicarla
+          function esc($v) { $v.Replace('\', '\\') }
+          @(
+            "storeFile=$(esc $path)"
+            "storePassword=$(esc $env:STORE_PASSWORD)"
+            "keyAlias=$(esc $env:KEY_ALIAS)"
+            "keyPassword=$(esc $env:KEY_PASSWORD)"
+          ) | Set-Content android/keystore.properties
+
+      - name: Tests y paquete
+        shell: pwsh
+        run: ./scripts/empaquetar.ps1
+
+      - name: Borrar la clave
+        if: always()
+        shell: pwsh
+        run: Remove-Item android/keystore.properties, (Join-Path $env:RUNNER_TEMP "release.jks") -ErrorAction SilentlyContinue
+
+      - name: Release en borrador
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $pattern = "(?ms)^## \[$([regex]::Escape($version))\][^\n]*\n(.*?)(?=^## |\z)"
+          $notes = [regex]::Match((Get-Content CHANGELOG.md -Raw), $pattern).Groups[1].Value.Trim()
+          if (-not $notes) { throw "CHANGELOG.md no tiene la sección de la versión $version" }
+          if (Test-Path "dist/*-SIN-FIRMAR.apk") { $notes = "> **SIN FIRMAR: no publicar así.**`n`n$notes" }
+          Set-Content dist/notas.md $notes
+          $files = Get-ChildItem dist -File | Where-Object Name -ne "notas.md" | ForEach-Object FullName
+          gh release create $env:GITHUB_REF_NAME @files --draft --verify-tag --title "Mic Relay $version" --notes-file dist/notas.md
+          if ($LASTEXITCODE -ne 0) { throw "No se pudo crear la release" }

@@ -23,4 +23,8 @@ pc-rust/target/
 *.log
 _archive/
 .agents/
+.claude/
 backups/
+
+# Paquetes de release (scripts/empaquetar.ps1)
+dist/
