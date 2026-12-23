@@ -16,6 +16,9 @@ Todas las dependencias tienen licencias permisivas (sin copyleft). Las directas:
 | aes-gcm, hmac, sha2, subtle, rand | MIT o Apache 2.0 (subtle: BSD 3) | Emparejamiento y cifrado |
 | image, qrcode, tray-icon, arboard, serde, serde_json, base64, winres | MIT o Apache 2.0 | Imágenes, QR, bandeja, portapapeles, configuración, ícono |
 
+El `.exe` lleva adentro el modelo que separa a la persona del fondo: MediaPipe Selfie Segmentation, de The MediaPipe
+Authors (Apache 2.0).
+
 ## H.264 y H.265
 
 Mic Relay **no incluye ningún códec de video**. En la PC decodifica con los de Windows (Media Foundation) y el

@@ -178,7 +178,7 @@ Cubren la autenticación y el cifrado (con vectores compartidos entre Rust y Kot
 - Solo Windows en la PC y Android en el celular, y las dos apps están en castellano.
 - Un solo celular por función a la vez.
 - Ni la latencia ni el consumo de batería están medidos, así que no se publican cifras.
-- La versión 1.1.0 no se probó en un Windows recién instalado ni en una edición N, y su interfaz y la actualización del celular desde la PC no tienen todavía una prueba completa registrada con un celular.
+- La versión 1.1.0 abre en un Windows 11 recién instalado, pero no se probó en una edición N, y su interfaz y la actualización del celular desde la PC no tienen todavía una prueba completa registrada con un celular.
 - El `.exe` no tiene firma de código ni las apps se distribuyen por una tienda.
 - Todos los celulares emparejados comparten la clave de la PC: revocar el acceso obliga a todos a escanear el QR de nuevo. No hay secreto hacia adelante.
 - El enlace MJPEG local no pide clave: mientras esté activado, cualquier programa de la misma PC puede ver la cámara.

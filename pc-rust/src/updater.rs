@@ -196,7 +196,7 @@ impl Drop for WorkDir {
 
 /// Ruta completa de un programa de Windows: nunca uno del mismo nombre que esté en otra carpeta.
 #[cfg(windows)]
-fn system32(name: &str) -> String {
+pub fn system32(name: &str) -> String {
     let mut buf = [0u16; 260];
     // SAFETY: Windows escribe como mucho el largo que se le pasa
     let len = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
@@ -204,7 +204,7 @@ fn system32(name: &str) -> String {
 }
 
 #[cfg(not(windows))]
-fn system32(name: &str) -> String {
+pub fn system32(name: &str) -> String {
     name.trim_end_matches(".exe").to_string()
 }
 

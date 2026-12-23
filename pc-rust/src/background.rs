@@ -36,7 +36,10 @@ pub enum Status {
     Loading,
     /// Con qué corre: «la placa de video» o «el procesador».
     Running(&'static str),
+    /// Nunca anduvo en esta PC: se ve el fondo original.
     Failed(String),
+    /// Anduvo y se cortó: queda todo tapado, porque mostrar de golpe la habitación sería peor.
+    Stopped(String),
 }
 
 #[derive(Default)]
@@ -413,6 +416,9 @@ impl Worker {
         if matches!(work.status, Status::Failed(_)) {
             return None;
         }
+        if matches!(work.status, Status::Stopped(_)) {
+            return Some(Arc::new(vec![0.0; MASK_LEN]));
+        }
         let rest = if work.status == Status::Running(CPU) { CPU_PACE } else { Duration::ZERO };
         if work.done == work.asked && work.last.is_none_or(|t| t.elapsed() >= rest) {
             work.last = Some(Instant::now());
@@ -470,7 +476,8 @@ fn run(shared: &Shared) {
         match result {
             Ok(mask) => work.mask = Some(Arc::new(mask)),
             Err(e) => {
-                work.status = Status::Failed(e);
+                work.status = Status::Stopped(e);
+                bell.notify_all();
                 return;
             }
         }
@@ -618,6 +625,13 @@ mod tests {
         let mut bg = Background::default();
         bg.apply(&mut out, SIZE);
         assert_eq!((out == img, bg.status()), (true, None));
+    }
+
+    #[test]
+    fn si_se_corta_en_plena_transmision_sigue_tapado() {
+        let mut out = picture();
+        ready(Backdrop::Color([1, 2, 3]), Status::Stopped("x".to_string()), |_| 1.0).apply(&mut out, SIZE);
+        assert!(out.chunks_exact(3).all(|p| p == [1, 2, 3]));
     }
 
     #[test]

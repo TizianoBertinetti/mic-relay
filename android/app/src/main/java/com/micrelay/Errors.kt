@@ -12,7 +12,7 @@ import java.net.UnknownHostException
 object Errors {
     fun human(e: IOException): String = when (e) {
         is Auth.NotPaired -> e.message ?: "Falta emparejar"
-        is ConnectException -> "La PC no responde: abrí Mic Relay en la PC y tocá «Iniciar receptor»"
+        is ConnectException -> "La PC no responde: abrí Mic Relay en la PC y tocá «Empezar a recibir»"
         is SocketTimeoutException -> "La PC tarda en contestar: revisá que estén en el mismo WiFi y el firewall"
         is NoRouteToHostException -> "No se llega a la PC: revisá que estén en el mismo WiFi"
         is UnknownHostException -> "No se encuentra esa PC: escaneá su QR otra vez"

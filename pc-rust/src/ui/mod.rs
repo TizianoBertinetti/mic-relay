@@ -337,7 +337,7 @@ impl UiState {
     }
 
     pub fn open_url(&self, url: &str) {
-        let _ = std::process::Command::new("rundll32")
+        let _ = std::process::Command::new(crate::updater::system32("rundll32.exe"))
             .args(["url.dll,FileProtocolHandler", url])
             .spawn();
     }
@@ -1078,7 +1078,7 @@ impl UiState {
 
         let bg = self.video.background_status();
         if *self.bg_seen.borrow() != bg {
-            if let Some(Status::Failed(e)) = &bg {
+            if let Some(Status::Failed(e) | Status::Stopped(e)) = &bg {
                 self.add_log("error", &format!("Fondo de la cámara: {e}"));
             }
             *self.bg_seen.borrow_mut() = bg;

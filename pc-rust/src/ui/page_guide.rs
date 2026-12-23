@@ -105,7 +105,7 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
     let qr_vis = st.qr_visible.get();
     let st_qr = st.clone();
     let mut pair = vec![
-        text("Abrí Mic Relay en el celular, tocá «Escanear QR de la PC» y apuntá a este código.", t),
+        text("Abrí Mic Relay en el celular, tocá «Escanear QR» y apuntá a este código.", t),
         Box::new(Flex::row().child(Box::new(Button::styled(
             if qr_vis { ButtonVariant::Secondary } else { ButtonVariant::Primary },
             ButtonSize::Md,
@@ -168,7 +168,7 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
             widgets::form_row("Micrófono", name("CABLE Output"), None, t),
             widgets::form_row("Cámara", name("OBS Virtual Camera"), None, t),
             widgets::note_text(
-                "Para sesiones largas, en el celular tocá «Evitar que Android corte la transmisión». \
+                "Para sesiones largas, en el celular tocá «Evitar cortes de batería en Android». \
                  Si se corta el WiFi, la app reconecta sola.",
                 t,
             ),

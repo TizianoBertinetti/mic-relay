@@ -199,6 +199,9 @@ fn background_rows(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
         Some(Status::Failed(e)) => {
             rows.push(widgets::status_text("warn", &format!("△ No se puede separar el fondo en esta PC: se ve el original. {e}"), t));
         }
+        Some(Status::Stopped(e)) => {
+            rows.push(widgets::status_text("warn", &format!("△ El recorte de la persona se cortó y la imagen quedó tapada. Elegí «Original» y volvé a poner el fondo. {e}"), t));
+        }
         _ => {}
     }
     rows
