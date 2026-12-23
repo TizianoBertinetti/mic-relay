@@ -92,14 +92,12 @@ fn phone_app_steps(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
     if show {
         steps.push(widgets::qr_canvas(RELEASES_URL, 210.0));
     }
-    if let Some(usb) = phone_update::section(st, t) {
-        steps.push(widgets::note_text(
-            "También se puede por cable: activá la depuración USB en el celular. Hace falta adb \
-             (Android Platform Tools) en la PC.",
-            t,
-        ));
-        steps.push(usb);
-    }
+    steps.push(widgets::note_text(
+        "También se puede por cable: activá la depuración USB en el celular. Hace falta adb \
+         (Android Platform Tools) en la PC.",
+        t,
+    ));
+    steps.push(phone_update::section(st, t));
     steps
 }
 

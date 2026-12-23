@@ -450,11 +450,9 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, more: bool) -> Vec<BoxedWidget
         vec![panel_manual, panel_receiver, panel_diag]
     } else {
         let mut out = vec![panel_address, phone::build_panel(st, t)];
-        if let Some(app) = phone_update::section(st, t) {
-            // Si hay una versión nueva, va primero
-            let at = if phone_update::available(st) { 0 } else { out.len() };
-            out.insert(at, app);
-        }
+        // Si hay una versión nueva, va primero
+        let at = if phone_update::available(st) { 0 } else { out.len() };
+        out.insert(at, phone_update::section(st, t));
         out
     }
 }

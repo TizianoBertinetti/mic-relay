@@ -164,8 +164,9 @@ impl ControlServer {
 
     /// Ofrece actualizar la app; después el teléfono pide los pedazos de a uno.
     pub fn offer_update(&self, apk: PhoneApk) -> bool {
+        let offer = apk.offer();
         self.inner.lock().unwrap().update = Some(apk);
-        self.send(&apk.offer())
+        self.send(&offer)
     }
 
     /// Encola una orden para el teléfono; `false` si no hay conexión o dejó de leer.
@@ -325,7 +326,7 @@ impl ControlServer {
             "update_get" => {
                 let offset = msg.get("offset").and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
                 let inn = inner.lock().unwrap();
-                let (Some(apk), Some(outbox)) = (inn.update, inn.outbox.clone()) else {
+                let (Some(apk), Some(outbox)) = (inn.update.clone(), inn.outbox.clone()) else {
                     return;
                 };
                 let emit = inn.emit.clone();
@@ -431,8 +432,7 @@ mod tests {
         phone.send_all(b"{\"evt\":\"update_get\",\"offset\":0}\n{\"evt\":\"hello\",\"name\":\"P\"}\n").unwrap();
         assert!(wait_until(|| srv.state() == "connected"));
 
-        let bytes: &'static [u8] = vec![9u8; crate::phone_app::CHUNK + 5].leak();
-        assert!(srv.offer_update(PhoneApk { version_code: 2, version: "1.1", bytes }));
+        assert!(srv.offer_update(PhoneApk { bytes: vec![9u8; crate::phone_app::CHUNK + 5].into() }));
         assert_eq!(read_line()["action"], "offer");
         phone.send_all(b"{\"evt\":\"update_get\",\"offset\":32768}\n").unwrap();
         let chunk = read_line();

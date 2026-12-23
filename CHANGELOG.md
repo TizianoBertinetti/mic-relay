@@ -16,7 +16,9 @@ Primera versión pública.
 
 ### Cambios respecto de las compilaciones previas
 
-- Aviso de versión nueva (consulta GitHub al abrir; se apaga en Sistema).
+- Aviso de versión nueva (consulta GitHub al abrir; se apaga en Sistema) y «Actualizar y reiniciar» con un clic: baja la
+  versión de GitHub, comprueba su SHA-256 y, si algo falla, deja todo como estaba.
+- La app del celular viaja como `MicRelay.apk` al lado del programa. Se puede borrar y se vuelve a bajar si hace falta.
 - Botón para borrar los datos de los teléfonos guardados en la PC, y política de privacidad corregida (incluye lo
   que envía a Google el lector de QR).
 - El `.exe` ya no necesita el redistribuible de Visual C++ y avisa si el procesador no tiene AVX2.

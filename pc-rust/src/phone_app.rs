@@ -1,39 +1,66 @@
-//! La app de Android que viaja dentro del `.exe`: mandarla por el canal de control (el teléfono pide
+//! La app de Android que va al lado del `.exe`: conseguirla si falta, mandarla por el canal de control (el teléfono pide
 //! pedazo por pedazo) o instalarla por `adb`.
 
 use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::net_common::{adb_program, hidden_command};
+use crate::updater;
 
 /// Tamaño de cada pedazo: en base64 entra en una línea del protocolo de control.
 pub const CHUNK: usize = 32 * 1024;
 const PACKAGE: &str = "com.micrelay";
 
-#[derive(Debug, Clone, Copy)]
-pub struct PhoneApk {
-    pub version_code: u32,
-    pub version: &'static str,
-    pub bytes: &'static [u8],
+/// La app de Android que corresponde a esta PC: siempre van en la misma versión.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Suma del APK de esta versión. Sin ella (compilada a mano) se acepta el que esté al lado.
+const APK_SHA256: Option<&str> = option_env!("MICRELAY_APK_SHA256");
+
+/// El mismo número que arma Gradle: 1.2.3 es 10203.
+pub fn version_code() -> u32 {
+    VERSION.split('.').fold(0, |code, part| code * 100 + part.parse::<u32>().unwrap_or(0))
 }
 
-/// `None` si se compiló sin el APK de Android.
-pub static BUNDLED: Option<PhoneApk> = include!(concat!(env!("OUT_DIR"), "/phone_apk.rs"));
+#[derive(Debug, Clone)]
+pub struct PhoneApk {
+    pub bytes: Arc<[u8]>,
+}
+
+pub fn local_apk() -> PathBuf {
+    updater::exe_path().with_file_name(updater::APK)
+}
+
+/// Tamaño en bytes de la copia guardada, si hay.
+pub fn saved_size() -> Option<u64> {
+    fs::metadata(local_apk()).ok().filter(|m| m.is_file()).map(|m| m.len())
+}
 
 impl PhoneApk {
+    /// La copia guardada o, si falta o es de otra versión, la de la release. Tarda: no llamar en el hilo de la UI.
+    pub fn load() -> Result<Self, String> {
+        let path = local_apk();
+        let read = || fs::read(&path).ok().filter(|b| fits(b, APK_SHA256));
+        if let Some(bytes) = read() {
+            return Ok(Self { bytes: bytes.into() });
+        }
+        updater::download_apk(VERSION, &path).map_err(|e| format!("App de Android: {e}"))?;
+        let bytes = read().ok_or("App de Android: la descarga no es la de esta versión.")?;
+        Ok(Self { bytes: bytes.into() })
+    }
+
     pub fn offer(&self) -> Value {
-        let sha: String = Sha256::digest(self.bytes).iter().map(|b| format!("{b:02x}")).collect();
         json!({
             "cmd": "update",
             "action": "offer",
             "size": self.bytes.len(),
-            "sha256": sha,
-            "version_code": self.version_code,
-            "version": self.version,
+            "sha256": updater::sha256_hex(&self.bytes),
+            "version_code": version_code(),
+            "version": VERSION,
         })
     }
 
@@ -49,6 +76,11 @@ impl PhoneApk {
             "data": B64.encode(part),
         }))
     }
+}
+
+/// Si un APK es el que se espera.
+fn fits(bytes: &[u8], sha256: Option<&str>) -> bool {
+    sha256.is_none_or(|want| updater::sha256_hex(bytes).eq_ignore_ascii_case(want))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,7 +127,7 @@ pub fn adb_devices() -> Result<Vec<AdbDevice>, String> {
 /// Instala o actualiza conservando los datos, y abre la app. Tarda: no llamar en el hilo de la UI.
 pub fn adb_install(serial: &str, apk: &PhoneApk) -> Result<(), String> {
     let path = std::env::temp_dir().join(format!("mic-relay-{}.apk", std::process::id()));
-    fs::write(&path, apk.bytes).map_err(|e| format!("No se pudo preparar el APK: {e}"))?;
+    fs::write(&path, &apk.bytes).map_err(|e| format!("No se pudo preparar el APK: {e}"))?;
     let adb = adb_program();
     let res = hidden_command(&adb)
         .args(["-s", serial, "install", "-r"])
@@ -142,8 +174,8 @@ mod tests {
 
     #[test]
     fn el_apk_se_arma_de_nuevo_con_los_pedazos() {
-        let bytes: &'static [u8] = vec![7u8; CHUNK * 2 + 10].leak();
-        let apk = PhoneApk { version_code: 3, version: "1.2", bytes };
+        let bytes = vec![7u8; CHUNK * 2 + 10];
+        let apk = PhoneApk { bytes: bytes.clone().into() };
         let mut got = Vec::new();
         while let Some(msg) = apk.chunk(got.len() as u64) {
             assert_eq!(msg["offset"], got.len());
@@ -153,6 +185,15 @@ mod tests {
         assert_eq!(got, bytes);
         assert!(apk.chunk(u64::MAX).is_none());
         assert_eq!(apk.offer()["size"], bytes.len());
+        assert_eq!(apk.offer()["version"], VERSION);
+    }
+
+    #[test]
+    fn solo_sirve_el_apk_de_esta_version() {
+        let sum = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+        assert!(fits(b"abc", Some(sum)) && fits(b"abc", None));
+        assert!(!fits(b"abd", Some(sum)));
+        assert!(version_code() >= 10100);
     }
 
     #[test]

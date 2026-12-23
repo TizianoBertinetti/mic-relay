@@ -27,6 +27,8 @@ La app del celular incluye el lector de QR de Google, que **envía a Google dato
   No manda datos tuyos ni la versión instalada; como en cualquier conexión, GitHub ve tu dirección IP. Se apaga en
   Sistema › «Avisar si hay una versión nueva». Lo que haga GitHub con esa consulta se rige por
   [su declaración de privacidad](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement).
+- **Descargas (PC):** si tocás «Actualizar y reiniciar», o si instalás la app del celular y borraste su copia, la app baja
+  los archivos de Releases en GitHub. No manda datos tuyos.
 - **Enlaces:** los botones que abren páginas (descarga de la app, VB-Cable, OBS) y el QR de descarga abren tu
   navegador; a partir de ahí valen las políticas de cada sitio.
 

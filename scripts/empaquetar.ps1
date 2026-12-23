@@ -29,6 +29,9 @@ $version = [regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].
 if (-not $version) { throw 'No encontré la versión en pc-rust/Cargo.toml' }
 Write-Host "Mic Relay $version"
 
+# Esa variable hace que el actualizador baje de otro lado: es solo para pruebas
+if ($env:MICRELAY_TEST_DOWNLOADS) { throw 'MICRELAY_TEST_DOWNLOADS está definida: el .exe no buscaría las versiones en GitHub' }
+
 $gradlew = Join-Path $android $(if ($env:OS -eq 'Windows_NT') { 'gradlew.bat' } else { 'gradlew' })
 # Sin restos de compilaciones anteriores: un APK firmado viejo se colaría en el paquete
 $apkDir = Join-Path $android 'app\build\outputs\apk\release'
@@ -48,15 +51,14 @@ if (-not $SinTests) {
     Invoke-Step $pc 'cargo' @('test', '--locked')
     Invoke-Step $pc 'cargo' @('clippy', '--locked', '--all-targets', '--', '-D', 'warnings')
 }
-# El .exe solo lleva un APK firmado: uno sin firmar no se instala y el de depuración ataría al
-# usuario a una firma que después cambia. Sin firma se apunta a un archivo que no existe.
-$env:MICRELAY_APK = if ($signed) { $signedApk } else { Join-Path $apkDir 'sin-apk-firmado.apk' }
+# El .exe solo acepta el APK de su misma versión: lleva la suma y, si la copia de al lado es otra, baja la buena
+if ($signed) { $env:MICRELAY_APK_SHA256 = (Get-FileHash $signedApk -Algorithm SHA256).Hash.ToLower() }
 # Sin rutas de este equipo (llevan el nombre de usuario) dentro del .exe. Por `--config` se suman a
 # los rustflags de .cargo/config.toml; la variable RUSTFLAGS los reemplazaría.
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
 $remap = "build.rustflags=['--remap-path-prefix=$cargoHome=cargo', '--remap-path-prefix=$root=mic-relay']"
 try { Invoke-Step $pc 'cargo' @('build', '--release', '--locked', '--config', $remap) }
-finally { Remove-Item Env:MICRELAY_APK }
+finally { Remove-Item Env:MICRELAY_APK_SHA256 -ErrorAction SilentlyContinue }
 
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $pc 'target' }
 $exe = Join-Path $targetDir 'release\mic_relay.exe'
@@ -65,6 +67,10 @@ foreach ($private in @($env:USERPROFILE, $root)) {
     if ($exeText.IndexOf($private, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
         throw "El .exe contiene rutas de este equipo ($private)"
     }
+}
+
+if ($exeText.IndexOf('https://github.com/TizianoBertinetti/mic-relay/releases/download') -lt 0) {
+    throw 'El .exe no trae la dirección de descargas de GitHub'
 }
 
 New-Item -ItemType Directory -Force $dist | Out-Null
@@ -84,6 +90,8 @@ Invoke-Step $root 'python' @('-I', (Join-Path $PSScriptRoot 'avisos.py'), $notic
 Remove-Item $deps
 
 Copy-Item $exe, (Join-Path $root 'LICENSE'), $notices, (Join-Path $root 'POLITICA_DE_PRIVACIDAD.md') $stage
+# El actualizador lo busca con este nombre. Uno sin firmar no se puede instalar: no va
+if ($signed) { Copy-Item $signedApk (Join-Path $stage 'MicRelay.apk') }
 $zipName = "MicRelay-$version-windows-x64$(if (-not $signed) { '-SIN-APK' }).zip"
 Compress-Archive -Path $stage -DestinationPath (Join-Path $dist $zipName) -Force
 Remove-Item $stage -Recurse -Force
@@ -100,6 +108,6 @@ $sums = foreach ($name in $files) {
 Write-Host "`nPaquete en ${dist}:"
 $sums | ForEach-Object { Write-Host "  $_" }
 if (-not $signed) {
-    Write-Warning 'SIN FIRMAR: falta android/keystore.properties. El APK no se puede instalar y el .exe no lo lleva adentro. No publiques estos archivos así.'
+    Write-Warning 'SIN FIRMAR: falta android/keystore.properties. El APK no se puede instalar y el .zip no lo trae. No publiques estos archivos así.'
 }
 Write-Warning 'El .exe no tiene firma de código (Authenticode): Windows SmartScreen va a advertir.'

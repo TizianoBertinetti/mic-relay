@@ -39,8 +39,8 @@ Los archivos de cada versión publicada están en [Releases](https://github.com/
 
 | Archivo | Qué es |
 |---|---|
-| `MicRelay-X.Y.Z-windows-x64.zip` | La app de PC, con la del celular adentro, la licencia, los avisos de terceros y la política de privacidad |
-| `MicRelay-X.Y.Z.apk` | La app del celular |
+| `MicRelay-X.Y.Z-windows-x64.zip` | La app de PC, la del celular (`MicRelay.apk`), la licencia, los avisos de terceros y la política de privacidad |
+| `MicRelay-X.Y.Z.apk` | La app del celular, suelta |
 | `SHA256SUMS.txt` | Sumas para comprobar las descargas |
 
 ### Requisitos
@@ -71,7 +71,7 @@ Video: Mic Relay usa los códecs de Windows. H.264 viene incluido (en las edicio
 
 Para desinstalar: borrá la carpeta del `.exe` y `%APPDATA%\MicRelay`, y desinstalá la app del celular. Antes, desactivá «Iniciar con Windows» si lo habías activado.
 
-**Actualizar.** En la PC, bajá el `.zip` nuevo y reemplazá `mic_relay.exe` (cerrala antes, también de la bandeja); la configuración se conserva. El `.exe` lleva adentro la app del celular de su misma versión: si el celular tiene una anterior, la fila Teléfono lo avisa y ofrece «Actualizar» por la conexión de siempre (Android pide confirmar en el celular) o «Instalar por USB», que sirve también para un celular nuevo.
+**Actualizar.** En la PC, cuando hay una versión nueva, la fila Sistema ofrece «Actualizar y reiniciar»: baja el `.zip` de Releases, comprueba su SHA-256, reemplaza los archivos y se reabre. Nunca lo hace sola y la configuración se conserva. A mano: cerrala (también de la bandeja) y reemplazá los archivos por los del `.zip` nuevo. `MicRelay.apk` es la app del celular de esa misma versión; se puede borrar en Sistema › «Más ajustes» para ganar lugar, y si hace falta se vuelve a bajar. Si el celular tiene una anterior, la fila Teléfono lo avisa y ofrece «Actualizar» por la conexión de siempre (Android pide confirmar en el celular) o «Instalar por USB», que sirve también para un celular nuevo.
 
 ## Primer uso
 
@@ -152,14 +152,15 @@ La PC antes estaba escrita en Python (PySide6 y PyAV); se reemplazó por un ejec
 
 ## Compilar y probar
 
-Hace falta [Rust](https://rustup.rs) estable (destino MSVC), JDK 17 y el SDK de Android. **Primero Android y después la PC**, para que el `.exe` incluya la app del celular:
+Hace falta [Rust](https://rustup.rs) estable (destino MSVC), JDK 17 y el SDK de Android. Para instalar en el celular desde una PC compilada a mano, copiá el APK como `MicRelay.apk` al lado del `.exe`:
 
 ```powershell
 cd android; .\gradlew.bat assembleDebug
 cd ..\pc-rust; cargo build --release
+Copy-Item ..\android\app\build\outputs\apk\debug\app-debug.apk target\release\MicRelay.apk
 ```
 
-`MICRELAY_APK` permite indicar otro APK (con su `output-metadata.json` al lado). Si no hay APK, la app funciona pero no ofrece instalar ni actualizar el celular. Si hay un APK de release y otro de depuración, entra el más reciente.
+Sin esa copia, la app baja de Releases el APK de su misma versión.
 
 Pruebas, las mismas que corre la [CI](.github/workflows/ci.yml) (PC en Windows, Android en Linux, con lint):
 

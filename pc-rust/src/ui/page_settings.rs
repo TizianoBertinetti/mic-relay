@@ -9,9 +9,11 @@ use creamui::widgets::{
     Button, ButtonSize, ButtonState, ButtonVariant, NumberInput, SegmentedControl,
 };
 
+use crate::phone_app;
 use crate::settings;
 use crate::ui::theme::UpliftoTokens;
 use crate::ui::{widgets, Stage, UiState};
+use crate::update_check::RELEASES_URL;
 
 pub fn basic(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
     let s = st.settings.borrow().clone();
@@ -102,7 +104,11 @@ pub fn basic(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
         ButtonState::Normal,
         move || st_log.show_stage(if viewing { Stage::Camera } else { Stage::Log }),
     );
-    vec![
+    let mut rows = Vec::new();
+    if let Some(version) = st.update_notice() {
+        rows.push(update_section(st, version, t));
+    }
+    rows.extend([
         widgets::form_row("Tema", Box::new(seg_theme), None, t),
         chk_startup,
         chk_auto,
@@ -111,7 +117,48 @@ pub fn basic(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
         chk_updates,
         widgets::note_text(concat!("Mic Relay ", env!("CARGO_PKG_VERSION")), t),
         Box::new(Flex::row().child(Box::new(btn_log))),
-    ]
+    ]);
+    rows
+}
+
+/// Versión nueva: actualizar con un clic o ver antes qué trae.
+fn update_section(st: &Rc<UiState>, version: String, t: &UpliftoTokens) -> BoxedWidget {
+    let mut rows = vec![widgets::status_text("warn", &format!("△ Hay una versión nueva de Mic Relay: {version}."), t)];
+    let error = st.update_error.borrow().clone();
+    if !error.is_empty() {
+        rows.push(widgets::status_text("error", &format!("× No se actualizó: {error}"), t));
+    }
+    if st.updating.get() {
+        rows.push(widgets::status_text("idle", "Descargando y comprobando… Al terminar, la app se reabre sola.", t));
+    } else {
+        let (st_up, st_see) = (st.clone(), st.clone());
+        let button = |variant, label, on_click: Box<dyn Fn()>| Box::new(Button::styled(variant, ButtonSize::Sm, label, ButtonState::Normal, on_click));
+        let row = Flex::row()
+            .full_width()
+            .min_width(0.0)
+            .gap(8.0)
+            .child(button(ButtonVariant::Primary, "Actualizar y reiniciar", Box::new(move || st_up.update_and_restart(version.clone()))))
+            .child(button(ButtonVariant::Secondary, "Ver qué trae", Box::new(move || st_see.open_url(RELEASES_URL))));
+        rows.push(Box::new(row));
+    }
+    widgets::section("Actualización", vec![], rows, t)
+}
+
+/// La copia de la app de Android ocupa lugar y solo sirve para instalarla o actualizarla.
+fn apk_row(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
+    let Some(size) = phone_app::saved_size() else {
+        return widgets::note_text("App de Android: sin copia guardada. Se descarga sola cuando haga falta instalarla.", t);
+    };
+    let st_del = st.clone();
+    let delete = Button::styled(ButtonVariant::Secondary, ButtonSize::Sm, "Borrar la copia", ButtonState::Normal, move || {
+        if let Err(e) = std::fs::remove_file(phone_app::local_apk()) {
+            st_del.show_message("error", &format!("No se pudo borrar: {e}"));
+        }
+        st_del.bump();
+    });
+    let text = format!("App de Android guardada: {:.1} MB", size as f64 / 1e6).replace('.', ",");
+    let row = Flex::row().full_width().min_width(0.0).gap(12.0).align(Align::Center).child(widgets::line(text, t.ink_2, 12.5)).child(Box::new(delete));
+    Box::new(row)
 }
 
 /// Puertos y si la PC se anuncia en la red.
@@ -135,7 +182,7 @@ pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
         t,
     );
 
-    vec![chk_discovery, build_ports(st, t)]
+    vec![chk_discovery, apk_row(st, t), build_ports(st, t)]
 }
 
 fn build_ports(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {

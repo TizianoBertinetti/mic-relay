@@ -7,7 +7,7 @@ use creamui::widgets::layout::{Flex, Wrap};
 use creamui::widgets::{Button, ButtonSize, ButtonState, ButtonVariant};
 use serde_json::Value;
 
-use crate::phone_app::{self, AdbDevice, BUNDLED};
+use crate::phone_app::{self, AdbDevice, PhoneApk, VERSION};
 use crate::ui::theme::UpliftoTokens;
 use crate::ui::{phone, widgets, UiState};
 
@@ -53,7 +53,7 @@ fn compare(hello: &Value, bundled: u32) -> Status {
 }
 
 fn status(st: &UiState) -> Status {
-    BUNDLED.map_or(Status::Unknown, |apk| compare(&st.control.hello(), apk.version_code))
+    compare(&st.control.hello(), phone_app::version_code())
 }
 
 /// `true` si conviene avisar en la fila Teléfono aunque esté cerrada.
@@ -102,13 +102,24 @@ pub fn on_disconnected(st: &UiState) {
     }
 }
 
-fn send_by_wifi(st: &UiState) {
-    let Some(apk) = BUNDLED else { return };
-    if st.control.offer_update(apk) {
-        set(st, Progress::Sending(0));
-    } else {
-        set(st, Progress::Failed("No hay un teléfono conectado al control.".to_string()));
-    }
+fn send_by_wifi(st: &Rc<UiState>) {
+    let Some(app) = st.app.borrow().clone() else { return };
+    set(st, Progress::Busy(preparing()));
+    let st_c = st.clone();
+    app.spawn_background(PhoneApk::load, move |res| match res {
+        Ok(apk) => {
+            let sent = st_c.control.offer_update(apk);
+            let failed = || Progress::Failed("No hay un teléfono conectado al control.".to_string());
+            set(&st_c, if sent { Progress::Sending(0) } else { failed() });
+        }
+        Err(e) => on_error(&st_c, &e),
+    });
+}
+
+/// Si la copia guardada se borró, primero hay que bajarla.
+fn preparing() -> String {
+    let doing = if phone_app::saved_size().is_some() { "Preparando" } else { "Descargando" };
+    format!("{doing} la app de Android…")
 }
 
 fn find_devices(st: &Rc<UiState>) {
@@ -123,17 +134,17 @@ fn find_devices(st: &Rc<UiState>) {
 }
 
 fn install_by_usb(st: &Rc<UiState>, dev: AdbDevice) {
-    let (Some(app), Some(apk)) = (st.app.borrow().clone(), BUNDLED) else { return };
+    let Some(app) = st.app.borrow().clone() else { return };
     set(
         st,
         Progress::Busy(format!("Instalando en {}… Si el teléfono pregunta, aceptá.", dev.model)),
     );
     let st_c = st.clone();
     app.spawn_background(
-        move || phone_app::adb_install(&dev.serial, &apk).map(|()| dev.model),
+        move || PhoneApk::load().and_then(|apk| phone_app::adb_install(&dev.serial, &apk)).map(|()| dev.model),
         move |res| match res {
             Ok(model) => {
-                let msg = format!("Mic Relay {} instalado en {model}.", apk.version);
+                let msg = format!("Mic Relay {VERSION} instalado en {model}.");
                 st_c.add_log("ok", &msg);
                 set(&st_c, Progress::Done(msg));
             }
@@ -142,9 +153,8 @@ fn install_by_usb(st: &Rc<UiState>, dev: AdbDevice) {
     );
 }
 
-/// Sección con la versión y los botones; `None` si esta PC se compiló sin la app de Android.
-pub fn section(st: &Rc<UiState>, t: &UpliftoTokens) -> Option<BoxedWidget> {
-    let apk = BUNDLED?;
+/// Sección con la versión y los botones.
+pub fn section(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
     let status = status(st);
     let progress = st.phone_update.borrow().clone();
     let phone_version = st
@@ -156,22 +166,21 @@ pub fn section(st: &Rc<UiState>, t: &UpliftoTokens) -> Option<BoxedWidget> {
         .to_string();
 
     let (level, text) = match status {
-        Status::Unknown => ("idle", format!("Esta PC trae la versión {}.", apk.version)),
+        Status::Unknown => ("idle", format!("Esta PC usa la versión {VERSION}.")),
         Status::TooOld => (
             "warn",
             format!(
-                "△ Hay una versión nueva ({}). Esta primera vez se instala por USB; las próximas, por WiFi.",
-                apk.version
+                "△ Hay una versión nueva ({VERSION}). Esta primera vez se instala por USB; las próximas, por WiFi."
             ),
         ),
         Status::Outdated => (
             "warn",
-            format!("△ El teléfono tiene la {phone_version} y hay una nueva: {}.", apk.version),
+            format!("△ El teléfono tiene la {phone_version} y hay una nueva: {VERSION}."),
         ),
         Status::Current => ("ok", format!("○ Actualizada (versión {phone_version}).")),
         Status::Ahead => (
             "idle",
-            format!("El teléfono tiene la {phone_version}, más nueva que la de esta PC ({}).", apk.version),
+            format!("El teléfono tiene la {phone_version}, más nueva que la de esta PC ({VERSION})."),
         ),
     };
     let mut rows = vec![widgets::status_text(level, &text, t)];
@@ -217,7 +226,7 @@ pub fn section(st: &Rc<UiState>, t: &UpliftoTokens) -> Option<BoxedWidget> {
             let st_c = st.clone();
             buttons = buttons.child(button(
                 ButtonVariant::Primary,
-                format!("Actualizar a la {}", apk.version),
+                format!("Actualizar a la {VERSION}"),
                 Box::new(move || send_by_wifi(&st_c)),
             ));
         }
@@ -231,7 +240,7 @@ pub fn section(st: &Rc<UiState>, t: &UpliftoTokens) -> Option<BoxedWidget> {
         }
     }
     rows.push(Box::new(buttons));
-    Some(widgets::section("App del celular", vec![], rows, t))
+    widgets::section("App del celular", vec![], rows, t)
 }
 
 #[cfg(test)]

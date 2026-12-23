@@ -28,6 +28,7 @@ mod speaker;
 mod tray;
 mod ui;
 mod update_check;
+mod updater;
 mod video;
 mod voice_fx;
 
@@ -204,4 +205,5 @@ fn run() {
     }
 
     ui::run_gui(minimized);
+    updater::restart_if_asked();
 }

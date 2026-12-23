@@ -47,6 +47,7 @@ use crate::phone_app::{self, AdbDevice};
 use crate::speaker::{self, SpeakerEngine};
 use crate::tray::{self, AppTray, SingleInstanceGuard, TrayCmd};
 use crate::update_check;
+use crate::updater;
 use crate::ui::page_home::Row;
 use crate::ui::theme::{uplifto_theme, UpliftoTokens};
 use crate::video::VideoEngine;
@@ -170,6 +171,9 @@ pub struct UiState {
     pub phone_update: RefCell<phone_update::Progress>,
     /// Versión publicada en GitHub, si es posterior a esta.
     pub new_version: RefCell<Option<String>>,
+    /// Se está bajando la versión nueva.
+    pub updating: Cell<bool>,
+    pub update_error: RefCell<String>,
     pub local_ips: RefCell<Vec<String>>,
     pub devices: RefCell<Vec<OutputDevice>>,
     pub spk_sources: RefCell<(Vec<String>, String)>,
@@ -722,6 +726,34 @@ impl UiState {
         });
     }
 
+    /// Baja la versión nueva, la pone en lugar de esta y reabre. Si algo falla queda todo como estaba.
+    pub fn update_and_restart(self: &Rc<Self>, version: String) {
+        let Some(app) = self.app.borrow().clone() else { return };
+        if self.updating.replace(true) {
+            return;
+        }
+        self.update_error.borrow_mut().clear();
+        self.bump();
+        let st = self.clone();
+        app.spawn_background(
+            move || updater::install(&version, updater::exe_path()),
+            move |res| {
+                st.updating.set(false);
+                match res {
+                    Ok(()) => {
+                        updater::ask_restart();
+                        st.quit_app();
+                    }
+                    Err(e) => {
+                        st.add_log("error", &format!("Actualización: {e}"));
+                        *st.update_error.borrow_mut() = e;
+                        st.bump();
+                    }
+                }
+            },
+        );
+    }
+
     /// La versión nueva a mostrar, salvo que se hayan apagado los avisos.
     pub fn update_notice(&self) -> Option<String> {
         self.settings.borrow().check_updates.then(|| self.new_version.borrow().clone()).flatten()
@@ -1209,6 +1241,8 @@ fn set_windows_app_icon() {}
 
 pub fn run_gui(start_minimized: bool) {
     tray::set_app_user_model_id();
+    updater::exe_path();
+    updater::clean_leftovers();
 
     let (tx_ui, rx_ui): (Sender<UiMsg>, Receiver<UiMsg>) = mpsc::channel();
     let (tx_tray, rx_tray): (Sender<TrayCmd>, Receiver<TrayCmd>) = mpsc::channel();
@@ -1398,6 +1432,8 @@ pub fn run_gui(start_minimized: bool) {
         status: RefCell::new(ConnStatus::default()),
         phone_update: RefCell::new(phone_update::Progress::default()),
         new_version: RefCell::new(None),
+        updating: Cell::new(false),
+        update_error: RefCell::new(String::new()),
         local_ips: RefCell::new(net_common::local_ips()),
         devices: RefCell::new(Vec::new()),
         spk_sources: RefCell::new((Vec::new(), String::new())),
@@ -1691,7 +1727,10 @@ fn update_button(st: &Rc<UiState>, t: &UpliftoTokens) -> Option<BoxedWidget> {
     Some(widgets::bar_button(
         "↓",
         &format!("Versión {version} disponible"),
-        move || st.open_url(update_check::RELEASES_URL),
+        move || {
+            st.go(View::Main);
+            st.open_row.set(Some(Row::System));
+        },
         t,
     ))
 }
