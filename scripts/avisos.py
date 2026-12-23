@@ -173,6 +173,9 @@ def main(out_path, gradle_report):
             + (f" ({p['repository']})" if p.get("repository") else "") for p in packages]
     out += ["", "Además: la biblioteca estándar de Rust (MIT o Apache 2.0) y el runtime de Visual C++",
             "de Microsoft, enlazado de forma estática.", ""]
+    out += ["Modelo que separa a la persona del fondo: MediaPipe Selfie Segmentation (landscape), de The",
+            "MediaPipe Authors (Google), Apache 2.0. Se convirtió de TFLite a ONNX para este programa.",
+            "https://ai.google.dev/edge/mediapipe/solutions/vision/image_segmenter", ""]
     out += [rule, "ANDROID (APK): bibliotecas y licencia", rule, ""]
     for group, name, version in android:
         terms = ("Términos del SDK de Android y de Google Play Services / ML Kit"

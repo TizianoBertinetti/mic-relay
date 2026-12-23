@@ -1,6 +1,7 @@
 //! Cámara: la imagen del visor, sus botones y los ajustes del teléfono y de la PC.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use creamui::core::{BoxedWidget, Styled, TextAlign};
 use creamui::image::{Image, ImageFit};
@@ -11,6 +12,7 @@ use creamui::widgets::{
 };
 
 use crate::ui::theme::UpliftoTokens;
+use crate::background::{Backdrop, Status};
 use crate::settings::Settings;
 use crate::ui::{page_pro, phone, widgets, UiState, OBS_URL};
 use crate::{sharpen, video};
@@ -123,6 +125,85 @@ pub fn stage_buttons(st: &Rc<UiState>) -> BoxedWidget {
     )
 }
 
+/// Pone el fondo guardado. Falla si la imagen elegida no se puede abrir: queda el original.
+pub fn apply_background(video: &video::VideoEngine, s: &Settings) -> Result<(), String> {
+    let backdrop = match s.cam_background.as_str() {
+        "blur" => Backdrop::Blur,
+        "color" => Backdrop::Color(s.cam_bg_color),
+        "image" if !s.cam_bg_image.trim().is_empty() => match image::open(s.cam_bg_image.trim()) {
+            Ok(img) => Backdrop::Image(Arc::new(img)),
+            Err(e) => {
+                video.set_background(Backdrop::Original);
+                return Err(format!("No se pudo abrir la imagen: {e}"));
+            }
+        },
+        _ => Backdrop::Original,
+    };
+    video.set_background(backdrop);
+    Ok(())
+}
+
+/// Fondo de la cámara: qué poner detrás y, según el caso, de qué color o qué imagen.
+fn background_rows(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
+    const KINDS: [&str; 4] = ["original", "blur", "color", "image"];
+    const COLORS: [(&str, [u8; 3]); 5] =
+        [("Verde", [0, 177, 64]), ("Azul", [0, 71, 187]), ("Gris", [96, 96, 96]), ("Blanco", [240, 240, 240]), ("Negro", [0, 0, 0])];
+    let s = st.settings.borrow().clone();
+    let change = |st: &Rc<UiState>, edit: &dyn Fn(&mut Settings)| {
+        edit(&mut st.settings.borrow_mut());
+        if let Err(e) = apply_background(&st.video, &st.settings.borrow()) {
+            st.show_message("error", &e);
+        }
+        st.schedule_save();
+        st.bump();
+    };
+    let st_kind = st.clone();
+    let pick = widgets::choices(
+        &["Original", "Desenfocado", "Color", "Imagen"],
+        KINDS.iter().position(|k| *k == s.cam_background).or(Some(0)),
+        move |idx| change(&st_kind, &|s| s.cam_background = KINDS[idx].to_string()),
+        t,
+    );
+    let mut rows = vec![widgets::form_row("Fondo", pick, None, t)];
+    match s.cam_background.as_str() {
+        "color" => {
+            let st_color = st.clone();
+            let pick = widgets::choices(
+                &COLORS.map(|c| c.0),
+                COLORS.iter().position(|c| c.1 == s.cam_bg_color),
+                move |idx| change(&st_color, &|s| s.cam_bg_color = COLORS[idx].1),
+                t,
+            );
+            rows.push(widgets::form_row("Color", pick, None, t));
+        }
+        "image" => {
+            let input = TextInput::controlled(&st.cam_bg_path_ctrl)
+                .placeholder("Ruta de una imagen PNG o JPG")
+                .width("100%")
+                .min_width(0.0)
+                .flex_grow(1.0)
+                .flex_shrink(1.0);
+            let st_img = st.clone();
+            let use_it = Button::styled(ButtonVariant::Secondary, ButtonSize::Sm, "Usar", ButtonState::Normal, move || {
+                // «Copiar como ruta de acceso» del Explorador la deja entre comillas
+                let path = st_img.cam_bg_path_ctrl.value().trim().trim_matches('"').to_string();
+                change(&st_img, &|s| s.cam_bg_image = path.clone());
+            });
+            let row = Flex::row().full_width().min_width(0.0).gap(8.0).child(Box::new(input)).child(Box::new(use_it));
+            rows.push(widgets::form_row("Archivo", Box::new(row), None, t));
+        }
+        _ => {}
+    }
+    match st.video.background_status() {
+        Some(Status::Loading) => rows.push(widgets::status_text("idle", "Preparando el recorte de la persona…", t)),
+        Some(Status::Failed(e)) => {
+            rows.push(widgets::status_text("warn", &format!("△ No se puede separar el fondo en esta PC: se ve el original. {e}"), t));
+        }
+        _ => {}
+    }
+    rows
+}
+
 /// Fps de la cámara virtual según lo guardado (0 es automático).
 pub fn apply_out_fps(video: &video::VideoEngine, s: &Settings) {
     match s.cam_out_fps {
@@ -150,6 +231,7 @@ pub fn basic(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
         let r = phone::camera_rows(st, t);
         let mut rows = vec![r.lens];
         rows.extend(phone::quality_rows(st, t).unwrap_or_default());
+        rows.extend(background_rows(st, t));
         if phone::quality(st).is_none_or(|q| q == "manual") {
             rows.extend([r.resolution, r.fps]);
         }
@@ -158,7 +240,9 @@ pub fn basic(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
         rows.push(r.torch);
         rows
     } else {
-        vec![phone::missing_note(t)]
+        let mut rows = vec![phone::missing_note(t)];
+        rows.extend(background_rows(st, t));
+        rows
     };
     let notice = st.status.borrow().cam_notice.clone();
     if !notice.is_empty() {

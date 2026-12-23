@@ -244,6 +244,10 @@ pub struct Settings {
     pub cam_pan_x: i32,
     pub cam_pan_y: i32,
     pub cam_look: Look,
+    /// `original`, `blur`, `color` o `image`.
+    pub cam_background: String,
+    pub cam_bg_color: [u8; 3],
+    pub cam_bg_image: String,
     pub cam_sharpness: i32,
     pub cam_grid: bool,
     pub cam_hide_preview: bool,
@@ -304,6 +308,9 @@ impl Default for Settings {
             cam_pan_x: 0,
             cam_pan_y: 0,
             cam_look: Look::default(),
+            cam_background: "original".to_string(),
+            cam_bg_color: [0, 177, 64],
+            cam_bg_image: String::new(),
             cam_sharpness: crate::sharpen::AUTO,
             cam_grid: false,
             cam_hide_preview: false,
@@ -412,6 +419,12 @@ impl Settings {
             cam_zoom_pct: get_i32(obj, "cam_zoom_pct", def.cam_zoom_pct).clamp(100, 300),
             cam_pan_x: get_i32(obj, "cam_pan_x", def.cam_pan_x).clamp(-100, 100),
             cam_pan_y: get_i32(obj, "cam_pan_y", def.cam_pan_y).clamp(-100, 100),
+            cam_background: get_str(obj, "cam_background", def.cam_background),
+            cam_bg_color: obj
+                .get("cam_bg_color")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or(def.cam_bg_color),
+            cam_bg_image: get_str(obj, "cam_bg_image", def.cam_bg_image),
             cam_look: match obj.get("cam_look") {
                 Some(v) => serde_json::from_value(v.clone()).unwrap_or_default(),
                 // Hasta la 1.0 eran cuatro valores de -50 a 50 con otras curvas

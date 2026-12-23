@@ -25,6 +25,7 @@ use image::{ColorType, ImageFormat};
 use crate::auth::SecureSocket;
 use crate::mf_decoder::{MfCodec, MfVideoDecoder};
 use crate::net_common::{Emit, EngineEvent, TcpChannelServer, AUTH_FAIL, DEAD_PEER_TIMEOUT};
+use crate::background::{self, Backdrop, Background};
 use crate::color::{self, Grader, Look};
 use crate::sharpen;
 use crate::scaler::{Framing, Scaler, YuvColor};
@@ -498,6 +499,7 @@ struct Inner {
     pan_y: AtomicI32,
     ptz_smooth: Mutex<(f32, f32, f32)>, // (zoom, pan_x, pan_y) interpolados
     look: Mutex<(Look, Grader)>,
+    background: Mutex<Background>,
     /// Porcentaje de la imagen sin detalle por exceso de luz.
     clipped_pct: AtomicU32,
     sharpness: AtomicI32,
@@ -697,6 +699,7 @@ impl Inner {
             let (look, grader) = &mut *self.look.lock().unwrap();
             grader.apply(&mut canvas, ow as usize, *look);
         }
+        self.background.lock().unwrap().apply(&mut canvas, (ow as usize, oh as usize));
         self.publish_canvas(ow, oh, canvas);
     }
 }
@@ -723,6 +726,7 @@ impl VideoEngine {
                 pan_y: AtomicI32::new(0),
                 ptz_smooth: Mutex::new((100.0, 0.0, 0.0)),
                 look: Mutex::new(Default::default()),
+                background: Mutex::new(Background::default()),
                 clipped_pct: AtomicU32::new(0),
                 sharpness: AtomicI32::new(0),
                 paused: AtomicBool::new(false),
@@ -794,6 +798,15 @@ impl VideoEngine {
     pub fn set_look(&self, look: Look, sharpness: i32) {
         self.inner.look.lock().unwrap().0 = look;
         self.inner.sharpness.store(sharpness.clamp(sharpen::AUTO, 100), Ordering::Relaxed);
+    }
+
+    pub fn set_background(&self, backdrop: Backdrop) {
+        self.inner.background.lock().unwrap().set(backdrop);
+    }
+
+    /// None con el fondo original.
+    pub fn background_status(&self) -> Option<background::Status> {
+        self.inner.background.lock().unwrap().status()
     }
 
     pub fn clipped_pct(&self) -> u32 {
@@ -1840,6 +1853,42 @@ mod tests {
                 psnr = format!(", PSNR {:.1} dB", 10.0 * (255.0f64.powi(2) / (err / (ow * oh) as f64)).log10());
             }
             eprintln!("{name}: mediana {:.2} ms, p95 {:.2} ms{psnr}", ms[30], ms[57]);
+        }
+    }
+
+    /// Un cuadro completo, de la imagen decodificada a la webcam, con todo prendido.
+    #[test]
+    #[ignore]
+    fn mide_todo_junto() {
+        use crate::background::{Backdrop, Status};
+        let e = engine();
+        e.set_out_height(1080);
+        let src = chart(1920, 1080);
+        let look = Look { exposure: 2, contrast: 10, saturation: 10, temp: 5, ..Look::default() };
+        for (name, look, backdrop) in [
+            ("solo escala y nitidez", Look::default(), Backdrop::Original),
+            ("con color", look, Backdrop::Original),
+            ("con color y fondo liso", look, Backdrop::Color([0, 177, 64])),
+            ("con color y desenfoque", look, Backdrop::Blur),
+        ] {
+            e.set_look(look, sharpen::AUTO);
+            e.set_background(backdrop);
+            while e.background_status() == Some(Status::Loading) {
+                thread::sleep(Duration::from_millis(20));
+            }
+            let cpu0 = crate::mf_decoder::tests::cpu_ms();
+            let mut ms: Vec<f64> = (0..300)
+                .map(|_| {
+                    let t = Instant::now();
+                    e.inner.render_yuv(&src);
+                    let took = t.elapsed();
+                    thread::sleep(Duration::from_micros(16_667).saturating_sub(took));
+                    took.as_secs_f64() * 1e3
+                })
+                .collect();
+            let cpu = (crate::mf_decoder::tests::cpu_ms() - cpu0) / 300.0;
+            ms.sort_by(f64::total_cmp);
+            eprintln!("{name}: mediana {:.2} ms, p95 {:.2} ms, procesador {cpu:.2} ms por cuadro ({:.0} % de un núcleo a 30 fps, {:.0} % a 60)", ms[150], ms[285], cpu * 3.0, cpu * 6.0);
         }
     }
 

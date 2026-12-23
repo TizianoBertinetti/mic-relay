@@ -546,7 +546,7 @@ impl MfVideoDecoder {
 }
 
 #[cfg(all(test, windows))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::video::YuvFrame;
 
@@ -590,7 +590,7 @@ mod tests {
     }
 
     /// Tiempo de CPU del proceso, en milisegundos.
-    fn cpu_ms() -> f64 {
+    pub(crate) fn cpu_ms() -> f64 {
         use windows_sys::Win32::Foundation::FILETIME;
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
         let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];

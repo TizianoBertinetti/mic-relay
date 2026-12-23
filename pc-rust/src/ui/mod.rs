@@ -36,6 +36,7 @@ use creamui::widgets::{ScrollController, ScrollView, SelectController, TextContr
 use serde_json::Value;
 
 use crate::auth;
+use crate::background::Status;
 use crate::control::ControlServer;
 use crate::discovery::{Beacon, BeaconInfo};
 use crate::hotkeys::{HotkeyEvent, HotkeyManager};
@@ -112,6 +113,9 @@ pub struct UiState {
     pub usb_pick: RefCell<Vec<AdbDevice>>,
     pub net_diag: RefCell<NetDiagnostic>,
     pub cam_idle_path_ctrl: TextController,
+    pub cam_bg_path_ctrl: TextController,
+    /// Para redibujar cuando el recorte del fondo termina de cargar o falla.
+    bg_seen: RefCell<Option<Status>>,
     pub ctl_zoom: Cell<f32>,
     pub ctl_torch: Cell<bool>,
     pub ctl_ae_lock: Cell<bool>,
@@ -1040,6 +1044,15 @@ impl UiState {
             self.bump();
         }
 
+        let bg = self.video.background_status();
+        if *self.bg_seen.borrow() != bg {
+            if let Some(Status::Failed(e)) = &bg {
+                self.add_log("error", &format!("Fondo de la cámara: {e}"));
+            }
+            *self.bg_seen.borrow_mut() = bg;
+            self.bump();
+        }
+
         // En automático, la webcam arranca la próxima vez con los fps a los que llegó
         let out_fps = self.video.out_fps();
         if cam_conn && self.settings.borrow().cam_out_fps == 0 && self.settings.borrow().cam_auto_fps != out_fps {
@@ -1241,6 +1254,7 @@ pub fn run_gui(start_minimized: bool) {
     video.set_look(initial_settings.cam_look, initial_settings.cam_sharpness);
     video.set_out_height(initial_settings.cam_out_height);
     page_camera::apply_out_fps(&video, &initial_settings);
+    let _ = page_camera::apply_background(&video, &initial_settings);
     if !initial_settings.cam_idle_image.is_empty() {
         let _ = video.set_idle_image(&initial_settings.cam_idle_image);
     }
@@ -1332,6 +1346,8 @@ pub fn run_gui(start_minimized: bool) {
         usb_pick: RefCell::new(Vec::new()),
         net_diag: RefCell::new(net_diag_init),
         cam_idle_path_ctrl: TextController::new(&cam_idle_path_str),
+        cam_bg_path_ctrl: TextController::new(&initial_settings.cam_bg_image),
+        bg_seen: RefCell::new(None),
         ctl_zoom: Cell::new(0.0),
         ctl_torch: Cell::new(false),
         ctl_ae_lock: Cell::new(false),

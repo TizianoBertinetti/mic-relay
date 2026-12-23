@@ -4,6 +4,8 @@
 //! contraste son curvas que dejan el negro y el blanco donde estaban. Todo eso cabe en una tabla por canal, así que
 //! sumar controles no suma costo; la saturación va después porque mezcla los tres canales.
 
+use std::thread;
+
 use serde::{Deserialize, Serialize};
 
 /// Todos van de -100 a 100, con 0 como «sin cambios», salvo `exposure`, en décimos de EV (-20 a 20).
@@ -30,8 +32,6 @@ const DITHER: [[i32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15
 pub struct Grader {
     look: Look,
     lut: Vec<[u16; 3]>,
-    /// Fila en curso: un canal en cada una, y el tramado.
-    line: [Vec<f32>; 4],
 }
 
 impl Grader {
@@ -47,41 +47,66 @@ impl Grader {
         // Al subir, lo ya vivo sube menos; al bajar, todo por igual (con -100 queda en grises)
         let k = look.saturation.clamp(-100, 100) as f32 / 100.0;
         let per_level = k.max(0.0) / 4096.0;
-        let [reds, greens, blues, grain] = &mut self.line;
-        for (y, line) in canvas.chunks_exact_mut(width * 3).enumerate() {
-            let dither = &DITHER[y % 4];
-            if k == 0.0 {
-                for (x, px) in line.chunks_exact_mut(3).enumerate() {
-                    for (c, p) in px.iter_mut().enumerate() {
-                        *p = ((i32::from(lut[*p as usize][c]) + dither[x % 4]) >> 4).min(255) as u8;
-                    }
+        in_bands(canvas, width * 3, |first, band| grade(band, first, width, lut, k, per_level));
+    }
+}
+
+/// Reparte las filas entre tres hilos. Le pasa a `work` el número de la primera de cada tramo.
+pub fn in_bands(canvas: &mut [u8], row_bytes: usize, work: impl Fn(usize, &mut [u8]) + Sync) {
+    let rows = canvas.len() / row_bytes;
+    if rows < 360 {
+        return work(0, canvas);
+    }
+    let each = rows.div_ceil(3);
+    thread::scope(|s| {
+        let mut bands = canvas.chunks_mut(each * row_bytes).enumerate();
+        let last = bands.next_back();
+        for (i, band) in bands {
+            let work = &work;
+            s.spawn(move || work(i * each, band));
+        }
+        if let Some((i, band)) = last {
+            work(i * each, band);
+        }
+    });
+}
+
+fn grade(band: &mut [u8], first: usize, width: usize, lut: &[[u16; 3]; 256], k: f32, per_level: f32) {
+    // Fila en curso: un canal en cada una, y el tramado
+    let [mut reds, mut greens, mut blues, mut grain]: [Vec<f32>; 4] = Default::default();
+    for (y, line) in band.chunks_exact_mut(width * 3).enumerate() {
+        let dither = &DITHER[(first + y) % 4];
+        if k == 0.0 {
+            for (x, px) in line.chunks_exact_mut(3).enumerate() {
+                for (c, p) in px.iter_mut().enumerate() {
+                    *p = ((i32::from(lut[*p as usize][c]) + dither[x % 4]) >> 4).min(255) as u8;
                 }
-                continue;
             }
-            // Por canales separados, el compilador hace varios píxeles a la vez
-            for row in [&mut *reds, &mut *greens, &mut *blues] {
-                row.resize(width, 0.0);
-            }
-            grain.clear();
-            // El -0,5 vuelve piso al redondeo de abajo
-            grain.extend((0..width).map(|x| dither[x % 4] as f32 / 16.0 - 0.5));
-            for (((px, r), g), b) in line.chunks_exact(3).zip(&mut *reds).zip(&mut *greens).zip(&mut *blues) {
-                *r = f32::from(lut[px[0] as usize][0]);
-                *g = f32::from(lut[px[1] as usize][1]);
-                *b = f32::from(lut[px[2] as usize][2]);
-            }
-            for (((r, g), b), &d) in reds.iter_mut().zip(&mut *greens).zip(&mut *blues).zip(&*grain) {
-                let luma = 0.2126 * *r + 0.7152 * *g + 0.0722 * *b;
-                let (top, low) = (if *r > *g { *r } else { *g }, if *r < *g { *r } else { *g });
-                let vivid = (if top > *b { top } else { *b }) - (if low < *b { low } else { *b }); // 0 a 4080
-                let f = 1.0 + k - per_level * vivid;
-                *r = to_byte((luma + (*r - luma) * f) / 16.0 + d);
-                *g = to_byte((luma + (*g - luma) * f) / 16.0 + d);
-                *b = to_byte((luma + (*b - luma) * f) / 16.0 + d);
-            }
-            for (((px, r), g), b) in line.chunks_exact_mut(3).zip(&*reds).zip(&*greens).zip(&*blues) {
-                px.copy_from_slice(&[r.to_bits() as u8, g.to_bits() as u8, b.to_bits() as u8]);
-            }
+            continue;
+        }
+        // Por canales separados, el compilador hace varios píxeles a la vez
+        for row in [&mut reds, &mut greens, &mut blues] {
+            row.resize(width, 0.0);
+        }
+        grain.clear();
+        // El -0,5 vuelve piso al redondeo de abajo
+        grain.extend((0..width).map(|x| dither[x % 4] as f32 / 16.0 - 0.5));
+        for (((px, r), g), b) in line.chunks_exact(3).zip(&mut reds).zip(&mut greens).zip(&mut blues) {
+            *r = f32::from(lut[px[0] as usize][0]);
+            *g = f32::from(lut[px[1] as usize][1]);
+            *b = f32::from(lut[px[2] as usize][2]);
+        }
+        for (((r, g), b), &d) in reds.iter_mut().zip(&mut greens).zip(&mut blues).zip(&grain) {
+            let luma = 0.2126 * *r + 0.7152 * *g + 0.0722 * *b;
+            let (top, low) = (if *r > *g { *r } else { *g }, if *r < *g { *r } else { *g });
+            let vivid = (if top > *b { top } else { *b }) - (if low < *b { low } else { *b }); // 0 a 4080
+            let f = 1.0 + k - per_level * vivid;
+            *r = to_byte((luma + (*r - luma) * f) / 16.0 + d);
+            *g = to_byte((luma + (*g - luma) * f) / 16.0 + d);
+            *b = to_byte((luma + (*b - luma) * f) / 16.0 + d);
+        }
+        for (((px, r), g), b) in line.chunks_exact_mut(3).zip(&reds).zip(&greens).zip(&blues) {
+            px.copy_from_slice(&[r.to_bits() as u8, g.to_bits() as u8, b.to_bits() as u8]);
         }
     }
 }
