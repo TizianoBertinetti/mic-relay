@@ -12,8 +12,7 @@ use creamui::widgets::{
 use serde_json::{json, Value};
 
 use crate::ui::theme::UpliftoTokens;
-use crate::ui::widgets;
-use crate::ui::UiState;
+use crate::ui::{page_camera, widgets, UiState};
 
 const MAX_JPEG_HEIGHT: u32 = 1440;
 /// Desde esta temperatura se avisa y se ofrece bajar la calidad.
@@ -261,7 +260,14 @@ fn fill_sizes(st: &UiState, select_height: Option<u32>, select_fps: Option<u32>)
     st.ctl_fps_ctrl.select(fps_idx);
 }
 
-pub fn send_cmd(st: &UiState, msg: Value) {
+pub fn send_cmd(st: &UiState, mut msg: Value) {
+    if msg["cmd"] == "camera" && msg.get("quality").is_none() && by_itself(st) {
+        if let Some(fields) = msg.as_object_mut() {
+            for key in ["height", "fps", "codec"] {
+                fields.remove(key);
+            }
+        }
+    }
     if !st.control.send(&msg) {
         *st.ctl_result.borrow_mut() = (
             "error".to_string(),
@@ -270,6 +276,45 @@ pub fn send_cmd(st: &UiState, msg: Value) {
         st.show_message("error", "No hay un teléfono conectado al control.");
         st.bump();
     }
+}
+
+/// Modo de calidad del celular («auto», «sharp» o «manual»); None si su app es anterior y no lo tiene.
+pub fn quality(st: &UiState) -> Option<String> {
+    st.ctl_cfg.borrow().get("quality")?.as_str().map(str::to_string)
+}
+
+/// Quien maneja la calidad es el celular: la resolución, los fps y el códec de la PC no valen.
+fn by_itself(st: &UiState) -> bool {
+    quality(st).is_some_and(|q| q != "manual")
+}
+
+/// Fila «Calidad» y lo que el celular eligió. None con una app del celular anterior.
+pub fn quality_rows(st: &Rc<UiState>, t: &UpliftoTokens) -> Option<Vec<BoxedWidget>> {
+    let current = quality(st)?;
+    const MODES: [&str; 3] = ["auto", "sharp", "manual"];
+    let st_q = st.clone();
+    let pick = SegmentedControl::new(MODES.iter().position(|m| *m == current).unwrap_or(0), move |idx| {
+        let mode = MODES[idx.min(2)];
+        if let Some(cfg) = st_q.ctl_cfg.borrow_mut().as_object_mut() {
+            cfg.insert("quality".to_string(), json!(mode));
+        }
+        if mode != "manual" {
+            page_camera::use_auto_output(&st_q);
+        }
+        send_cmd(&st_q, json!({"cmd": "camera", "action": "set", "quality": mode}));
+        st_q.bump();
+    })
+    .option("Automático")
+    .option("Más nitidez")
+    .option("Manual");
+    let chosen = st.ctl_phone_state.borrow().get("cam_auto").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let hint = match current.as_str() {
+        "manual" => None,
+        _ if chosen.is_empty() => None,
+        "sharp" => Some(format!("Ahora: {chosen}.")),
+        _ => Some(format!("Recomendado. Ahora: {chosen}.")),
+    };
+    Some(vec![widgets::form_row("Calidad", Box::new(pick), hint.as_deref(), t)])
 }
 
 fn send_cam_adv(st: &UiState) {
@@ -444,7 +489,7 @@ pub fn build_panel(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
         .get("battery")
         .and_then(|b| b.get("temp_c"))
         .and_then(|v| v.as_f64())
-        .filter(|c| connected && *c >= HOT_C);
+        .filter(|c| connected && !by_itself(st) && *c >= HOT_C);
     if let Some(c) = hot {
         let st_cool = st.clone();
         phone_children.push(widgets::status_text(
@@ -463,6 +508,7 @@ pub fn build_panel(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
                     json!({
                         "cmd": "camera",
                         "action": "set",
+                        "quality": "manual",
                         "height": 1080,
                         "fps": 30,
                         "bitrate_profile": "eco"

@@ -20,6 +20,7 @@ mod mic;
 mod net_common;
 mod phone_app;
 mod scaler;
+mod sharpen;
 mod settings;
 mod speaker;
 mod tray;

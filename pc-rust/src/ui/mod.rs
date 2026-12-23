@@ -1032,6 +1032,13 @@ impl UiState {
             self.bump();
         }
 
+        // En automático, la webcam arranca la próxima vez con los fps a los que llegó
+        let out_fps = self.video.out_fps();
+        if cam_conn && self.settings.borrow().cam_out_fps == 0 && self.settings.borrow().cam_auto_fps != out_fps {
+            self.settings.borrow_mut().cam_auto_fps = out_fps;
+            self.schedule_save();
+        }
+
         // Vista previa de cámara (solo con el visor a la vista y sin ocultar)
         let (hide_preview, show_grid) = {
             let s = self.settings.borrow();
@@ -1231,7 +1238,7 @@ pub fn run_gui(start_minimized: bool) {
         initial_settings.cam_sharpness,
     );
     video.set_out_height(initial_settings.cam_out_height);
-    video.set_out_fps(initial_settings.cam_out_fps);
+    page_camera::apply_out_fps(&video, &initial_settings);
     if !initial_settings.cam_idle_image.is_empty() {
         let _ = video.set_idle_image(&initial_settings.cam_idle_image);
     }

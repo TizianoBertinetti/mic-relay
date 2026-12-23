@@ -468,39 +468,6 @@ fn apply_color_adjust(
     }
 }
 
-/// Nitidez ligera (unsharp horizontal 3-tap) sin asignaciones extra por cuadro.
-fn apply_sharpness(canvas: &mut [u8], ow: usize, oh: usize, amount: i32) {
-    if amount <= 0 || ow < 3 || oh < 1 || canvas.len() < ow * oh * 3 {
-        return;
-    }
-    let k = (amount.clamp(0, 100) * 128) / 100; // 0..128 (0.0..0.5 en punto fijo >> 8)
-    let row_stride = ow * 3;
-    for y in 0..oh {
-        let row = &mut canvas[y * row_stride..(y + 1) * row_stride];
-        let mut prev_r = row[0] as i32;
-        let mut prev_g = row[1] as i32;
-        let mut prev_b = row[2] as i32;
-        for x in 1..ow - 1 {
-            let i = x * 3;
-            let cr = row[i] as i32;
-            let cg = row[i + 1] as i32;
-            let cb = row[i + 2] as i32;
-            let nr = row[i + 3] as i32;
-            let ng = row[i + 4] as i32;
-            let nb = row[i + 5] as i32;
-            let avg_r = (prev_r + nr) >> 1;
-            let avg_g = (prev_g + ng) >> 1;
-            let avg_b = (prev_b + nb) >> 1;
-            row[i] = (cr + (((cr - avg_r) * k) >> 7)).clamp(0, 255) as u8;
-            row[i + 1] = (cg + (((cg - avg_g) * k) >> 7)).clamp(0, 255) as u8;
-            row[i + 2] = (cb + (((cb - avg_b) * k) >> 7)).clamp(0, 255) as u8;
-            prev_r = cr;
-            prev_g = cg;
-            prev_b = cb;
-        }
-    }
-}
-
 /// Límite de cuadros por segundo. Si la fuente ya viene al ritmo pedido (o hasta un 10 % más) pasa todo:
 /// comparar cada cuadro contra un reloj tiraba los que llegaban apenas antes por el temblor de la red.
 #[derive(Default)]
@@ -588,6 +555,10 @@ struct Inner {
     idle_image_path: Mutex<String>,
     out_size: Mutex<(u32, u32)>,
     out_fps: AtomicU32,
+    /// La salida sube sola a 60 si el celular manda más de 30.
+    out_fps_auto: AtomicBool,
+    /// Segundos seguidos con más cuadros de los que salen.
+    faster_for: AtomicU32,
     state: Mutex<String>,
     source_size: Mutex<(u32, u32)>,
     fps_bits: AtomicU32,
@@ -674,6 +645,11 @@ impl Inner {
         }
     }
 
+    /// Tamaño y fps de la cámara virtual.
+    fn out_format(&self) -> ((u32, u32), u32) {
+        (*self.out_size.lock().unwrap(), self.out_fps.load(Ordering::Relaxed))
+    }
+
     /// Si vale la pena preparar este cuadro: hay alguien mirando o hace rato que no se prepara ninguno.
     fn should_render(&self) -> bool {
         let watched = self.preview_on.load(Ordering::Relaxed)
@@ -705,7 +681,19 @@ impl Inner {
                 let mbps = (b as f32) * 8.0 / 1_000_000.0 / elapsed;
                 self.mbps_bits.store(mbps.to_bits(), Ordering::Relaxed);
                 *t0 = now;
+                self.follow_fps(f32::from_bits(self.fps_bits.load(Ordering::Relaxed)));
             }
+        }
+    }
+
+    /// Una vez por segundo. Solo sube: bajar cuando el celular baja (por ejemplo, con poca luz) cortaría la webcam
+    /// a cada rato, y con 60 de salida los 30 que llegan se ven igual.
+    fn follow_fps(&self, fps: f32) {
+        let faster = self.out_fps_auto.load(Ordering::Relaxed) && self.out_fps.load(Ordering::Relaxed) < 60 && fps > 40.0;
+        if !faster {
+            self.faster_for.store(0, Ordering::Relaxed);
+        } else if self.faster_for.fetch_add(1, Ordering::Relaxed) >= 2 {
+            self.out_fps.store(60, Ordering::Relaxed);
         }
     }
 
@@ -749,6 +737,7 @@ impl Inner {
             pan_x,
             pan_y,
             out: (ow as usize, oh as usize),
+            sharpness: self.sharpness.load(Ordering::Relaxed),
         };
         let mut canvas = self.take_canvas();
         draw(&mut self.scaler.lock().unwrap(), &fr, &mut canvas);
@@ -759,7 +748,6 @@ impl Inner {
             self.saturation.load(Ordering::Relaxed),
             self.temp.load(Ordering::Relaxed),
         );
-        apply_sharpness(&mut canvas, ow as usize, oh as usize, self.sharpness.load(Ordering::Relaxed));
         self.publish_canvas(ow, oh, canvas);
     }
 }
@@ -795,6 +783,8 @@ impl VideoEngine {
                 idle_image_path: Mutex::new(String::new()),
                 out_size: Mutex::new((1280, 720)),
                 out_fps: AtomicU32::new(30),
+                out_fps_auto: AtomicBool::new(false),
+                faster_for: AtomicU32::new(0),
                 state: Mutex::new("stopped".to_string()),
                 source_size: Mutex::new((0, 0)),
                 fps_bits: AtomicU32::new(0.0f32.to_bits()),
@@ -876,7 +866,7 @@ impl VideoEngine {
             .store(temp.clamp(-50, 50), Ordering::Relaxed);
         self.inner
             .sharpness
-            .store(sharpness.clamp(0, 100), Ordering::Relaxed);
+            .store(sharpness.clamp(crate::sharpen::AUTO, 100), Ordering::Relaxed);
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -950,8 +940,16 @@ impl VideoEngine {
         Ok(())
     }
 
+    /// 0 es automático: siempre 1080p. Lo más grande se achica con más detalle, y así los programas que ya abrieron la
+    /// webcam no ven cambiar el tamaño si el celular cambia el suyo.
     pub fn set_out_height(&self, height: u32) {
-        let h = if height >= 1080 { 1080 } else { 720 };
+        let h = match height {
+            0 => 1080,
+            1..=1079 => 720,
+            1080..=1439 => 1080,
+            1440..=2159 => 1440,
+            _ => 2160,
+        };
         let w = h * 16 / 9;
         *self.inner.out_size.lock().unwrap() = (w, h);
         let path = self.inner.idle_image_path.lock().unwrap().clone();
@@ -960,8 +958,14 @@ impl VideoEngine {
         }
     }
 
-    pub fn set_out_fps(&self, fps: u32) {
+    /// `auto` arranca en `fps` y sube a 60 si el celular los manda.
+    pub fn set_out_fps(&self, fps: u32, auto: bool) {
+        self.inner.out_fps_auto.store(auto, Ordering::Relaxed);
         self.inner.out_fps.store(fps.max(1), Ordering::Relaxed);
+    }
+
+    pub fn out_fps(&self) -> u32 {
+        self.inner.out_fps.load(Ordering::Relaxed)
     }
 
     pub fn state(&self) -> String {
@@ -1335,11 +1339,26 @@ impl VideoEngine {
 
     #[cfg(windows)]
     fn vcam_loop(inner: Arc<Inner>, stop: Arc<AtomicBool>) {
-        let (w, h) = *inner.out_size.lock().unwrap();
-        let fps = inner.out_fps.load(Ordering::Relaxed);
-        Self::vcam_run(&inner, &stop, (w, h), fps, obs_vcam::ObsVirtualCam::create(w, h, fps));
+        let mut first = true;
+        loop {
+            let ((w, h), fps) = inner.out_format();
+            let mut cam = obs_vcam::ObsVirtualCam::create(w, h, fps);
+            // Al cambiar de tamaño o de fps, el programa que la usa tarda un momento en soltar la anterior
+            for _ in 0..40 {
+                if first || cam.is_ok() || stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+                cam = obs_vcam::ObsVirtualCam::create(w, h, fps);
+            }
+            if !Self::vcam_run(&inner, &stop, (w, h), fps, cam) {
+                return;
+            }
+            first = false;
+        }
     }
 
+    /// Devuelve si hay que abrirla de nuevo porque cambió el tamaño o los fps de salida.
     #[cfg(windows)]
     fn vcam_run(
         inner: &Inner,
@@ -1347,7 +1366,7 @@ impl VideoEngine {
         (w, h): (u32, u32),
         fps: u32,
         cam: Result<obs_vcam::ObsVirtualCam, String>,
-    ) {
+    ) -> bool {
         let error = match cam {
             Ok(mut cam) => {
                 inner.vcam_running.store(true, Ordering::Relaxed);
@@ -1366,6 +1385,9 @@ impl VideoEngine {
                 let mut skipped = false;
 
                 while !stop.load(Ordering::Relaxed) {
+                    if inner.out_format() != ((w, h), fps) {
+                        return true;
+                    }
                     // Cada cuadro sale apenas está listo, no en el próximo turno de un reloj aparte
                     let (id, frame) = inner.wait_frame(last_id, keep_alive);
                     let ts_100ns = (start.elapsed().as_nanos() / 100) as u64;
@@ -1395,6 +1417,7 @@ impl VideoEngine {
         };
         inner.vcam_running.store(false, Ordering::Relaxed);
         (inner.emit)(EngineEvent::Vcam { running: false, error });
+        false
     }
 
     #[cfg(not(windows))]
@@ -1643,6 +1666,69 @@ mod tests {
         assert!((238..=246).contains(&count(30.0, 24.0, &[0.0])));
     }
 
+    /// La cámara virtual se rearma sola al cambiar la salida y se cierra enseguida al apagarla, con señal o sin ella.
+    #[cfg(windows)]
+    #[test]
+    fn la_camara_virtual_se_rearma_y_se_cierra() {
+        let e = engine();
+        e.set_out_height(720);
+        e.set_out_fps(30, true);
+        let stop = Arc::new(AtomicBool::new(false));
+        let run = |name: &str| {
+            let ((w, h), fps) = e.inner.out_format();
+            let cam = obs_vcam::ObsVirtualCam::create_named(name, w, h, fps);
+            let (inner, stop) = (e.inner.clone(), stop.clone());
+            thread::spawn(move || VideoEngine::vcam_run(&inner, &stop, (w, h), fps, cam))
+        };
+        let ends = |t: JoinHandle<bool>| {
+            let t0 = Instant::now();
+            while !t.is_finished() {
+                assert!(t0.elapsed() < Duration::from_secs(3), "la cámara virtual quedó colgada");
+                thread::sleep(Duration::from_millis(5));
+            }
+            t.join().unwrap()
+        };
+        let first = run("MicRelayPruebaRearme");
+        thread::sleep(Duration::from_millis(60));
+        // Con la cola abierta por otro, se informa y no se insiste para siempre
+        assert!(!ends(run("MicRelayPruebaRearme")));
+        (0..3).for_each(|_| e.inner.follow_fps(60.0));
+        assert!(ends(first), "tenía que pedir que la abran de nuevo a 60");
+        // El mismo nombre queda libre enseguida
+        let second = run("MicRelayPruebaRearme");
+        thread::sleep(Duration::from_millis(60));
+        assert!(e.vcam_running());
+        stop.store(true, Ordering::Relaxed);
+        assert!(!ends(second));
+        assert!(!e.vcam_running());
+    }
+
+    #[test]
+    fn la_salida_automatica_sube_a_60_y_no_vuelve() {
+        let e = engine();
+        e.set_out_fps(30, true);
+        for fps in [60.0, 60.0, 30.0, 60.0, 60.0] {
+            e.inner.follow_fps(fps); // un pico no alcanza
+        }
+        assert_eq!(e.out_fps(), 30);
+        e.inner.follow_fps(59.0);
+        assert_eq!(e.out_fps(), 60);
+        (0..10).for_each(|_| e.inner.follow_fps(30.0));
+        assert_eq!(e.out_fps(), 60);
+        e.set_out_fps(30, false);
+        (0..10).for_each(|_| e.inner.follow_fps(60.0));
+        assert_eq!(e.out_fps(), 30);
+    }
+
+    #[test]
+    fn el_tamano_de_salida_automatico_no_depende_del_celular() {
+        let e = engine();
+        for (asked, want) in [(0, 1080), (720, 720), (1080, 1080), (1440, 1440), (2160, 2160), (99999, 2160)] {
+            e.set_out_height(asked);
+            assert_eq!(e.inner.out_format().0, (want * 16 / 9, want));
+        }
+    }
+
     #[test]
     fn sin_nadie_mirando_no_se_prepara_cada_cuadro() {
         let e = engine();
@@ -1841,11 +1927,22 @@ mod tests {
             let ms = |f: &FILETIME| (u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime)) as f64 / 1e4;
             ms(k) + ms(u)
         };
-        for (src_fps, fps) in [(30.0, 30), (30.0, 60), (60.0, 30), (24.0, 30), (0.0, 30)] {
+        for (src_fps, fps, h) in [
+            (30.0, 30, 1080usize),
+            (30.0, 60, 1080),
+            (60.0, 60, 1080),
+            (60.0, 30, 1080),
+            (24.0, 30, 1080),
+            (0.0, 30, 1080),
+            (30.0, 30, 1440),
+            (60.0, 60, 1440),
+            (30.0, 30, 2160),
+        ] {
             let engine = VideoEngine::new(Arc::new(|_| {}));
-            engine.set_out_height(1080);
-            let (w, h) = (1920usize, 1080usize);
-            let cam = obs_vcam::ObsVirtualCam::create_named(&format!("MicRelayPrueba{src_fps}-{fps}"), w as u32, h as u32, fps).unwrap();
+            engine.set_out_height(h as u32);
+            engine.set_out_fps(fps, false);
+            let w = h * 16 / 9;
+            let cam = obs_vcam::ObsVirtualCam::create_named(&format!("MicRelayPrueba{src_fps}-{fps}-{h}"), w as u32, h as u32, fps).unwrap();
             let (idx, frames) = cam.reader();
             let (stop, inner) = (Arc::new(AtomicBool::new(false)), engine.inner.clone());
             let (st, inn) = (stop.clone(), inner.clone());
@@ -1858,7 +1955,7 @@ mod tests {
                     let i = unsafe { std::ptr::read_volatile(idx as *const u32) };
                     if i != last {
                         (last, writes) = (i, writes + 1);
-                        let id = unsafe { std::ptr::read_volatile((frames[i as usize % 3] + w * 540) as *const u8) };
+                        let id = unsafe { std::ptr::read_volatile((frames[i as usize % 3] + w * (h / 2)) as *const u8) };
                         if seen.last().map(|(l, _)| *l) != Some(id) {
                             seen.push((id, Instant::now()));
                             lat.push(sent_r.lock().unwrap()[id as usize].elapsed().as_secs_f64() * 1e3);
@@ -1898,7 +1995,7 @@ mod tests {
             gaps.sort_by(f64::total_cmp);
             let pct = |v: &[f64], p: usize| v.get(v.len() * p / 100).copied().unwrap_or(0.0);
             eprintln!(
-                "entran {src_fps} fps, salida {fps}: {:.1} cuadros nuevos/s, {:.1} escrituras/s, demora mediana {:.1} ms p95 {:.1} ms, \
+                "entran {src_fps} fps, salida {h}p{fps}: {:.1} cuadros nuevos/s, {:.1} escrituras/s, demora mediana {:.1} ms p95 {:.1} ms, \
                  separación p5 {:.0} p95 {:.0} ms, CPU {:.1} % de un núcleo",
                 seen.len() as f64 / secs, f64::from(writes) / secs, pct(&lat, 50), pct(&lat, 95), pct(&gaps, 5), pct(&gaps, 95),
                 cpu / secs / 10.0

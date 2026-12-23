@@ -27,6 +27,12 @@ Primera versión pública.
 - Cámara virtual pareja: cada cuadro sale apenas llega. Antes, un reloj aparte podía perder y repetir cuadros aunque el
   celular mandara 30 por segundo.
 - Mejor imagen al cambiar de tamaño o hacer zoom (sin bordes dentados) y colores según lo que declara el video.
+- Calidad «Automático»: el celular elige resolución, fps y códec según lo que dan la lente y su codificador, y se adapta
+  a la luz, a la red y a la temperatura. «Más nitidez» usa el tamaño más grande que pueda codificar. En los dos casos se
+  ve qué eligió. Es lo inicial en instalaciones nuevas; quien ya la usaba conserva sus ajustes.
+- La webcam sube sola a 60 fps si el celular los manda, y se puede sacar en 1440p o 4K.
+- Nitidez nueva en la PC: realza a lo ancho y a lo alto, no afila el grano y no dibuja halos. Tiene nivel automático.
+- El celular ya no ofrece resoluciones que su codificador no acepta.
 - La PC no prepara la imagen si no la está mirando nadie, y usa menos procesador cuando sí.
 - Con el Wi-Fi flojo, el celular descarta lo atrasado y ajusta la calidad más rápido: la demora no se acumula.
 - El celular suelta la cámara tras 30 segundos sin PC y baja los fps si se calienta mucho.

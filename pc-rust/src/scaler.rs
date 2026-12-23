@@ -3,6 +3,7 @@
 //! Escala con interpolación bilineal y, para achicar a la mitad o menos, promedia de a 2x2 antes: así no
 //! aparecen dientes ni puntos que titilan. Cada plano se escala por separado y recién después se pasa a RGB.
 
+use crate::sharpen::Sharpener;
 use crate::video::YuvFrame;
 
 /// Matriz y rango con que el teléfono codificó el color (viene marcado en el video).
@@ -21,11 +22,13 @@ pub struct Framing {
     pub pan_x: f32,
     pub pan_y: f32,
     pub out: (usize, usize),
+    /// 0 a 100, o `sharpen::AUTO`.
+    pub sharpness: i32,
 }
 
 impl Framing {
     pub fn fit(out: (usize, usize)) -> Self {
-        Self { angle_deg: 0, mirror: false, zoom_pct: 100.0, pan_x: 0.0, pan_y: 0.0, out }
+        Self { angle_deg: 0, mirror: false, zoom_pct: 100.0, pan_x: 0.0, pan_y: 0.0, out, sharpness: 0 }
     }
 }
 
@@ -34,6 +37,7 @@ impl Framing {
 pub struct Scaler {
     planes: [PlaneScaler; 3],
     rgb_split: [Vec<u8>; 3],
+    sharpener: Sharpener,
 }
 
 impl Scaler {
@@ -43,7 +47,7 @@ impl Scaler {
         let k = Coefs::of(yf.color);
         // La crominancia está alineada con el primer píxel de cada par y centrada entre dos filas
         let half = [Map { scale: 0.5, shift: 0.0 }, Map { scale: 0.5, shift: -0.25 }];
-        self.draw([(luma, SAME), (chroma(&yf.u), half), (chroma(&yf.v), half)], fr, canvas, |dst, y, u, v| {
+        self.draw([(luma, SAME), (chroma(&yf.u), half), (chroma(&yf.v), half)], 1, fr, canvas, |dst, y, u, v| {
             for (((px, &y), &u), &v) in dst.chunks_exact_mut(3).zip(y).zip(u).zip(v) {
                 let c = k.luma * (i32::from(y) - k.black) + 128;
                 let (d, e) = (i32::from(u) - 128, i32::from(v) - 128);
@@ -58,7 +62,7 @@ impl Scaler {
         if src.len() < w * h * 3 {
             return black(canvas, fr.out);
         }
-        if fr.angle_deg.rem_euclid(360) == 0 && !fr.mirror && fr.zoom_pct <= 100.5 && (w, h) == fr.out {
+        if fr.angle_deg.rem_euclid(360) == 0 && !fr.mirror && fr.zoom_pct <= 100.5 && (w, h) == fr.out && fr.sharpness == 0 {
             canvas.clear();
             canvas.extend_from_slice(&src[..w * h * 3]);
             return;
@@ -69,7 +73,7 @@ impl Scaler {
             plane.extend(src[..w * h * 3].chunks_exact(3).map(|px| px[c]));
         }
         let [r, g, b] = split.each_ref().map(|data| (Plane { data: data.as_slice(), w, h, stride: w }, SAME));
-        self.draw([r, g, b], fr, canvas, |dst, r, g, b| {
+        self.draw([r, g, b], 3, fr, canvas, |dst, r, g, b| {
             for (((px, &r), &g), &b) in dst.chunks_exact_mut(3).zip(r).zip(g).zip(b) {
                 px.copy_from_slice(&[r, g, b]);
             }
@@ -77,9 +81,11 @@ impl Scaler {
         self.rgb_split = split;
     }
 
+    /// `sharp`: cuántos planos llevan detalle (en YUV, solo el primero).
     fn draw(
         &mut self,
         src: [(Plane, [Map; 2]); 3],
+        sharp: usize,
         fr: &Framing,
         canvas: &mut Vec<u8>,
         convert: impl Fn(&mut [u8], &[u8], &[u8], &[u8]),
@@ -107,8 +113,26 @@ impl Scaler {
             c.prepare(src[2], turned, across, down),
         );
         let (x0, y0) = ((ow - tw) / 2, (oh - th) / 2);
-        for (dy, line) in canvas.chunks_exact_mut(ow * 3).skip(y0).take(th).enumerate() {
-            convert(&mut line[x0 * 3..(x0 + tw) * 3], a.row(dy), b.row(dy), c.row(dy));
+        let lines = canvas.chunks_exact_mut(ow * 3).skip(y0).take(th).map(|line| &mut line[x0 * 3..(x0 + tw) * 3]);
+        if !self.sharpener.begin(fr.sharpness) {
+            for (dy, line) in lines.enumerate() {
+                convert(line, a.row(dy), b.row(dy), c.row(dy));
+            }
+            return;
+        }
+        for (dy, line) in lines.enumerate() {
+            for (i, plane) in [&mut a, &mut b, &mut c].into_iter().enumerate().take(sharp) {
+                self.sharpener.feed(i, dy, th, |y, to| {
+                    to.clear();
+                    to.extend_from_slice(plane.row(y));
+                });
+            }
+            let [sa, sb, sc] = self.sharpener.rows();
+            if sharp == 1 {
+                convert(line, sa, b.row(dy), c.row(dy));
+            } else {
+                convert(line, sa, sb, sc);
+            }
         }
     }
 }

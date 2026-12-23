@@ -11,8 +11,9 @@ use creamui::widgets::{
 };
 
 use crate::ui::theme::UpliftoTokens;
+use crate::settings::Settings;
 use crate::ui::{phone, widgets, UiState, OBS_URL};
-use crate::video;
+use crate::{sharpen, video};
 
 /// La imagen de la cámara con alto fijo.
 pub fn preview(st: &Rc<UiState>, t: &UpliftoTokens, preview_h: f32) -> BoxedWidget {
@@ -122,11 +123,37 @@ pub fn stage_buttons(st: &Rc<UiState>) -> BoxedWidget {
     )
 }
 
+/// Fps de la cámara virtual según lo guardado (0 es automático).
+pub fn apply_out_fps(video: &video::VideoEngine, s: &Settings) {
+    match s.cam_out_fps {
+        0 => video.set_out_fps(s.cam_auto_fps, true),
+        fps => video.set_out_fps(fps, false),
+    }
+}
+
+/// Al elegir una calidad automática, la salida y la nitidez de la PC también pasan a automático.
+pub fn use_auto_output(st: &UiState) {
+    let s = {
+        let mut s = st.settings.borrow_mut();
+        (s.cam_out_height, s.cam_out_fps, s.cam_sharpness) = (0, 0, sharpen::AUTO);
+        s.clone()
+    };
+    st.video.set_out_height(0);
+    apply_out_fps(&st.video, &s);
+    st.video.set_color_adjust(s.cam_brightness, s.cam_contrast, s.cam_saturation, s.cam_temp, s.cam_sharpness);
+    st.schedule_save();
+}
+
 /// Lo que más se toca: lente, resolución, zoom y si se muestra como webcam.
 pub fn basic(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
     let mut rows = if phone::is_connected(st) {
         let r = phone::camera_rows(st, t);
-        let mut rows = vec![r.lens, r.resolution, r.fps, r.quick_zoom, r.zoom, r.focus];
+        let mut rows = vec![r.lens];
+        rows.extend(phone::quality_rows(st, t).unwrap_or_default());
+        if phone::quality(st).is_none_or(|q| q == "manual") {
+            rows.extend([r.resolution, r.fps]);
+        }
+        rows.extend([r.quick_zoom, r.zoom, r.focus]);
         rows.extend(r.focus_dist);
         rows.push(r.torch);
         rows
@@ -233,43 +260,44 @@ pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
         t,
     );
 
-    let out_idx = if s.cam_out_height >= 1080 { 1 } else { 0 };
+    const HEIGHTS: [u32; 5] = [0, 720, 1080, 1440, 2160];
     let st_out = st.clone();
-    let seg_out = SegmentedControl::new(out_idx, move |idx| {
-        let h = if idx == 1 { 1080 } else { 720 };
-        let reopen = st_out.settings.borrow().vcam_enabled;
-        if reopen {
-            st_out.video.set_vcam(false);
-        }
-        st_out.video.set_out_height(h);
-        st_out.settings.borrow_mut().cam_out_height = h;
-        st_out.schedule_save();
-        if reopen {
-            st_out.video.set_vcam(true);
-        }
-        st_out.bump();
-    })
-    .option("720p")
-    .option("1080p");
+    let seg_out = widgets::choices(
+        &["Automático", "720p", "1080p", "1440p", "4K"],
+        HEIGHTS.iter().position(|&h| h == s.cam_out_height),
+        move |idx| {
+            let h = HEIGHTS[idx];
+            let mut s = st_out.settings.borrow().clone();
+            s.cam_out_height = h;
+            if h == 2160 {
+                s.cam_out_fps = 30;
+            }
+            st_out.video.set_out_height(h);
+            apply_out_fps(&st_out.video, &s);
+            *st_out.settings.borrow_mut() = s;
+            st_out.schedule_save();
+            st_out.bump();
+        },
+        t,
+    );
 
-    let fps_idx = if s.cam_out_fps >= 60 { 1 } else { 0 };
+    const FPS: [u32; 3] = [0, 30, 60];
     let st_fps = st.clone();
-    let seg_fps = SegmentedControl::new(fps_idx, move |idx| {
-        let fps = if idx == 1 { 60 } else { 30 };
-        let reopen = st_fps.settings.borrow().vcam_enabled;
-        if reopen {
-            st_fps.video.set_vcam(false);
-        }
-        st_fps.video.set_out_fps(fps);
-        st_fps.settings.borrow_mut().cam_out_fps = fps;
-        st_fps.schedule_save();
-        if reopen {
-            st_fps.video.set_vcam(true);
-        }
-        st_fps.bump();
-    })
-    .option("30 fps")
-    .option("60 fps");
+    let seg_fps = widgets::choices(
+        // 4K a 60 no entra: decodificar y achicar un cuadro tarda más que los 16,7 ms que hay
+        if s.cam_out_height == 2160 { &["30 fps"] } else { &["Automático", "30 fps", "60 fps"] },
+        if s.cam_out_height == 2160 { Some(0) } else { FPS.iter().position(|&f| f == s.cam_out_fps) },
+        move |idx| {
+            if st_fps.settings.borrow().cam_out_height == 2160 {
+                return;
+            }
+            st_fps.settings.borrow_mut().cam_out_fps = FPS[idx];
+            apply_out_fps(&st_fps.video, &st_fps.settings.borrow());
+            st_fps.schedule_save();
+            st_fps.bump();
+        },
+        t,
+    );
 
     let st_mir = st.clone();
     let chk_mirror = widgets::labeled_checkbox(
@@ -358,14 +386,18 @@ pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
         vec![
             widgets::form_row(
                 "Tamaño",
-                Box::new(seg_out),
-                Some("Se aplica la próxima vez que el teléfono inicie la cámara."),
+                seg_out,
+                Some("Automático usa 1080p, lo que mejor aceptan los programas. 1440p y 4K gastan más."),
                 t,
             ),
             widgets::form_row(
                 "Cuadros/s",
-                Box::new(seg_fps),
-                Some("Poné 60 si el celular manda 60 fps; con 30 se descarta la mitad."),
+                seg_fps,
+                Some(if s.cam_out_height == 2160 {
+                    "En 4K no se llega a 60."
+                } else {
+                    "Automático sube a 60 si el celular los manda."
+                }),
                 t,
             ),
             widgets::note_text(
@@ -583,8 +615,8 @@ pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
 
     let st_shp = st.clone();
     let sharp_row = slider_row(
-        s.cam_sharpness as f32 / 100.0,
-        format!("{} %", s.cam_sharpness),
+        s.cam_sharpness.max(0) as f32 / 100.0,
+        if s.cam_sharpness == sharpen::AUTO { "Auto".to_string() } else { format!("{} %", s.cam_sharpness) },
         Box::new(move |v| {
             st_shp.settings.borrow_mut().cam_sharpness = (v * 100.0).round() as i32;
             apply_color(&st_shp);
@@ -609,10 +641,10 @@ pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
                 sg.cam_contrast = 0;
                 sg.cam_saturation = 0;
                 sg.cam_temp = 0;
-                sg.cam_sharpness = 0;
+                sg.cam_sharpness = sharpen::AUTO;
             }
             st_fx_reset.video.set_ptz(100, 0, 0);
-            st_fx_reset.video.set_color_adjust(0, 0, 0, 0, 0);
+            st_fx_reset.video.set_color_adjust(0, 0, 0, 0, sharpen::AUTO);
             st_fx_reset.schedule_save();
             st_fx_reset.bump();
         },
@@ -695,7 +727,11 @@ pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
             )];
             if phone::is_connected(st) {
                 let r = phone::camera_rows(st, t);
-                stream.extend([r.aspect, r.codec, r.bitrate]);
+                stream.push(r.aspect);
+                if phone::quality(st).is_none_or(|q| q == "manual") {
+                    stream.push(r.codec);
+                }
+                stream.push(r.bitrate);
             }
             out.push(widgets::section("Transmisión", vec![], stream, t));
             out.extend([webcam_panel, link_panel, idle_panel]);
