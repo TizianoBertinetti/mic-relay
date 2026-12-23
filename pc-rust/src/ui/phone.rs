@@ -1073,12 +1073,13 @@ pub fn white_balance_row(st: &Rc<UiState>, can_mix: bool, t: &UpliftoTokens) -> 
             send_cam_adv(&st_wb);
             st_wb.bump();
         };
-        widgets::choices(&labels, current.checked_sub(first).filter(|i| *i < modes.len()), on_select, t)
+        let row = widgets::choices(&labels, current.checked_sub(first).filter(|i| *i < modes.len()), on_select, t);
+        Box::new(Flex::row().full_width().min_width(0.0).child(row)) as BoxedWidget
     };
     // En dos renglones a propósito: si los parte la ventana, el de abajo sale cortado
     let (top, bottom) = offered.split_at(4);
-    let both = widgets::stack(vec![pick(0, top), pick(4, bottom)], 6.0);
-    widgets::form_row("Bal. blancos", both, None, t)
+    let both = Flex::column().grow(1.0).basis(0.0).min_width(0.0).height(68.0).gap(6.0).child(pick(0, top)).child(pick(4, bottom));
+    widgets::form_row("Bal. blancos", Box::new(both), None, t)
 }
 
 pub fn mic_input_row(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
