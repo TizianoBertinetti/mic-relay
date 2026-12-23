@@ -10,7 +10,8 @@ use creamui::widgets::{Button, ButtonSize, ButtonState, ButtonVariant};
 use crate::auth;
 use crate::net_common;
 use crate::ui::theme::UpliftoTokens;
-use crate::ui::{phone, phone_update, widgets, UiState, View};
+use crate::ui::tour::{self, Target};
+use crate::ui::{phone, phone_update, widgets, UiState};
 
 /// QR con la dirección y la clave de esta PC.
 pub fn qr(st: &UiState, size: f32) -> BoxedWidget {
@@ -257,9 +258,9 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, more: bool) -> Vec<BoxedWidget
     let btn_guide = Button::styled(
         ButtonVariant::Tertiary,
         ButtonSize::Sm,
-        "Ver la guía",
+        "Ver la visita guiada",
         ButtonState::Normal,
-        move || st_guide.go(View::Guide),
+        move || tour::start(&st_guide),
     );
     let st_usb = st.clone();
     let btn_usb = Button::styled(
@@ -276,7 +277,7 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, more: bool) -> Vec<BoxedWidget
             .full_width()
             .min_width(0.0)
             .gap(8.0)
-            .child(Box::new(btn_qr))
+            .child(tour::mark(st, Target::QrButton, Box::new(btn_qr)))
             .child(Box::new(btn_usb)),
     ));
 
@@ -302,7 +303,7 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, more: bool) -> Vec<BoxedWidget
     }
 
     if qr_vis {
-        addr_children.push(qr(st, 190.0));
+        addr_children.push(Box::new(Flex::row().child(tour::mark(st, Target::Qr, qr(st, 190.0)))));
     }
 
     if qr_vis {

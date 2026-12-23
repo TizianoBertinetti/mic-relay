@@ -3,7 +3,6 @@
 pub mod device;
 pub mod page_camera;
 pub mod page_pro;
-pub mod page_guide;
 pub mod page_home;
 pub mod page_log;
 pub mod page_mic;
@@ -14,6 +13,7 @@ pub mod page_voice;
 pub mod phone;
 pub mod phone_update;
 pub mod theme;
+pub mod tour;
 pub mod widgets;
 
 use std::cell::{Cell, RefCell};
@@ -56,13 +56,6 @@ use crate::voice_fx::{self, Voice};
 pub const VBCABLE_URL: &str = "https://vb-audio.com/Cable/";
 pub const OBS_URL: &str = "https://obsproject.com/download";
 pub const MAX_LOG_LINES: usize = 500;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum View {
-    Main,
-    /// Guía de primer uso.
-    Guide,
-}
 
 /// Qué ocupa el lugar grande de la pantalla principal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,7 +135,8 @@ pub struct UiState {
     pub window_visible: Cell<bool>,
 
     // Señales reactivas de CreamUI
-    pub view: Signal<View>,
+    /// Paso de la visita guiada, si está en marcha.
+    pub tour: Signal<Option<tour::Step>>,
     pub stage: Signal<Stage>,
     pub open_row: Signal<Option<Row>>,
     /// «Más ajustes» de la fila abierta.
@@ -156,8 +150,8 @@ pub struct UiState {
     pub spk_level: Signal<f32>,
     pub cam_frame_id: Signal<u64>,
     pub qr_visible: Signal<bool>,
-    /// QR de descarga de la app del celular (guía). No se muestra junto con el de emparejar.
-    pub app_qr: Cell<bool>,
+    pub tour_state: RefCell<tour::TourState>,
+    pub tour_view_h: Cell<f32>,
     pub tone_busy: Signal<bool>,
     pub voice_filter: Signal<usize>,
     pub save_preset_open: Signal<bool>,
@@ -233,12 +227,6 @@ pub struct UiState {
 impl UiState {
     pub fn bump(&self) {
         self.rev.update(|v| *v = v.wrapping_add(1));
-    }
-
-    pub fn go(&self, view: View) {
-        self.preview_id.set(0);
-        self.view.set(view);
-        self.page_scroll.set(0.0);
     }
 
     pub fn show_stage(&self, stage: Stage) {
@@ -519,7 +507,6 @@ impl UiState {
     pub fn show_qr(&self, visible: bool) {
         self.qr_visible.set(visible);
         if visible {
-            self.app_qr.set(false);
             self.qr_deadline
                 .set(Some(Instant::now() + Duration::from_secs(60)));
         } else {
@@ -1043,7 +1030,7 @@ impl UiState {
             }
         }
 
-        let on_main = self.window_visible.get() && self.view.peek() == View::Main;
+        let on_main = self.window_visible.get();
         let on_stage = on_main && self.stage.peek() == Stage::Camera;
         let mic_conn = self.mic.state() == "connected";
         let cam_conn = self.video.state() == "connected";
@@ -1405,11 +1392,7 @@ pub fn run_gui(start_minimized: bool) {
         ctl_wb_tint: Cell::new(0),
         ptt_capturing: Cell::new(false),
         window_visible: Cell::new(!start_minimized),
-        view: Signal::new(if !initial_settings.has_paired {
-            View::Guide
-        } else {
-            View::Main
-        }),
+        tour: Signal::new((!initial_settings.has_paired).then_some(tour::Step::Ask)),
         stage: Signal::new(Stage::Camera),
         open_row: Signal::new(Some(Row::Camera)),
         more_open: Signal::new(false),
@@ -1421,7 +1404,8 @@ pub fn run_gui(start_minimized: bool) {
         spk_level: Signal::new(0.0),
         cam_frame_id: Signal::new(0),
         qr_visible: Signal::new(false),
-        app_qr: Cell::new(false),
+        tour_state: RefCell::new(tour::TourState::default()),
+        tour_view_h: Cell::new(680.0),
         tone_busy: Signal::new(false),
         voice_filter: Signal::new(0),
         save_preset_open: Signal::new(false),
@@ -1544,7 +1528,11 @@ pub fn run_gui(start_minimized: bool) {
                         }
                     },
                     move |msg| {
+                        let tick = matches!(msg, UiMsg::Tick);
                         st_stream.handle_msg(msg);
+                        if tick {
+                            tour::tick(&st_stream);
+                        }
                     },
                 );
             }
@@ -1588,42 +1576,29 @@ const TOP_BAR_H: f32 = 54.0;
 const STATUS_BAR_H: f32 = 28.0;
 /// Desde este ancho el visor queda fijo a la izquierda y las filas a la derecha.
 const TWO_COLUMNS_W: f32 = 860.0;
-const GUIDE_MAX_W: f32 = 1080.0;
 /// Lo que ocupa la barra de desplazamiento.
 const SCROLL_W: f32 = 10.0;
 
 fn build_root(st: &Rc<UiState>, viewport: Size) -> BoxedWidget {
     let _ = st.rev.get();
     let _ = st.theme_mode.get();
-    let view = st.view.get();
     let t = st.tokens();
 
     let w = viewport.width;
     let pad = if w < 760.0 { 14.0 } else { 18.0 };
     let body_h = (viewport.height - TOP_BAR_H - STATUS_BAR_H - 2.0).max(200.0);
-    let body = match view {
-        View::Main => main_body(st, &t, w, body_h, pad),
-        View::Guide => {
-            let guide_w = (w - SCROLL_W - pad * 2.0).clamp(220.0, GUIDE_MAX_W);
-            let content = Flex::column()
-                .width(guide_w + pad * 2.0)
-                .min_width(0.0)
-                .padding(pad)
-                .child(page_guide::build(st, &t, guide_w));
-            scroll(&st.page_scroll, &t, w, body_h, Box::new(content))
-        }
-    };
-
-    Box::new(
-        Flex::column()
-            .size(viewport.width, viewport.height)
-            .background(t.paper)
-            .child(build_top_bar(st, &t, view, w, pad))
-            .child(widgets::hrule(&t))
-            .child(body)
-            .child(widgets::hrule(&t))
-            .child(build_status_bar(st, &t, w, pad)),
-    )
+    let mut root = Flex::column()
+        .size(viewport.width, viewport.height)
+        .background(t.paper)
+        .child(build_top_bar(st, &t, w, pad))
+        .child(widgets::hrule(&t))
+        .child(main_body(st, &t, w, body_h, pad))
+        .child(widgets::hrule(&t))
+        .child(build_status_bar(st, &t, w, pad));
+    for layer in tour::layers(st, &t, viewport) {
+        root = root.child(layer);
+    }
+    Box::new(root)
 }
 
 fn scroll(ctrl: &ScrollController, t: &UpliftoTokens, w: f32, h: f32, content: BoxedWidget) -> BoxedWidget {
@@ -1682,28 +1657,15 @@ fn main_body(st: &Rc<UiState>, t: &UpliftoTokens, w: f32, h: f32, pad: f32) -> B
     )
 }
 
-fn build_top_bar(st: &Rc<UiState>, t: &UpliftoTokens, view: View, w: f32, pad: f32) -> BoxedWidget {
-    let mut left = Flex::row()
+fn build_top_bar(st: &Rc<UiState>, t: &UpliftoTokens, w: f32, pad: f32) -> BoxedWidget {
+    let left = Flex::row()
         .grow(1.0)
         .basis(0.0)
         .min_width(0.0)
         .gap(10.0)
-        .align(Align::Center);
-    left = if view == View::Main {
-        left.child(widgets::seal_mark(30.0, t))
-    } else {
-        let st_back = st.clone();
-        left.child(widgets::bar_button("←", "Volver", move || st_back.go(View::Main), t))
-    };
-    left = left.child(Box::new(
-        RawText::new(
-            if view == View::Main { "Mic Relay" } else { "Conectá tu teléfono" },
-            t.ink,
-            18.0,
-        )
-        .bold(true)
-        .flex_shrink(0.0),
-    ));
+        .align(Align::Center)
+        .child(widgets::seal_mark(30.0, t))
+        .child(Box::new(RawText::new("Mic Relay", t.ink, 18.0).bold(true).flex_shrink(0.0)));
     let mut bar = Flex::row()
         .width(w)
         .min_width(0.0)
@@ -1728,7 +1690,7 @@ fn update_button(st: &Rc<UiState>, t: &UpliftoTokens) -> Option<BoxedWidget> {
         "↓",
         &format!("Versión {version} disponible"),
         move || {
-            st.go(View::Main);
+            st.page_scroll.set(0.0);
             st.open_row.set(Some(Row::System));
         },
         t,

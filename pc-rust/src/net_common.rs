@@ -300,8 +300,31 @@ pub fn hidden_command(program: &str) -> Command {
     cmd
 }
 
-pub fn adb_program() -> String {
+/// Dónde queda el adb que baja la app cuando la PC no tiene uno.
+pub fn own_adb_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| std::path::Path::new(&d).join("MicRelay").join("adb"))
+}
+
+/// adb deja un servidor corriendo que hereda la carpeta de trabajo: con la del programa, no se la podría mover ni borrar.
+pub fn adb_command() -> Command {
+    static FOUND: Mutex<Option<String>> = Mutex::new(None);
+    let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+    let program = found.clone().unwrap_or_else(|| {
+        let program = adb_program();
+        // Sin ninguno instalado se vuelve a buscar: puede aparecer en cualquier momento
+        if program != "adb" {
+            *found = Some(program.clone());
+        }
+        program
+    });
+    let mut cmd = hidden_command(&program);
+    cmd.current_dir(std::env::temp_dir());
+    cmd
+}
+
+fn adb_program() -> String {
     if hidden_command("adb")
+        .current_dir(std::env::temp_dir())
         .arg("version")
         .output()
         .map(|o| o.status.success())
@@ -316,6 +339,9 @@ pub fn adb_program() -> String {
     if let Ok(sdk) = std::env::var("ANDROID_HOME").or_else(|_| std::env::var("ANDROID_SDK_ROOT")) {
         candidates.push(format!("{sdk}\\platform-tools\\adb.exe"));
     }
+    if let Some(own) = own_adb_dir() {
+        candidates.push(own.join("platform-tools").join("adb.exe").to_string_lossy().into_owned());
+    }
     for c in candidates {
         if std::path::Path::new(&c).exists() {
             return c;
@@ -326,10 +352,9 @@ pub fn adb_program() -> String {
 
 /// Abre los cuatro puertos por el cable del equipo `serial`. Lanza procesos: no llamar en el hilo de la UI.
 pub fn setup_adb_usb(serial: &str, ports: [u16; 4]) -> Result<(), String> {
-    let adb = adb_program();
     for port in ports {
         let spec = format!("tcp:{port}");
-        let res = hidden_command(&adb)
+        let res = adb_command()
             .args(["-s", serial, "reverse", &spec, &spec])
             .output()
             .map_err(|e| format!("adb reverse falló: {e}"))?;
@@ -357,9 +382,8 @@ pub fn clear_adb_usb() {
     if tunnels.is_empty() {
         return;
     }
-    let adb = adb_program();
     for (serial, port) in tunnels {
-        let _ = hidden_command(&adb).args(remove_args(&serial, port)).output();
+        let _ = adb_command().args(remove_args(&serial, port)).output();
     }
 }
 

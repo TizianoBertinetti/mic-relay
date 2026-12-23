@@ -9,7 +9,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use serde_json::{json, Value};
 
-use crate::net_common::{adb_program, hidden_command};
+use crate::net_common::adb_command;
 use crate::updater;
 
 /// Tamaño de cada pedazo: en base64 entra en una línea del protocolo de control.
@@ -38,6 +38,11 @@ pub fn local_apk() -> PathBuf {
 /// Tamaño en bytes de la copia guardada, si hay.
 pub fn saved_size() -> Option<u64> {
     fs::metadata(local_apk()).ok().filter(|m| m.is_file()).map(|m| m.len())
+}
+
+/// Borra la copia guardada: ya está en el celular. Vuelve con cada versión nueva, o se baja si hace falta.
+pub fn drop_saved() {
+    let _ = fs::remove_file(local_apk());
 }
 
 impl PhoneApk {
@@ -90,6 +95,13 @@ pub struct AdbDevice {
     pub authorized: bool,
 }
 
+impl AdbDevice {
+    /// Por depuración inalámbrica el «número de serie» es una dirección o un nombre de la red.
+    pub fn is_wireless(&self) -> bool {
+        self.serial.contains(':') || self.serial.contains("._adb-tls-connect")
+    }
+}
+
 /// Lee la salida de `adb devices -l`.
 fn parse_devices(text: &str) -> Vec<AdbDevice> {
     text.lines()
@@ -110,7 +122,7 @@ fn parse_devices(text: &str) -> Vec<AdbDevice> {
 
 /// Equipos conectados por USB (o por depuración inalámbrica). Lanza un proceso: no llamar en el hilo de la UI.
 pub fn adb_devices() -> Result<Vec<AdbDevice>, String> {
-    let out = hidden_command(&adb_program())
+    let out = adb_command()
         .args(["devices", "-l"])
         .output()
         .map_err(|_| "No encontré adb: instalá Android Platform Tools.".to_string())?;
@@ -124,12 +136,69 @@ pub fn adb_devices() -> Result<Vec<AdbDevice>, String> {
     Ok(list.into_iter().filter(|d| d.authorized).collect())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdbScan {
+    /// Esta PC no tiene adb.
+    NoAdb,
+    Devices(Vec<AdbDevice>),
+}
+
+/// El vínculo por QR de la depuración inalámbrica: el celular lee el nombre y la clave, se anuncia en la red con ese
+/// nombre y la PC lo busca ahí. Sirve una sola vez.
+#[derive(Debug, Clone)]
+pub struct PairCode {
+    name: String,
+    password: String,
+}
+
+impl PairCode {
+    pub fn new() -> Self {
+        let mut bytes = [0u8; 12];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        Self { name: format!("micrelay-{}", &hex[..8]), password: hex[8..].to_string() }
+    }
+
+    pub fn qr(&self) -> String {
+        format!("WIFI:T:ADB;S:{};P:{};;", self.name, self.password)
+    }
+
+    /// La dirección donde espera el celular que leyó este QR, según `adb mdns services`.
+    fn address(&self, services: &str) -> Option<String> {
+        services.lines().find_map(|line| {
+            let mut words = line.split_whitespace();
+            let (name, kind, addr) = (words.next()?, words.next()?, words.next()?);
+            (name == self.name && kind.starts_with("_adb-tls-pairing.")).then(|| addr.to_string())
+        })
+    }
+}
+
+/// Mira qué equipos hay y, si alguno leyó el QR de `pair`, lo vincula. Lanza procesos: no llamar en el hilo de la UI.
+pub fn scan(pair: Option<&PairCode>) -> AdbScan {
+    let run = |args: &[&str]| adb_command().args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    if let Some(pair) = pair {
+        let services = run(&["mdns", "services"]).unwrap_or_default();
+        if let Some(addr) = pair.address(&services) {
+            // Vinculado, adb se conecta solo: aparece en la lista en la vuelta siguiente
+            let _ = run(&["pair", &addr, &pair.password]);
+        }
+    }
+    match run(&["devices", "-l"]) {
+        Ok(text) => AdbScan::Devices(parse_devices(&text)),
+        Err(_) => AdbScan::NoAdb,
+    }
+}
+
+/// Baja adb de Google a la carpeta de datos de la app.
+pub fn download_adb() -> Result<(), String> {
+    updater::download_adb(&crate::net_common::own_adb_dir().ok_or("no encontré la carpeta de datos de Windows.")?)
+}
+
 /// Instala o actualiza conservando los datos, y abre la app. Tarda: no llamar en el hilo de la UI.
 pub fn adb_install(serial: &str, apk: &PhoneApk) -> Result<(), String> {
     let path = std::env::temp_dir().join(format!("mic-relay-{}.apk", std::process::id()));
     fs::write(&path, &apk.bytes).map_err(|e| format!("No se pudo preparar el APK: {e}"))?;
-    let adb = adb_program();
-    let res = hidden_command(&adb)
+    let res = adb_command()
         .args(["-s", serial, "install", "-r"])
         .arg(&path)
         .output();
@@ -143,7 +212,7 @@ pub fn adb_install(serial: &str, apk: &PhoneApk) -> Result<(), String> {
     if !out.status.success() || !text.contains("Success") {
         return Err(install_error(&text));
     }
-    let _ = hidden_command(&adb)
+    let _ = adb_command()
         .args(["-s", serial, "shell", "am", "start", "-n"])
         .arg(format!("{PACKAGE}/.MainActivity"))
         .output();
@@ -213,5 +282,26 @@ mod tests {
         let msg = install_error("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match]");
         assert!(msg.contains("otra clave"));
         assert!(install_error("algo\nraro\n").contains("raro"));
+    }
+
+    #[test]
+    fn encuentra_al_celular_que_leyo_el_qr() {
+        let pair = PairCode::new();
+        assert_eq!(pair.qr(), format!("WIFI:T:ADB;S:{};P:{};;", pair.name, pair.password));
+        let list = format!(
+            "List of discovered mdns services\nadb-X\t_adb-tls-connect._tcp\t10.0.0.2:1\notro\t_adb-tls-pairing._tcp\t10.0.0.3:2\n{}\t_adb-tls-pairing._tcp\t10.0.0.4:3\n",
+            pair.name
+        );
+        assert_eq!(pair.address(&list).as_deref(), Some("10.0.0.4:3"));
+        assert_eq!(pair.address("List of discovered mdns services\n"), None);
+        assert_ne!(PairCode::new().password, pair.password);
+    }
+
+    #[test]
+    fn distingue_el_cable_de_la_red() {
+        let list = parse_devices(
+            "List of devices attached\nR58 device model:SM_G996B\nadb-Z-u._adb-tls-connect._tcp device model:moto_g72\n10.0.0.2:5555 device\n",
+        );
+        assert_eq!(list.iter().map(AdbDevice::is_wireless).collect::<Vec<_>>(), [false, true, true]);
     }
 }

@@ -14,7 +14,7 @@ use crate::ui::device::Device;
 use crate::ui::theme::UpliftoTokens;
 use crate::ui::{
     page_camera, page_log, page_mic, page_phone, page_pro, page_settings, page_speaker, page_voice, phone,
-    phone_update,     widgets, Stage, UiState,
+    phone_update, tour, widgets, Stage, UiState,
 };
 use crate::video;
 
@@ -205,7 +205,8 @@ pub fn rows(st: &Rc<UiState>, t: &UpliftoTokens, pad: f32) -> BoxedWidget {
     let mut children = Vec::new();
     for row in Row::ALL {
         let is_open = open == Some(row);
-        children.push(row_head(st, t, row, is_open, pad));
+        let head = row_head(st, t, row, is_open, pad);
+        children.push(if row == Row::Phone { tour::mark(st, tour::Target::PhoneRow, head) } else { head });
         if is_open {
             children.push(row_body(st, t, row, pad));
         }
@@ -268,7 +269,11 @@ fn row_head(st: &Rc<UiState>, t: &UpliftoTokens, row: Row, is_open: bool, pad: f
         .child(Box::new(open_btn));
     if let Some(dev) = row.device() {
         head = head.child(Box::new(
-            Flex::row().shrink(0.0).padding_xy(pad, 0.0).child(power_button(st, dev)),
+            Flex::row().shrink(0.0).padding_xy(pad, 0.0).child(match dev {
+                Device::Camera => tour::mark(st, tour::Target::CameraPower, power_button(st, dev)),
+                Device::Mic => tour::mark(st, tour::Target::MicPower, power_button(st, dev)),
+                Device::Speaker => power_button(st, dev),
+            }),
         ));
     }
     Box::new(head)

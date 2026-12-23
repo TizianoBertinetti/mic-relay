@@ -65,18 +65,22 @@ Video: Mic Relay usa los códecs de Windows. H.264 viene incluido (en las edicio
 
 ### En el celular
 
-1. Lo más simple: en la guía que aparece al abrir la app de PC, tocá «QR de descarga» y escanealo con la cámara del celular. Bajá el `.apk`.
-2. Al abrirlo, Android pide permitir «instalar apps desconocidas» para el navegador (es porque la app no viene de Play Store). Permitilo, instalá y, si querés, volvé a desactivarlo. Play Protect puede mostrar un aviso.
-3. Por cable, como alternativa: con la depuración USB activada y `adb` en la PC, «Instalar por USB» (guía o fila Teléfono).
+La visita guiada que aparece al abrir la app de PC pregunta si ya tenés la app y, si no, ofrece tres formas:
+
+1. **Con el cable USB:** te dice cómo activar la depuración USB, detecta el celular y la instala.
+2. **Sin cable (Android 11 o más nuevo):** con la «Depuración inalámbrica» del celular, escaneando un QR.
+3. **Bajarla desde el celular:** escaneá el QR con la cámara y bajá el `.apk`. Al abrirlo, Android pide permitir «instalar apps desconocidas» para el navegador (es porque la app no viene de Play Store). Permitilo, instalá y, si querés, volvé a desactivarlo. Play Protect puede mostrar un aviso.
+
+Las dos primeras usan `adb`; si la PC no lo tiene, la visita ofrece bajarlo de Google. Una vez instalada, la copia que trae el programa se borra sola.
 
 Para desinstalar: borrá la carpeta del `.exe` y `%APPDATA%\MicRelay`, y desinstalá la app del celular. Antes, desactivá «Iniciar con Windows» si lo habías activado.
 
-**Actualizar.** En la PC, cuando hay una versión nueva, la fila Sistema ofrece «Actualizar y reiniciar»: baja el `.zip` de Releases, comprueba su SHA-256, reemplaza los archivos y se reabre. Nunca lo hace sola y la configuración se conserva. A mano: cerrala (también de la bandeja) y reemplazá los archivos por los del `.zip` nuevo. `MicRelay.apk` es la app del celular de esa misma versión; se puede borrar en Sistema › «Más ajustes» para ganar lugar, y si hace falta se vuelve a bajar. Si el celular tiene una anterior, la fila Teléfono lo avisa y ofrece «Actualizar» por la conexión de siempre (Android pide confirmar en el celular) o «Instalar por USB», que sirve también para un celular nuevo.
+**Actualizar.** En la PC, cuando hay una versión nueva, la fila Sistema ofrece «Actualizar y reiniciar»: baja el `.zip` de Releases, comprueba su SHA-256, reemplaza los archivos y se reabre. Nunca lo hace sola y la configuración se conserva. A mano: cerrala (también de la bandeja) y reemplazá los archivos por los del `.zip` nuevo. `MicRelay.apk` es la app del celular de esa misma versión; se borra sola cuando el celular ya la tiene (o a mano en Sistema › «Más ajustes»), y si hace falta se vuelve a bajar. Si el celular tiene una anterior, la fila Teléfono lo avisa y ofrece «Actualizar» por la conexión de siempre (Android pide confirmar en el celular) o «Instalar por USB», que sirve también para un celular nuevo.
 
 ## Primer uso
 
-1. Abrí la app de PC: empieza a escuchar sola y muestra una guía.
-2. Abrí Mic Relay en el celular, tocá «Escanear QR» y apuntá al QR de emparejamiento de la guía. Se hace una sola vez; después la PC aparece sola.
+1. Abrí la app de PC: empieza a escuchar sola y arranca una visita que te marca qué tocar en cada paso. Se repite desde la fila Teléfono, en «Ver la visita guiada».
+2. Abrí Mic Relay en el celular, tocá «Escanear QR» y apuntá al QR de la PC. Se hace una sola vez; después la PC aparece sola.
 3. Tocá «Iniciar micrófono» o «Iniciar cámara» y aceptá los permisos. Con el control desde la PC activado, también se puede iniciar desde la PC.
 4. En Discord, Meet o tu juego elegí `CABLE Output` como micrófono. Para la cámara, marcá «Mostrarla como webcam» en la fila Cámara y elegí `OBS Virtual Camera`.
 5. Para sesiones largas, en el celular: Ajustes › «Evitar cortes de batería en Android».

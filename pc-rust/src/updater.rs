@@ -69,6 +69,28 @@ pub fn download_apk(version: &str, dest: &Path) -> Result<(), String> {
     replace_files(&[(from, dest.to_path_buf())])
 }
 
+const PLATFORM_TOOLS: &str = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip";
+
+/// Baja las Platform-Tools de Google y deja `platform-tools\\adb.exe` dentro de `dir`.
+pub fn download_adb(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("no se pudo crear la carpeta: {e}"))?;
+    let zip = dir.join("platform-tools.zip");
+    let got = hidden_command(&system32("curl.exe"))
+        .args(["-q", "-fsSL", "--proto", "=https", "--connect-timeout", "15", "--max-time", "300", "-o"])
+        .arg(&zip)
+        .arg(PLATFORM_TOOLS)
+        .status()
+        .is_ok_and(|s| s.success());
+    let unpacked =
+        got && hidden_command(&system32("tar.exe")).arg("-xf").arg(&zip).arg("-C").arg(dir).status().is_ok_and(|s| s.success());
+    let _ = fs::remove_file(&zip);
+    if unpacked && dir.join("platform-tools").join("adb.exe").is_file() {
+        Ok(())
+    } else {
+        Err("no se pudo bajar adb (¿hay internet?).".to_string())
+    }
+}
+
 /// Baja la versión pedida y reemplaza el programa `exe` y lo que lo acompaña, todo o nada.
 pub fn install(version: &str, exe: &Path) -> Result<(), String> {
     let work = WorkDir::beside(exe)?;

@@ -89,7 +89,11 @@ pub fn on_hello(st: &UiState) {
         *st.phone_update.borrow(),
         Progress::Idle | Progress::Failed(_) | Progress::Done(_)
     );
-    if updating && status(st) == Status::Current {
+    if status(st) != Status::Current {
+        return;
+    }
+    phone_app::drop_saved();
+    if updating {
         st.add_log("ok", "App del celular actualizada");
         set(st, Progress::Done("La app del celular quedó actualizada.".to_string()));
     }
@@ -133,7 +137,8 @@ fn find_devices(st: &Rc<UiState>) {
     });
 }
 
-fn install_by_usb(st: &Rc<UiState>, dev: AdbDevice) {
+/// Con cable o por depuración inalámbrica. Una vez instalada, la copia guardada en la PC ya no hace falta.
+pub fn install_by_adb(st: &Rc<UiState>, dev: AdbDevice) {
     let Some(app) = st.app.borrow().clone() else { return };
     set(
         st,
@@ -145,6 +150,7 @@ fn install_by_usb(st: &Rc<UiState>, dev: AdbDevice) {
         move |res| match res {
             Ok(model) => {
                 let msg = format!("Mic Relay {VERSION} instalado en {model}.");
+                phone_app::drop_saved();
                 st_c.add_log("ok", &msg);
                 set(&st_c, Progress::Done(msg));
             }
@@ -212,7 +218,7 @@ pub fn section(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
             buttons = buttons.child(button(
                 ButtonVariant::Secondary,
                 format!("Instalar en {}", dev.model),
-                Box::new(move || install_by_usb(&st_c, dev_c.clone())),
+                Box::new(move || install_by_adb(&st_c, dev_c.clone())),
             ));
         }
         let st_c = st.clone();
