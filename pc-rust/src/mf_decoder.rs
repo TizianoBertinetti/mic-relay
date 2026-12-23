@@ -1,7 +1,9 @@
 //! Decodificador de video H.264 / H.265 (HEVC) vía Windows Media Foundation.
 //!
 //! Usa el MFT nativo de Windows (`CLSID_CMSH264DecoderMFT` para H.264 y `MFTEnumEx` para HEVC)
-//! con salida NV12 convertida directamente a `YuvFrame` (I420). Es el único decodificador
+//! con salida NV12 convertida directamente a `YuvFrame` (I420). Con cualquier placa (AMD, Intel o
+//! NVIDIA) le pasa un dispositivo Direct3D 11 y el MFT decodifica en la GPU; si la placa no puede o
+//! falla en el camino, sigue el mismo MFT por procesador. Es el único decodificador
 //! de H.264 / H.265 de la app: no se distribuye ningún códec propio (patentes). Si Windows no lo
 //! tiene (ediciones N sin Media Feature Pack), la cámara solo funciona en JPEG.
 //! `mfplat.dll` se enlaza con carga diferida (`build.rs`): no llamar a nada suyo antes de `new`.
@@ -10,17 +12,25 @@
 mod imp {
     use std::ptr;
 
-    use windows::core::GUID;
+    use windows::core::{Interface, GUID};
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+        D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
     use windows::Win32::Media::MediaFoundation::{
-        IMFActivate, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform,
-        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFStartup, MFTEnumEx,
+        IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform,
+        MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFStartup, MFTEnumEx,
         MFMediaType_Video, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-        MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SORTANDFILTER,
         MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO,
         MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
         MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
-        MF_MT_SUBTYPE, MF_VERSION, MFSTARTUP_LITE,
+        MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_VERSION, MFSTARTUP_LITE,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER,
@@ -48,7 +58,129 @@ mod imp {
         Hevc,
     }
 
+    /// Paquetes seguidos sin ningún cuadro antes de dar por perdida la decodificación por GPU.
+    const GPU_PATIENCE: u32 = 30;
+
+    /// Dispositivo Direct3D 11 de la placa principal, sea de la marca que sea.
+    struct Gpu {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        manager: IMFDXGIDeviceManager,
+        /// Textura legible por el procesador, con el tamaño de la última.
+        staging: Option<(ID3D11Texture2D, u32, u32)>,
+    }
+
+    impl Gpu {
+        unsafe fn new() -> windows::core::Result<Self> {
+            let (mut device, mut context) = (None, None);
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+            let missing = || windows::core::Error::from(windows::Win32::Foundation::E_POINTER);
+            let device: ID3D11Device = device.ok_or_else(missing)?;
+            let context: ID3D11DeviceContext = context.ok_or_else(missing)?;
+            // El MFT usa el mismo dispositivo desde sus propios hilos
+            let _ = context.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+            let (mut token, mut manager) = (0u32, None);
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let manager: IMFDXGIDeviceManager = manager.ok_or_else(missing)?;
+            manager.ResetDevice(&device, token)?;
+            Ok(Self { device, context, manager, staging: None })
+        }
+
+        /// Trae el cuadro de la placa a memoria.
+        unsafe fn read(&mut self, buf: &IMFDXGIBuffer, visible: (usize, usize), out: &mut YuvFrame) -> Result<(), String> {
+            let fail = |e: windows::core::Error| format!("leer de la GPU: {e}");
+            let mut raw = ptr::null_mut();
+            buf.GetResource(&ID3D11Texture2D::IID, &mut raw).map_err(fail)?;
+            let texture = ID3D11Texture2D::from_raw(raw);
+            let index = buf.GetSubresourceIndex().map_err(fail)?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            if desc.Format != DXGI_FORMAT_NV12 {
+                return Err("la GPU no entregó NV12".to_string());
+            }
+            let (w, h) = (desc.Width, desc.Height);
+            if self.staging.as_ref().map(|s| (s.1, s.2)) != Some((w, h)) {
+                let staging_desc = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut created = None;
+                self.device.CreateTexture2D(&staging_desc, None, Some(&mut created)).map_err(fail)?;
+                self.staging = created.map(|t| (t, w, h));
+            }
+            let Some((staging, _, _)) = self.staging.as_ref() else {
+                return Err("leer de la GPU: sin textura".to_string());
+            };
+            self.context.CopySubresourceRegion(staging, 0, 0, 0, 0, &texture, index, None);
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).map_err(fail)?;
+            let (stride, rows) = (map.RowPitch as usize, h as usize);
+            // SAFETY: una textura NV12 mapeada tiene `rows` filas de Y y la mitad de UV, de `RowPitch` bytes
+            let data = std::slice::from_raw_parts(map.pData as *const u8, stride * (rows + rows / 2));
+            let res = nv12_to_yuv(data, stride, rows, visible, out);
+            self.context.Unmap(staging, 0);
+            res
+        }
+    }
+
+    /// Copia el área visible de un NV12 de `rows` filas de Y a planos sueltos.
+    pub(super) fn nv12_to_yuv(
+        data: &[u8],
+        stride: usize,
+        rows: usize,
+        (w, h): (usize, usize),
+        out: &mut YuvFrame,
+    ) -> Result<(), String> {
+        if w < 2 || h < 2 || w > stride || h > rows || data.len() < stride * (rows + rows / 2) {
+            return Err(format!("cuadro NV12 incompleto ({w}x{h}, {} bytes)", data.len()));
+        }
+        let (uv_w, uv_h) = (w / 2, h / 2);
+        out.width = w;
+        out.height = h;
+        out.y_stride = w;
+        out.uv_stride = uv_w;
+        out.y.resize(w * h, 0);
+        out.u.resize(uv_w * uv_h, 128);
+        out.v.resize(uv_w * uv_h, 128);
+        for (dst, src) in out.y.chunks_exact_mut(w).zip(data.chunks_exact(stride)) {
+            dst.copy_from_slice(&src[..w]);
+        }
+        // El plano UV empieza después del alto decodificado, no del visible
+        let uv = data[stride * rows..].chunks_exact(stride);
+        for ((us, vs), src) in out.u.chunks_exact_mut(uv_w).zip(out.v.chunks_exact_mut(uv_w)).zip(uv) {
+            for ((u, v), px) in us.iter_mut().zip(vs).zip(src.chunks_exact(2)) {
+                *u = px[0];
+                *v = px[1];
+            }
+        }
+        Ok(())
+    }
+
     pub struct MfVideoDecoder {
+        codec: MfCodec,
+        gpu: Option<Gpu>,
+        /// Paquetes que entraron desde el último cuadro.
+        waiting: u32,
+        #[cfg(test)]
+        pub(super) break_gpu: bool,
         mft: IMFTransform,
         width: usize,
         height: usize,
@@ -58,10 +190,21 @@ mod imp {
         pts_100ns: i64,
         out_buf_size: u32,
         provides_samples: bool,
+        /// Muestra de salida propia: se reutiliza entre cuadros.
+        out_sample: Option<IMFSample>,
     }
 
     impl MfVideoDecoder {
+        /// Decodifica en la GPU si se puede; si no, por procesador.
         pub fn new(codec: MfCodec) -> Result<Self, String> {
+            Self::open(codec, true).or_else(|_| Self::open(codec, false))
+        }
+
+        pub fn on_gpu(&self) -> bool {
+            self.gpu.is_some()
+        }
+
+        pub(super) fn open(codec: MfCodec, use_gpu: bool) -> Result<Self, String> {
             load_mfplat()?;
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -83,6 +226,23 @@ mod imp {
                     let _ = attrs.SetUINT32(&MF_LOW_LATENCY_GUID, 1);
                 }
 
+                // La placa se ofrece antes de negociar los formatos
+                let gpu = if use_gpu {
+                    let aware = mft
+                        .GetAttributes()
+                        .and_then(|a| a.GetUINT32(&MF_SA_D3D11_AWARE))
+                        .unwrap_or(0);
+                    if aware == 0 {
+                        return Err("el decodificador no usa Direct3D 11".to_string());
+                    }
+                    let gpu = Gpu::new().map_err(|e| format!("Direct3D 11: {e}"))?;
+                    mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, gpu.manager.as_raw() as usize)
+                        .map_err(|e| format!("SET_D3D_MANAGER: {e}"))?;
+                    Some(gpu)
+                } else {
+                    None
+                };
+
                 // Tipo de entrada
                 let in_type: IMFMediaType = MFCreateMediaType()
                     .map_err(|e| format!("MFCreateMediaType in: {e}"))?;
@@ -100,6 +260,11 @@ mod imp {
                     .map_err(|e| format!("SetInputType: {e}"))?;
 
                 let mut dec = Self {
+                    codec,
+                    gpu,
+                    waiting: 0,
+                    #[cfg(test)]
+                    break_gpu: false,
                     mft,
                     width: 0,
                     height: 0,
@@ -108,6 +273,7 @@ mod imp {
                     pts_100ns: 0,
                     out_buf_size: 0,
                     provides_samples: false,
+                    out_sample: None,
                 };
                 dec.configure_nv12_output()?;
 
@@ -126,7 +292,9 @@ mod imp {
             let mut count: u32 = 0;
             MFTEnumEx(
                 MFT_CATEGORY_VIDEO_DECODER,
-                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                // Sin MFT_ENUM_FLAG_HARDWARE: esos son asincrónicos y piden otro manejo. El de Microsoft
+                // es sincrónico y usa la placa igual.
+                MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
                 Some(&input_info),
                 None,
                 &mut activates_ptr,
@@ -200,10 +368,23 @@ mod imp {
             self.out_buf_size = info.cbSize;
             // MFT_OUTPUT_STREAM_PROVIDES_SAMPLES = 0x100, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES = 0x200
             self.provides_samples = (info.dwFlags & 0x300) != 0;
+            self.out_sample = None;
             Ok(())
         }
 
+        /// `true` si `out` tiene un cuadro nuevo. Si la GPU falla o no entrega nada, pasa a decodificar
+        /// por procesador (ver `on_gpu`) y la imagen vuelve con el próximo cuadro clave.
         pub fn decode(&mut self, nal: &[u8], out: &mut YuvFrame) -> Result<bool, String> {
+            let res = self.decode_once(nal, out);
+            self.waiting = if matches!(res, Ok(true)) { 0 } else { self.waiting + 1 };
+            if self.gpu.is_none() || (res.is_ok() && self.waiting < GPU_PATIENCE) {
+                return res;
+            }
+            *self = Self::open(self.codec, false)?;
+            self.decode_once(nal, out)
+        }
+
+        fn decode_once(&mut self, nal: &[u8], out: &mut YuvFrame) -> Result<bool, String> {
             unsafe {
                 let sample: IMFSample = MFCreateSample()
                     .map_err(|e| format!("MFCreateSample: {e}"))?;
@@ -223,68 +404,75 @@ mod imp {
                 let _ = sample.SetSampleDuration(333_333);
                 self.pts_100ns = self.pts_100ns.wrapping_add(333_333);
 
+                let mut got_frame = false;
                 if let Err(e) = self.mft.ProcessInput(0, &sample, 0) {
                     // Si el MFT no acepta más entrada, drenar primero e intentar de nuevo
-                    let _ = self.drain_one(out);
+                    got_frame = self.drain_one(out)?;
                     self.mft
                         .ProcessInput(0, &sample, 0)
                         .map_err(|_| format!("ProcessInput: {e}"))?;
                 }
-
-                let mut got_frame = false;
                 for _ in 0..4 {
-                    match self.drain_one(out)? {
-                        true => got_frame = true,
-                        false => break,
+                    if !self.drain_one(out)? {
+                        break;
                     }
+                    got_frame = true;
                 }
                 Ok(got_frame)
             }
         }
 
+        /// `false` si hace falta más entrada. Un cambio de formato no trae imagen: se vuelve a pedir.
         unsafe fn drain_one(&mut self, out: &mut YuvFrame) -> Result<bool, String> {
-            let mut out_sample: Option<IMFSample> = if self.provides_samples {
-                None
-            } else {
-                let s = MFCreateSample().map_err(|e| format!("MFCreateSample out: {e}"))?;
-                let min_sz = self.out_buf_size.max((self.width * self.height * 3 / 2) as u32).max(65536);
-                let b = MFCreateMemoryBuffer(min_sz)
-                    .map_err(|e| format!("MFCreateMemoryBuffer out: {e}"))?;
-                s.AddBuffer(&b).map_err(|e| format!("AddBuffer out: {e}"))?;
-                Some(s)
-            };
+            for _ in 0..4 {
+                let own = if self.provides_samples { None } else { Some(self.output_sample()?) };
+                let mut out_data = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: std::mem::ManuallyDrop::new(own),
+                    dwStatus: 0,
+                    pEvents: std::mem::ManuallyDrop::new(None),
+                }];
+                let mut status = 0u32;
+                let res = self.mft.ProcessOutput(0, &mut out_data, &mut status);
 
-            let mut out_data = [MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: std::mem::ManuallyDrop::new(out_sample.take()),
-                dwStatus: 0,
-                pEvents: std::mem::ManuallyDrop::new(None),
-            }];
-            let mut status = 0u32;
-            let res = self.mft.ProcessOutput(0, &mut out_data, &mut status);
+                // Recuperar ownership del sample y eventos para evitar leaks
+                let returned_sample = std::mem::ManuallyDrop::into_inner(ptr::read(&out_data[0].pSample));
+                let _returned_events = std::mem::ManuallyDrop::into_inner(ptr::read(&out_data[0].pEvents));
 
-            // Recuperar ownership del sample y eventos para evitar leaks
-            let returned_sample = std::mem::ManuallyDrop::into_inner(ptr::read(&out_data[0].pSample));
-            let _returned_events = std::mem::ManuallyDrop::into_inner(ptr::read(&out_data[0].pEvents));
-
-            match res {
-                Ok(()) => {
-                    if let Some(sample) = returned_sample {
-                        self.copy_nv12_to_yuv(&sample, out)?;
+                match res {
+                    Ok(()) => {
+                        let Some(sample) = returned_sample else { return Ok(false) };
+                        self.copy_frame(&sample, out)?;
                         return Ok(true);
                     }
-                    Ok(false)
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => self.configure_nv12_output()?,
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(false),
+                    Err(e) => return Err(format!("ProcessOutput: {e}")),
                 }
-                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    self.configure_nv12_output()?;
-                    Ok(true)
-                }
-                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(false),
-                Err(e) => Err(format!("ProcessOutput: {e}")),
             }
+            Ok(false)
         }
 
-        unsafe fn copy_nv12_to_yuv(&self, sample: &IMFSample, out: &mut YuvFrame) -> Result<(), String> {
+        unsafe fn output_sample(&mut self) -> Result<IMFSample, String> {
+            let s = MFCreateSample().map_err(|e| format!("MFCreateSample out: {e}"))?;
+            let min_sz = self.out_buf_size.max((self.width * self.height * 3 / 2) as u32).max(65536);
+            let b = MFCreateMemoryBuffer(min_sz).map_err(|e| format!("MFCreateMemoryBuffer out: {e}"))?;
+            s.AddBuffer(&b).map_err(|e| format!("AddBuffer out: {e}"))?;
+            self.out_sample = Some(s.clone());
+            Ok(s)
+        }
+
+        unsafe fn copy_frame(&mut self, sample: &IMFSample, out: &mut YuvFrame) -> Result<(), String> {
+            if let Some(gpu) = self.gpu.as_mut() {
+                #[cfg(test)]
+                if self.break_gpu {
+                    return Err("falla simulada de la GPU".to_string());
+                }
+                // Con la placa puesta el MFT igual puede entregar memoria común (perfil no soportado)
+                if let Ok(buf) = sample.GetBufferByIndex(0).and_then(|b| b.cast::<IMFDXGIBuffer>()) {
+                    return gpu.read(&buf, self.visible, out);
+                }
+            }
             let buf = sample
                 .ConvertToContiguousBuffer()
                 .map_err(|e| format!("ConvertToContiguousBuffer: {e}"))?;
@@ -293,42 +481,9 @@ mod imp {
             buf.Lock(&mut src_ptr, None, Some(&mut cur_len))
                 .map_err(|e| format!("Lock out: {e}"))?;
             let data = std::slice::from_raw_parts(src_ptr, cur_len as usize);
-
-            let (w, h) = self.visible;
-            let stride = self.stride.max(self.width);
-            let uv_w = w / 2;
-            let uv_h = h / 2;
-
-            // El plano UV empieza después del alto decodificado, no del visible
-            if w > 0 && h > 0 && data.len() >= stride * (self.height + self.height / 2) {
-                out.width = w;
-                out.height = h;
-                out.y_stride = w;
-                out.uv_stride = uv_w;
-                out.y.resize(w * h, 0);
-                out.u.resize(uv_w * uv_h, 128);
-                out.v.resize(uv_w * uv_h, 128);
-
-                for row in 0..h {
-                    let s_off = row * stride;
-                    let d_off = row * w;
-                    out.y[d_off..d_off + w].copy_from_slice(&data[s_off..s_off + w]);
-                }
-
-                let uv_base = stride * self.height;
-                for row in 0..uv_h {
-                    let s_row = &data[uv_base + row * stride..uv_base + row * stride + uv_w * 2];
-                    let u_dst = &mut out.u[row * uv_w..row * uv_w + uv_w];
-                    let v_dst = &mut out.v[row * uv_w..row * uv_w + uv_w];
-                    for i in 0..uv_w {
-                        u_dst[i] = s_row[i * 2];
-                        v_dst[i] = s_row[i * 2 + 1];
-                    }
-                }
-            }
-
+            let res = nv12_to_yuv(data, self.stride.max(self.width), self.height, self.visible, out);
             let _ = buf.Unlock();
-            Ok(())
+            res
         }
     }
 
@@ -362,6 +517,9 @@ impl MfVideoDecoder {
     pub fn decode(&mut self, _nal: &[u8], _out: &mut crate::video::YuvFrame) -> Result<bool, String> {
         Ok(false)
     }
+    pub fn on_gpu(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -371,10 +529,16 @@ mod tests {
 
     /// Separa un flujo Annex B en cuadros por el delimitador de acceso (NAL 9).
     fn access_units(stream: &[u8]) -> Vec<&[u8]> {
+        access_units_of(stream, false)
+    }
+
+    fn access_units_of(stream: &[u8], hevc: bool) -> Vec<&[u8]> {
+        // Delimitador: tipo 9 en H.264, 35 en H.265
+        let is_aud = |b: u8| if hevc { b >> 1 & 0x3F == 35 } else { b & 0x1F == 9 };
         let mut starts: Vec<usize> = stream
             .windows(5)
             .enumerate()
-            .filter(|(_, w)| w[..4] == [0, 0, 0, 1] && w[4] & 0x1F == 9)
+            .filter(|(_, w)| w[..4] == [0, 0, 0, 1] && is_aud(w[4]))
             .map(|(i, _)| i)
             .collect();
         starts.push(stream.len());
@@ -400,5 +564,115 @@ mod tests {
         let uv_mid = 45 * frame.uv_stride + 80;
         assert!((70..=95).contains(&frame.y[mid]), "Y={}", frame.y[mid]);
         assert!(frame.u[uv_mid] < 110 && frame.v[uv_mid] > 220, "U={} V={}", frame.u[uv_mid], frame.v[uv_mid]);
+    }
+
+    /// Tiempo de CPU del proceso, en milisegundos.
+    fn cpu_ms() -> f64 {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+        let [a, b, k, u] = &mut t;
+        unsafe { GetProcessTimes(GetCurrentProcess(), a, b, k, u) };
+        let ms = |f: &FILETIME| (u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime)) as f64 / 1e4;
+        ms(k) + ms(u)
+    }
+
+    /// Medición a mano, a 30 cuadros por segundo reales:
+    /// `MR_BENCH=video.h264 cargo test --release -- --ignored mide_decodificacion --nocapture`
+    #[test]
+    #[ignore]
+    fn mide_decodificacion() {
+        use std::time::{Duration, Instant};
+        for path in std::env::var("MR_BENCH").expect("falta MR_BENCH").split(',') {
+            let stream = std::fs::read(path).unwrap();
+            let hevc = path.ends_with("hevc");
+            let units = access_units_of(&stream, hevc);
+            for mode in MODES {
+                let mut dec = open(if hevc { MfCodec::Hevc } else { MfCodec::H264 }, mode);
+                let mut out = YuvFrame::default();
+                let (mut ms, mut frames) = (Vec::new(), 0);
+                let (t0, c0) = (Instant::now(), cpu_ms());
+                for (i, unit) in units.iter().enumerate() {
+                    let due = Duration::from_micros(33_333) * i as u32;
+                    std::thread::sleep(due.saturating_sub(t0.elapsed()));
+                    let t = Instant::now();
+                    frames += usize::from(dec.decode(unit, &mut out).unwrap());
+                    ms.push(t.elapsed().as_secs_f64() * 1e3);
+                }
+                let (wall, cpu) = (t0.elapsed().as_secs_f64() * 1e3, cpu_ms() - c0);
+                ms.sort_by(f64::total_cmp);
+                eprintln!(
+                    "{path} {mode}: {}x{} {frames}/{} cuadros, mediana {:.2} ms, p95 {:.2} ms, CPU {:.2} ms/cuadro ({:.0} % de un núcleo)",
+                    out.width, out.height, units.len(), ms[ms.len() / 2], ms[ms.len() * 95 / 100],
+                    cpu / units.len() as f64, cpu / wall * 100.0
+                );
+            }
+        }
+    }
+    /// Un formato que cambia a mitad de camino no puede devolver el cuadro anterior como si fuera nuevo.
+    #[test]
+    fn un_cambio_de_formato_no_repite_el_cuadro_viejo() {
+        let stream = include_bytes!("../testdata/rojo_320x180.h264");
+        let mut dec = MfVideoDecoder::open(MfCodec::H264, false).unwrap();
+        // Marca: un cuadro reciclado de otra sesión, con otro tamaño
+        let mut out = YuvFrame { width: 9999, height: 9999, ..Default::default() };
+        for unit in access_units(stream) {
+            if dec.decode(unit, &mut out).unwrap() {
+                assert_eq!((out.width, out.height), (320, 180), "se dio por nuevo un cuadro reciclado");
+            }
+        }
+        assert_eq!(out.width, 320);
+    }
+
+    fn decode_all(dec: &mut MfVideoDecoder, stream: &[u8]) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+        let mut all = Vec::new();
+        for unit in access_units(stream) {
+            let mut f = YuvFrame::default();
+            if dec.decode(unit, &mut f).unwrap() {
+                all.push((f.y, f.u, f.v));
+            }
+        }
+        all
+    }
+
+    /// H.264 es exacto: la placa y el procesador tienen que dar los mismos píxeles.
+    #[test]
+    fn la_gpu_da_lo_mismo_que_el_procesador() {
+        let stream = include_bytes!("../testdata/rojo_320x180.h264");
+        let Ok(mut gpu) = MfVideoDecoder::open(MfCodec::H264, true) else {
+            eprintln!("sin decodificación por GPU en esta PC: prueba salteada");
+            return;
+        };
+        let got = decode_all(&mut gpu, stream);
+        let want = decode_all(&mut MfVideoDecoder::open(MfCodec::H264, false).unwrap(), stream);
+        assert!(!want.is_empty());
+        assert_eq!(got.len(), want.len());
+        assert!(got == want, "la imagen de la GPU no coincide");
+    }
+
+    #[test]
+    fn si_la_gpu_falla_sigue_por_procesador() {
+        let stream = include_bytes!("../testdata/rojo_320x180.h264");
+        let Ok(mut dec) = MfVideoDecoder::open(MfCodec::H264, true) else {
+            eprintln!("sin decodificación por GPU en esta PC: prueba salteada");
+            return;
+        };
+        assert!(dec.on_gpu());
+        dec.break_gpu = true;
+        let got = decode_all(&mut dec, stream);
+        assert!(!dec.on_gpu());
+        assert!(!got.is_empty(), "no volvió la imagen");
+    }
+
+    #[test]
+    fn nv12_incompleto_no_se_publica() {
+        let mut out = YuvFrame::default();
+        assert!(super::imp::nv12_to_yuv(&[0; 100], 16, 16, (16, 16), &mut out).is_err());
+        assert_eq!(out.width, 0);
+    }
+
+    const MODES: [&str; 2] = ["procesador", "gpu"];
+    fn open(codec: MfCodec, mode: &str) -> MfVideoDecoder {
+        MfVideoDecoder::open(codec, mode == "gpu").unwrap()
     }
 }
