@@ -24,6 +24,7 @@ Primera versión pública.
 - El `.exe` ya no necesita el redistribuible de Visual C++ y avisa si el procesador no tiene AVX2.
 - El video se decodifica solo con los códecs de Windows: se quitó OpenH264 y la opción «Decodificar con la GPU».
 - Los códecs de Windows usan la placa de video (AMD, Intel o NVIDIA) y, si falla, siguen por procesador.
+- H.265 funciona en la PC: antes la app no lograba abrir el decodificador de Windows y siempre terminaba en H.264.
 - Si la PC no puede abrir H.265, el celular pasa solo a H.264 en lugar de reintentar sin fin, y se avisa el motivo.
 - El túnel USB pregunta con qué equipo armarse si hay más de uno, y por USB «Opus por UDP» va por TCP.
 - Cámara virtual pareja: cada cuadro sale apenas llega. Antes, un reloj aparte podía perder y repetir cuadros aunque el

@@ -265,6 +265,13 @@ mod imp {
                 in_type
                     .SetGUID(&MF_MT_SUBTYPE, &subtype)
                     .map_err(|e| format!("SetGUID subtype: {e}"))?;
+                if codec == MfCodec::Hevc {
+                    // El de H.265 no ofrece salida sin un tamaño. Es provisorio, y a propósito uno que ninguna
+                    // cámara manda: el primer cuadro avisa el cambio y ahí se leen el tamaño y el color reales.
+                    in_type
+                        .SetUINT64(&MF_MT_FRAME_SIZE, 256 << 32 | 144)
+                        .map_err(|e| format!("SetUINT64 tamaño: {e}"))?;
+                }
                 mft.SetInputType(0, &in_type, 0)
                     .map_err(|e| format!("SetInputType: {e}"))?;
 
@@ -587,6 +594,33 @@ pub(crate) mod tests {
         let uv_mid = 45 * frame.uv_stride + 80;
         assert!((70..=95).contains(&frame.y[mid]), "Y={}", frame.y[mid]);
         assert!(frame.u[uv_mid] < 110 && frame.v[uv_mid] > 220, "U={} V={}", frame.u[uv_mid], frame.v[uv_mid]);
+    }
+
+    /// H.265 viene de una extensión de la Store que puede no estar: sin ella la app usa H.264.
+    #[test]
+    fn decodifica_h265_por_gpu_y_por_procesador() {
+        let stream = include_bytes!("../testdata/rojo_320x180.hevc");
+        for gpu in [false, true] {
+            let mut dec = match MfVideoDecoder::open(MfCodec::Hevc, gpu) {
+                Ok(dec) => dec,
+                Err(e) if e.contains("No hay decodificador HEVC") || e.contains("Direct3D 11") => {
+                    eprintln!("prueba salteada (gpu={gpu}): {e}");
+                    continue;
+                }
+                Err(e) => panic!("gpu={gpu}: {e}"),
+            };
+            let mut frame = YuvFrame::default();
+            let mut frames = 0;
+            for unit in access_units_of(stream, true) {
+                frames += usize::from(dec.decode(unit, &mut frame).expect("no decodificó"));
+            }
+            assert!(frames > 0, "no salió ningún cuadro (gpu={gpu})");
+            assert_eq!(dec.on_gpu(), gpu, "se cayó a procesador");
+            assert_eq!((frame.width, frame.height), (320, 180));
+            let (mid, uv_mid) = (90 * frame.y_stride + 160, 45 * frame.uv_stride + 80);
+            assert!((70..=95).contains(&frame.y[mid]), "Y={}", frame.y[mid]);
+            assert!(frame.u[uv_mid] < 110 && frame.v[uv_mid] > 220, "U={} V={}", frame.u[uv_mid], frame.v[uv_mid]);
+        }
     }
 
     /// Tiempo de CPU del proceso, en milisegundos.
