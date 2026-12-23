@@ -1064,20 +1064,21 @@ pub fn white_balance_row(st: &Rc<UiState>, can_mix: bool, t: &UpliftoTokens) -> 
         ("manual", "Manual"),
     ];
     let offered = &MODES[..if can_mix { 7 } else { 6 }];
-    let labels: Vec<&str> = offered.iter().map(|m| m.1).collect();
-    let current = offered.iter().position(|m| m.0 == *st.ctl_wb.borrow());
-    let st_wb = st.clone();
-    let pick = widgets::choices(
-        &labels,
-        current.or(Some(0)),
-        move |idx| {
-            *st_wb.ctl_wb.borrow_mut() = MODES[idx].0.to_string();
+    let current = offered.iter().position(|m| m.0 == *st.ctl_wb.borrow()).unwrap_or(0);
+    let pick = |first: usize, modes: &[(&str, &str)]| {
+        let labels: Vec<&str> = modes.iter().map(|m| m.1).collect();
+        let st_wb = st.clone();
+        let on_select = move |idx: usize| {
+            *st_wb.ctl_wb.borrow_mut() = MODES[first + idx].0.to_string();
             send_cam_adv(&st_wb);
             st_wb.bump();
-        },
-        t,
-    );
-    widgets::form_row("Bal. blancos", pick, None, t)
+        };
+        widgets::choices(&labels, current.checked_sub(first).filter(|i| *i < modes.len()), on_select, t)
+    };
+    // En dos renglones a propósito: si los parte la ventana, el de abajo sale cortado
+    let (top, bottom) = offered.split_at(4);
+    let both = widgets::stack(vec![pick(0, top), pick(4, bottom)], 6.0);
+    widgets::form_row("Bal. blancos", both, None, t)
 }
 
 pub fn mic_input_row(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {

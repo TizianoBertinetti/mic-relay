@@ -33,6 +33,12 @@ Primera versión pública.
 - La webcam sube sola a 60 fps si el celular los manda, y se puede sacar en 1440p o 4K.
 - Nitidez nueva en la PC: realza a lo ancho y a lo alto, no afila el grano y no dibuja halos. Tiene nivel automático.
 - El celular ya no ofrece resoluciones que su codificador no acepta.
+- Fondo de la cámara en la PC: desenfocado, de un color (verde incluido) o una imagen propia. El modelo viene en el
+  programa y usa la placa de video; si no puede, el procesador.
+- Sección «Pro»: velocidad e ISO a mano partiendo de lo que la cámara estaba usando, balance de blancos en kelvin y
+  tinte, bloqueos separados y valores reales en vivo. Los perfiles también guardan estos ajustes.
+- Color de la PC rehecho: brillo, contraste y temperatura ya no lavan ni tiñen el negro. Suma exposición, luces,
+  sombras y tinte. Los valores guardados se pasan a la escala nueva; los que estaban muy altos se ven más suaves.
 - La PC no prepara la imagen si no la está mirando nadie, y usa menos procesador cuando sí.
 - Con el Wi-Fi flojo, el celular descarta lo atrasado y ajusta la calidad más rápido: la demora no se acumula.
 - El celular suelta la cámara tras 30 segundos sin PC y baja los fps si se calienta mucho.

@@ -49,6 +49,10 @@ fn ev_text(index: i32, step: f64) -> String {
     if ev.abs() < 0.05 { "0 EV".to_string() } else { format!("{ev:+.1} EV").replace('.', ",") }
 }
 
+fn signed(v: i32) -> String {
+    if v == 0 { "0".to_string() } else { format!("{v:+}") }
+}
+
 /// Distancia de enfoque aproximada: `v` va de 0 (lejos) a 1, donde `min_dist` son las dioptrías más cercanas.
 pub fn focus_text(v: f32, min_dist: f64) -> String {
     let d = f64::from(v) * min_dist;
@@ -86,7 +90,7 @@ fn slider_row(
         Some(back) => Box::new(Button::styled(ButtonVariant::Tertiary, ButtonSize::Sm, "×", ButtonState::Normal, back)),
         None => Box::new(RawText::new("", t.ink_3, 12.0)),
     };
-    row = row.child(Box::new(Flex::row().width(30.0).shrink(0.0).child(back)));
+    row = row.child(Box::new(Flex::row().width(30.0).height(28.0).align(Align::Center).shrink(0.0).child(back)));
     widgets::form_row(label, Box::new(row), hint, t)
 }
 
@@ -229,7 +233,7 @@ fn on_phone(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
             ((warm - mired(f64::from(k))) / (warm - cold)) as f32,
             format!("{k} K"),
             None,
-            Some("Poné la de la luz del lugar: 2700 lámpara cálida, 5500 sol, 7000 sombra."),
+            Some("La de la luz del lugar: 2700 lámpara, 5500 sol."),
             move |v| {
                 let k = 1.0 / (warm - f64::from(v) * (warm - cold));
                 st_k.ctl_wb_k.set((k / 50.0).round() as i32 * 50);
@@ -246,7 +250,7 @@ fn on_phone(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
         rows.push(slider_row(
             "Tinte",
             (tint + 100) as f32 / 200.0,
-            format!("{tint:+}"),
+            signed(tint),
             (tint != 0).then(|| Box::new(move || set(&st_tint0, 0)) as Box<dyn Fn()>),
             None,
             move |v| set(&st_tint, (v * 200.0 - 100.0).round() as i32),
@@ -304,7 +308,7 @@ fn on_pc(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
             apply(st);
         };
         let (st_set, st_zero) = (st.clone(), st.clone());
-        let text = if top == 20 { ev_text(v, 0.1) } else if v == 0 { "0".to_string() } else { format!("{v:+}") };
+        let text = if top == 20 { ev_text(v, 0.1) } else { signed(v) };
         rows.push(slider_row(
             name,
             (v + top) as f32 / (2 * top) as f32,
