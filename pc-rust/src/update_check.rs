@@ -2,7 +2,8 @@
 //! (ni siquiera la versión instalada), se puede apagar en Sistema y, si algo falla, no dice nada.
 
 /// Página que se abre para descargar. Es fija: nunca se abre una dirección que venga de la respuesta.
-pub const RELEASES_URL: &str = "https://github.com/TizianoBertinetti/mic-relay/releases/latest";
+/// Es la lista y no `/latest`, que da 404 mientras solo haya versiones de prueba (pre-release).
+pub const RELEASES_URL: &str = "https://github.com/TizianoBertinetti/mic-relay/releases";
 const API_HOST: &str = "api.github.com";
 const API_PATH: &str = "/repos/TizianoBertinetti/mic-relay/releases/latest";
 const MAX_BODY: usize = 512 * 1024;

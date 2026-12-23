@@ -22,12 +22,15 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:mfplat.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        // Las DLL del sistema se buscan solo en System32: el .exe suele abrirse desde Descargas y ahí
+        // cualquiera pudo dejar una con el mismo nombre
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     }
     embed_phone_app();
 }
 
 /// Mete el APK dentro del `.exe` para poder instalarlo o actualizarlo desde la PC. Toma el de
-/// `MICRELAY_APK` o el último compilado en `../android`. Sin APK la app compila igual, sin esa función.
+/// `MICRELAY_APK` o el más reciente de los compilados en `../android`. Sin APK la app compila igual, sin esa función.
 fn embed_phone_app() {
     let outputs = Path::new("../android/app/build/outputs/apk");
     println!("cargo:rerun-if-changed=build.rs");
@@ -43,7 +46,8 @@ fn embed_phone_app() {
         None => ["release/app-release.apk", "debug/app-debug.apk"]
             .iter()
             .map(|p| outputs.join(p))
-            .find(|p| p.exists()),
+            .filter(|p| p.exists())
+            .max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok()),
     }
     // Un `MICRELAY_APK` que no existe compila sin la app, aunque al lado haya metadatos de Gradle
     .filter(|p| p.exists());
