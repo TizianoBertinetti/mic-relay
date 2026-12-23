@@ -30,13 +30,15 @@ mod imp {
         MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO,
         MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
         MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
-        MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_VERSION, MFSTARTUP_LITE,
+        MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_VERSION, MFNominalRange_0_255, MFSTARTUP_LITE,
+        MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_SMPTE240M,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER,
         COINIT_MULTITHREADED,
     };
 
+    use crate::scaler::YuvColor;
     use crate::video::YuvFrame;
 
     /// Sin la DLL, la primera llamada con carga diferida cerraría la app: se comprueba antes.
@@ -181,11 +183,14 @@ mod imp {
         waiting: u32,
         #[cfg(test)]
         pub(super) break_gpu: bool,
+        #[cfg(test)]
+        fail_next: bool,
         mft: IMFTransform,
         width: usize,
         height: usize,
         /// Área visible: el cuadro decodificado viene rellenado a múltiplos de 16 (1080 -> 1088).
         visible: (usize, usize),
+        color: YuvColor,
         stride: usize,
         pts_100ns: i64,
         out_buf_size: u32,
@@ -198,11 +203,17 @@ mod imp {
             Self::open(codec, true).or_else(|_| Self::open(codec, false))
         }
 
+        /// El próximo paquete falla, como si llegara roto.
+        #[cfg(test)]
+        pub fn fail_next(&mut self) {
+            self.fail_next = true;
+        }
+
         pub fn on_gpu(&self) -> bool {
             self.gpu.is_some()
         }
 
-        pub(super) fn open(codec: MfCodec, use_gpu: bool) -> Result<Self, String> {
+        pub(crate) fn open(codec: MfCodec, use_gpu: bool) -> Result<Self, String> {
             load_mfplat()?;
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -263,10 +274,13 @@ mod imp {
                     waiting: 0,
                     #[cfg(test)]
                     break_gpu: false,
+                    #[cfg(test)]
+                    fail_next: false,
                     mft,
                     width: 0,
                     height: 0,
                     visible: (0, 0),
+                    color: YuvColor::default(),
                     stride: 0,
                     pts_100ns: 0,
                     out_buf_size: 0,
@@ -346,6 +360,15 @@ mod imp {
                 } else {
                     self.stride = self.width;
                 }
+                // Lo que dice el propio video; si no lo dice, alta definición es BT.709, como en cualquier reproductor
+                let matrix = cur.GetUINT32(&MF_MT_YUV_MATRIX).unwrap_or(0) as i32;
+                self.color = YuvColor {
+                    bt709: matrix == MFVideoTransferMatrix_BT709.0
+                        || (matrix != MFVideoTransferMatrix_BT601.0
+                            && matrix != MFVideoTransferMatrix_SMPTE240M.0
+                            && self.width.min(self.height) >= 720),
+                    full_range: cur.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap_or(0) as i32 == MFNominalRange_0_255.0,
+                };
                 // MFVideoArea: dos MFOffset (4 bytes cada uno) y después ancho y alto en i32
                 let mut area = [0u8; 16];
                 self.visible = (self.width, self.height);
@@ -371,6 +394,10 @@ mod imp {
         /// `true` si `out` tiene un cuadro nuevo. Si la GPU falla o no entrega nada, pasa a decodificar
         /// por procesador (ver `on_gpu`) y la imagen vuelve con el próximo cuadro clave.
         pub fn decode(&mut self, nal: &[u8], out: &mut YuvFrame) -> Result<bool, String> {
+            #[cfg(test)]
+            if std::mem::take(&mut self.fail_next) {
+                return Err("falla simulada".to_string());
+            }
             let res = self.decode_once(nal, out);
             self.waiting = if matches!(res, Ok(true)) { 0 } else { self.waiting + 1 };
             if self.gpu.is_none() || (res.is_ok() && self.waiting < GPU_PATIENCE) {
@@ -458,6 +485,7 @@ mod imp {
         }
 
         unsafe fn copy_frame(&mut self, sample: &IMFSample, out: &mut YuvFrame) -> Result<(), String> {
+            out.color = self.color;
             if let Some(gpu) = self.gpu.as_mut() {
                 #[cfg(test)]
                 if self.break_gpu {
@@ -643,6 +671,31 @@ mod tests {
         assert!(!want.is_empty());
         assert_eq!(got.len(), want.len());
         assert!(got == want, "la imagen de la GPU no coincide");
+    }
+
+    /// El color viaja marcado en el video: sin respetarlo, los rojos salen naranjas.
+    #[test]
+    fn la_matriz_y_el_rango_salen_del_video() {
+        use crate::scaler::{Framing, Scaler, YuvColor};
+        for (stream, bt709, full_range) in [
+            (&include_bytes!("../testdata/rojo_709.h264")[..], true, false),
+            (&include_bytes!("../testdata/rojo_601.h264")[..], false, false),
+            (&include_bytes!("../testdata/rojo_709_completo.h264")[..], true, true),
+        ] {
+            for mode in MODES {
+                let mut dec = match MfVideoDecoder::open(MfCodec::H264, mode == "gpu") {
+                    Err(_) if mode == "gpu" => continue,
+                    dec => dec.unwrap(),
+                };
+                let mut out = YuvFrame::default();
+                let got = access_units(stream).iter().filter(|u| dec.decode(u, &mut out).unwrap()).count();
+                assert!(got > 0);
+                assert_eq!(out.color, YuvColor { bt709, full_range }, "{mode}");
+                let mut canvas = Vec::new();
+                Scaler::default().yuv(&out, &Framing::fit((320, 180)), &mut canvas);
+                assert!(canvas[0] > 245 && canvas[1] < 12 && canvas[2] < 12, "{mode}: {:?}", &canvas[..3]);
+            }
+        }
     }
 
     #[test]

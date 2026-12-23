@@ -2,8 +2,9 @@
 //!
 //! Protocolo `"CAM2"` (TCP cifrado `MRA3`): `"CAM2" + codec(u8: 0=JPEG, 1=H.264, 2=H.265)` y por paquete
 //! `>IHB` (longitud u32, rotación horaria u16, flags u8: bit0=frontal, bit1=keyframe, bit2=SPS/PPS).
-//! La PC solo contesta si no puede con ese códec: manda `REJECT_CODEC` (u8) y cierra; el teléfono
-//! vuelve con el siguiente (H.265 -> H.264 -> JPEG).
+//! La PC contesta con un byte: `REJECT_CODEC` si no puede con ese códec (cierra y el teléfono vuelve con el
+//! siguiente: H.265 -> H.264 -> JPEG) y `REQUEST_KEY` si perdió la imagen y necesita un cuadro clave.
+//! Lo segundo solo se le manda a un teléfono que marcó `FLAG_REQUESTS` (bit3): uno viejo cortaría.
 //! También acepta `"CAM1"` (solo JPEG).
 //!
 //! Salidas:
@@ -24,6 +25,7 @@ use image::{ColorType, ImageFormat};
 use crate::auth::SecureSocket;
 use crate::mf_decoder::{MfCodec, MfVideoDecoder};
 use crate::net_common::{Emit, EngineEvent, TcpChannelServer, AUTH_FAIL, DEAD_PEER_TIMEOUT};
+use crate::scaler::{Framing, Scaler, YuvColor};
 
 pub const MAGIC_V1: &[u8; 4] = b"CAM1";
 pub const MAGIC_V2: &[u8; 4] = b"CAM2";
@@ -32,13 +34,20 @@ pub const CODEC_H264: u8 = 1;
 pub const CODEC_HEVC: u8 = 2;
 /// Respuesta al teléfono: esta PC no puede decodificar el códec anunciado.
 pub const REJECT_CODEC: u8 = 1;
+/// Pedido al teléfono: un cuadro clave ya, sin esperar los 2 s del próximo.
+pub const REQUEST_KEY: u8 = 2;
+/// Cada cuánto se puede repetir ese pedido.
+const KEY_REQUEST_EVERY: Duration = Duration::from_millis(500);
 /// Cuadros clave seguidos que fallan (llegan cada 2 s) antes de pedir otro códec.
 const MAX_KEY_FAILURES: u32 = 4;
 pub const FLAG_KEY: u8 = 2;
 pub const FLAG_CONFIG: u8 = 4;
+pub const FLAG_REQUESTS: u8 = 8;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_CAM_PORT: u16 = 5006;
 pub const DEFAULT_HTTP_PORT: u16 = 5007;
+/// Sin nadie mirando (ni vista previa, ni cámara virtual, ni enlace) alcanza con un cuadro cada tanto.
+const UNWATCHED_EVERY: Duration = Duration::from_millis(500);
 const MAX_HTTP_CLIENTS: usize = 4;
 
 /// Solo se atiende a quien pide `127.0.0.1` o `localhost`: una web que apunte su dominio a esta PC
@@ -139,7 +148,12 @@ mod obs_vcam {
 
     impl ObsVirtualCam {
         pub fn create(cx: u32, cy: u32, fps: u32) -> Result<Self, String> {
-            let name: Vec<u16> = OsStr::new("OBSVirtualCamVideo")
+            Self::create_named("OBSVirtualCamVideo", cx, cy, fps)
+        }
+
+        /// Con otro nombre, las pruebas no chocan con la cámara virtual de verdad.
+        pub(super) fn create_named(name: &str, cx: u32, cy: u32, fps: u32) -> Result<Self, String> {
+            let name: Vec<u16> = OsStr::new(name)
                 .encode_wide()
                 .chain(Some(0))
                 .collect();
@@ -213,15 +227,16 @@ mod obs_vcam {
         }
 
         pub fn send_rgb(&mut self, rgb: &[u8], timestamp_100ns: u64) {
-            let w = self.cx as usize;
-            let h = self.cy as usize;
+            let (w, h) = (self.cx as usize, self.cy as usize);
             if rgb.len() < w * h * 3 {
                 return;
             }
-            rgb24_to_nv12(rgb, w, h, &mut self.nv12_buf);
-            let y_size = w * h;
-            let uv_size = y_size / 2;
+            crate::scaler::rgb_to_nv12(rgb, w, h, &mut self.nv12_buf);
+            self.resend(timestamp_100ns);
+        }
 
+        /// Vuelve a mandar el último cuadro sin convertirlo otra vez.
+        pub fn resend(&mut self, timestamp_100ns: u64) {
             unsafe {
                 let qh = self.view.Value as *mut QueueHeader;
                 let inc = std::ptr::read_volatile(&(*qh).write_idx).wrapping_add(1);
@@ -229,17 +244,21 @@ mod obs_vcam {
                 let idx = (inc as usize) % 3;
 
                 std::ptr::write_volatile(self.ts_ptrs[idx], timestamp_100ns);
-                std::ptr::copy_nonoverlapping(self.nv12_buf.as_ptr(), self.frame_ptrs[idx], y_size);
-                std::ptr::copy_nonoverlapping(
-                    self.nv12_buf.as_ptr().add(y_size),
-                    self.frame_ptrs[idx].add(y_size),
-                    uv_size,
-                );
+                std::ptr::copy_nonoverlapping(self.nv12_buf.as_ptr(), self.frame_ptrs[idx], self.nv12_buf.len());
 
                 std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                 std::ptr::write_volatile(&mut (*qh).read_idx, inc);
                 std::ptr::write_volatile(&mut (*qh).state, SHARED_QUEUE_STATE_READY);
             }
+        }
+    }
+
+    #[cfg(test)]
+    impl ObsVirtualCam {
+        /// Direcciones de lo que lee el filtro de OBS: índice de lectura y luma de cada uno de los tres cuadros.
+        pub(super) fn reader(&self) -> (usize, [usize; 3]) {
+            let qh = self.view.Value as *const QueueHeader;
+            (unsafe { std::ptr::addr_of!((*qh).read_idx) } as usize, self.frame_ptrs.map(|p| p as usize))
         }
     }
 
@@ -254,45 +273,6 @@ mod obs_vcam {
                 if !self.handle.is_null() {
                     CloseHandle(self.handle);
                 }
-            }
-        }
-    }
-
-    fn rgb24_to_nv12(rgb: &[u8], w: usize, h: usize, nv12: &mut [u8]) {
-        let y_plane_len = w * h;
-        let (y_plane, uv_plane) = nv12.split_at_mut(y_plane_len);
-
-        // Plano Y (luma BT.601 full-swing clamped)
-        for (i, px) in rgb.chunks_exact(3).take(y_plane_len).enumerate() {
-            let r = px[0] as i32;
-            let g = px[1] as i32;
-            let b = px[2] as i32;
-            let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-            y_plane[i] = y.clamp(16, 235) as u8;
-        }
-
-        // Plano UV submuestreado 2x2
-        let mut uv_idx = 0usize;
-        for row in (0..h).step_by(2) {
-            let r0 = row * w * 3;
-            let r1 = (row + 1).min(h - 1) * w * 3;
-            for col in (0..w).step_by(2) {
-                let c0 = col * 3;
-                let c1 = (col + 1).min(w - 1) * 3;
-                let p00 = &rgb[r0 + c0..r0 + c0 + 3];
-                let p01 = &rgb[r0 + c1..r0 + c1 + 3];
-                let p10 = &rgb[r1 + c0..r1 + c0 + 3];
-                let p11 = &rgb[r1 + c1..r1 + c1 + 3];
-
-                let r = (p00[0] as i32 + p01[0] as i32 + p10[0] as i32 + p11[0] as i32) >> 2;
-                let g = (p00[1] as i32 + p01[1] as i32 + p10[1] as i32 + p11[1] as i32) >> 2;
-                let b = (p00[2] as i32 + p01[2] as i32 + p10[2] as i32 + p11[2] as i32) >> 2;
-
-                let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                uv_plane[uv_idx] = u.clamp(16, 240) as u8;
-                uv_plane[uv_idx + 1] = v.clamp(16, 240) as u8;
-                uv_idx += 2;
             }
         }
     }
@@ -319,6 +299,7 @@ pub struct YuvFrame {
     pub u: Vec<u8>,
     pub v: Vec<u8>,
     pub rotation: i32,
+    pub color: YuvColor,
 }
 
 enum RawSlotItem {
@@ -520,230 +501,33 @@ fn apply_sharpness(canvas: &mut [u8], ow: usize, oh: usize, amount: i32) {
     }
 }
 
-fn crop_window(
-    sw: usize,
-    sh: usize,
-    zoom_pct: f32,
-    pan_x: f32,
-    pan_y: f32,
-) -> (usize, usize, usize, usize) {
-    let z = zoom_pct.clamp(100.0, 300.0);
-    if z <= 100.5 || sw < 4 || sh < 4 {
-        return (0, 0, sw, sh);
-    }
-    let cw = (((sw as f32) * 100.0 / z).round() as usize).clamp(2, sw);
-    let ch = (((sh as f32) * 100.0 / z).round() as usize).clamp(2, sh);
-    let max_x = sw - cw;
-    let max_y = sh - ch;
-    let fx = ((pan_x.clamp(-100.0, 100.0) + 100.0) * 0.5) / 100.0;
-    let fy = ((pan_y.clamp(-100.0, 100.0) + 100.0) * 0.5) / 100.0;
-    let cx = ((max_x as f32 * fx).round() as usize).min(max_x);
-    let cy = ((max_y as f32 * fy).round() as usize).min(max_y);
-    (cx, cy, cw, ch)
+/// Límite de cuadros por segundo. Si la fuente ya viene al ritmo pedido (o hasta un 10 % más) pasa todo:
+/// comparar cada cuadro contra un reloj tiraba los que llegaban apenas antes por el temblor de la red.
+#[derive(Default)]
+struct FrameClock {
+    last: Option<Instant>,
+    next: Option<Instant>,
+    /// Separación media entre cuadros, en intervalos pedidos (1 = justo al ritmo).
+    spacing: Option<f64>,
 }
 
-fn fit_dims(sw: usize, sh: usize, angle_deg: i32, ow: usize, oh: usize) -> (i32, usize, usize) {
-    // La rotación llega del teléfono y de la configuración: se lleva a un cuarto de vuelta
-    let angle = angle_deg.rem_euclid(360) / 90 * 90;
-    let turned = angle == 90 || angle == 270;
-    let (dw, dh) = if turned { (sh, sw) } else { (sw, sh) };
-    let scale = (ow as f32 / dw as f32).min(oh as f32 / dh as f32);
-    let tw = (((dw as f32 * scale) as usize) / 2 * 2).max(2).min(ow);
-    let th = (((dh as f32 * scale) as usize) / 2 * 2).max(2).min(oh);
-    (angle, tw, th)
-}
-
-#[allow(clippy::too_many_arguments)] // ruta caliente: parámetros sueltos, sin armar estructuras
-fn transform_to_canvas_into(
-    src_rgb: &[u8],
-    sw: usize,
-    sh: usize,
-    angle_deg: i32,
-    mirror: bool,
-    zoom_pct: f32,
-    pan_x: f32,
-    pan_y: f32,
-    ow: usize,
-    oh: usize,
-    canvas: &mut Vec<u8>,
-) {
-    let out_len = ow * oh * 3;
-    canvas.resize(out_len, 0);
-    if sw == 0 || sh == 0 || ow == 0 || oh == 0 {
-        canvas.fill(0);
-        return;
-    }
-
-    let (cx0, cy0, cw, ch) = crop_window(sw, sh, zoom_pct, pan_x, pan_y);
-    let (angle, tw, th) = fit_dims(cw, ch, angle_deg, ow, oh);
-    if angle == 0 && !mirror && zoom_pct <= 100.5 && sw == ow && sh == oh && src_rgb.len() >= out_len {
-        canvas.copy_from_slice(&src_rgb[..out_len]);
-        return;
-    }
-
-    if tw < ow || th < oh {
-        canvas.fill(0);
-    }
-    let x0 = (ow - tw) / 2;
-    let y0 = (oh - th) / 2;
-
-    match angle {
-        0 | 180 => {
-            let sx_table: Vec<usize> = (0..tw)
-                .map(|dx| {
-                    let ux = if mirror { tw - 1 - dx } else { dx };
-                    let rx = ((ux * cw) / tw).min(cw - 1);
-                    cx0 + if angle == 180 { cw - 1 - rx } else { rx }
-                })
-                .collect();
-            let sy_table: Vec<usize> = (0..th)
-                .map(|dy| {
-                    let ry = ((dy * ch) / th).min(ch - 1);
-                    cy0 + if angle == 180 { ch - 1 - ry } else { ry }
-                })
-                .collect();
-
-            for (dy, &sy) in sy_table.iter().enumerate() {
-                let dst_row_off = ((y0 + dy) * ow + x0) * 3;
-                let dst_row = &mut canvas[dst_row_off..dst_row_off + tw * 3];
-                let src_row_off = sy * sw * 3;
-                for (px, &sx) in dst_row.chunks_exact_mut(3).zip(sx_table.iter()) {
-                    let s_off = src_row_off + sx * 3;
-                    px.copy_from_slice(&src_rgb[s_off..s_off + 3]);
-                }
-            }
+impl FrameClock {
+    fn accept(&mut self, now: Instant, interval: Duration) -> bool {
+        let gap = self.last.replace(now).map_or(1.0, |t| now.saturating_duration_since(t).as_secs_f64() / interval.as_secs_f64());
+        let spacing = self.spacing.unwrap_or(1.0);
+        let spacing = spacing + (gap.min(2.0) - spacing) / 16.0;
+        self.spacing = Some(spacing);
+        if spacing >= 0.9 {
+            self.next = Some(now + interval);
+            return true;
         }
-        90 | 270 => {
-            let sy_of_dx: Vec<usize> = (0..tw)
-                .map(|dx| {
-                    let ux = if mirror { tw - 1 - dx } else { dx };
-                    let ry = ((ux * ch) / tw).min(ch - 1);
-                    cy0 + if angle == 90 { ch - 1 - ry } else { ry }
-                })
-                .collect();
-            let sx_of_dy: Vec<usize> = (0..th)
-                .map(|dy| {
-                    let rx = ((dy * cw) / th).min(cw - 1);
-                    cx0 + if angle == 270 { cw - 1 - rx } else { rx }
-                })
-                .collect();
-
-            for (dy, &sx) in sx_of_dy.iter().enumerate() {
-                let dst_row_off = ((y0 + dy) * ow + x0) * 3;
-                let dst_row = &mut canvas[dst_row_off..dst_row_off + tw * 3];
-                for (px, &sy) in dst_row.chunks_exact_mut(3).zip(sy_of_dx.iter()) {
-                    let s_off = (sy * sw + sx) * 3;
-                    px.copy_from_slice(&src_rgb[s_off..s_off + 3]);
-                }
-            }
+        let next = self.next.filter(|&n| n <= now + interval * 2).unwrap_or(now);
+        if now + interval / 4 < next {
+            return false;
         }
-        _ => unreachable!(),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn yuv420_to_canvas_into(
-    yf: &YuvFrame,
-    angle_deg: i32,
-    mirror: bool,
-    zoom_pct: f32,
-    pan_x: f32,
-    pan_y: f32,
-    ow: usize,
-    oh: usize,
-    canvas: &mut Vec<u8>,
-) {
-    let sw = yf.width;
-    let sh = yf.height;
-    let out_len = ow * oh * 3;
-    canvas.resize(out_len, 0);
-    if sw == 0 || sh == 0 || ow == 0 || oh == 0 {
-        canvas.fill(0);
-        return;
-    }
-
-    let (cx0, cy0, cw, ch) = crop_window(sw, sh, zoom_pct, pan_x, pan_y);
-    let (angle, tw, th) = fit_dims(cw, ch, angle_deg, ow, oh);
-    if tw < ow || th < oh {
-        canvas.fill(0);
-    }
-    let x0 = (ow - tw) / 2;
-    let y0 = (oh - th) / 2;
-
-    let ys = yf.y_stride;
-    let uvs = yf.uv_stride;
-    let y_plane = &yf.y;
-    let u_plane = &yf.u;
-    let v_plane = &yf.v;
-    let max_uv_y = (sh / 2).saturating_sub(1);
-
-    match angle {
-        0 | 180 => {
-            let sx_table: Vec<usize> = (0..tw)
-                .map(|dx| {
-                    let ux = if mirror { tw - 1 - dx } else { dx };
-                    let rx = ((ux * cw) / tw).min(cw - 1);
-                    cx0 + if angle == 180 { cw - 1 - rx } else { rx }
-                })
-                .collect();
-            let sy_table: Vec<usize> = (0..th)
-                .map(|dy| {
-                    let ry = ((dy * ch) / th).min(ch - 1);
-                    cy0 + if angle == 180 { ch - 1 - ry } else { ry }
-                })
-                .collect();
-
-            for (dy, &sy) in sy_table.iter().enumerate() {
-                let dst_row_off = ((y0 + dy) * ow + x0) * 3;
-                let dst_row = &mut canvas[dst_row_off..dst_row_off + tw * 3];
-                let y_row = &y_plane[sy * ys..];
-                let uv_row_off = (sy >> 1).min(max_uv_y) * uvs;
-                let u_row = &u_plane[uv_row_off..];
-                let v_row = &v_plane[uv_row_off..];
-                for (px, &sx) in dst_row.chunks_exact_mut(3).zip(sx_table.iter()) {
-                    let c = y_row[sx] as i32 - 16;
-                    let uv_x = sx >> 1;
-                    let d = u_row[uv_x] as i32 - 128;
-                    let e = v_row[uv_x] as i32 - 128;
-                    let c298 = 298 * c + 128;
-                    px[0] = ((c298 + 409 * e) >> 8).clamp(0, 255) as u8;
-                    px[1] = ((c298 - 100 * d - 208 * e) >> 8).clamp(0, 255) as u8;
-                    px[2] = ((c298 + 516 * d) >> 8).clamp(0, 255) as u8;
-                }
-            }
-        }
-        90 | 270 => {
-            let sy_of_dx: Vec<usize> = (0..tw)
-                .map(|dx| {
-                    let ux = if mirror { tw - 1 - dx } else { dx };
-                    let ry = ((ux * ch) / tw).min(ch - 1);
-                    cy0 + if angle == 90 { ch - 1 - ry } else { ry }
-                })
-                .collect();
-            let sx_of_dy: Vec<usize> = (0..th)
-                .map(|dy| {
-                    let rx = ((dy * cw) / th).min(cw - 1);
-                    cx0 + if angle == 270 { cw - 1 - rx } else { rx }
-                })
-                .collect();
-
-            for (dy, &sx) in sx_of_dy.iter().enumerate() {
-                let dst_row_off = ((y0 + dy) * ow + x0) * 3;
-                let dst_row = &mut canvas[dst_row_off..dst_row_off + tw * 3];
-                let uv_x = sx >> 1;
-                for (px, &sy) in dst_row.chunks_exact_mut(3).zip(sy_of_dx.iter()) {
-                    let c = y_plane[sy * ys + sx] as i32 - 16;
-                    let uv_off = (sy >> 1).min(max_uv_y) * uvs + uv_x;
-                    let d = u_plane[uv_off] as i32 - 128;
-                    let e = v_plane[uv_off] as i32 - 128;
-                    let c298 = 298 * c + 128;
-                    px[0] = ((c298 + 409 * e) >> 8).clamp(0, 255) as u8;
-                    px[1] = ((c298 - 100 * d - 208 * e) >> 8).clamp(0, 255) as u8;
-                    px[2] = ((c298 + 516 * d) >> 8).clamp(0, 255) as u8;
-                }
-            }
-        }
-        _ => unreachable!(),
+        // Mantiene el compás; si se atrasó más de un intervalo, arranca de nuevo desde acá
+        self.next = Some(if now > next + interval { now } else { next } + interval);
+        true
     }
 }
 
@@ -811,7 +595,14 @@ struct Inner {
     codec_name: Mutex<String>,
     frame_id: AtomicU64,
     latest: Mutex<Option<VideoFrame>>,
-    canvas_pool: Mutex<Vec<u8>>,
+    /// Avisa de cada cambio de `frame_id`; va con el candado de `latest`.
+    new_frame: Condvar,
+    /// Cuadros que ya se reemplazaron: su memoria se reusa cuando los suelta quien los esté leyendo.
+    retired: Mutex<Vec<Arc<Vec<u8>>>>,
+    scaler: Mutex<Scaler>,
+    preview_on: AtomicBool,
+    http_viewers: AtomicUsize,
+    last_render: Mutex<Option<Instant>>,
     idle_rgb: Mutex<Arc<Vec<u8>>>,
     stop: AtomicBool,
     session_lock: Mutex<()>,
@@ -839,31 +630,65 @@ impl Inner {
     }
 
     fn clear_frame(&self) {
-        *self.latest.lock().unwrap() = None;
-        self.frame_id.fetch_add(1, Ordering::SeqCst);
+        self.swap_frame(|latest| *latest = None);
         self.fps_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
         self.mbps_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
         *self.source_size.lock().unwrap() = (0, 0);
     }
 
+    /// Cambia lo que se muestra y despierta a quien espera un cuadro nuevo.
+    fn swap_frame<T>(&self, change: impl FnOnce(&mut Option<VideoFrame>) -> T) -> T {
+        let mut latest = self.latest.lock().unwrap();
+        let out = change(&mut latest);
+        self.frame_id.fetch_add(1, Ordering::SeqCst);
+        self.new_frame.notify_all();
+        out
+    }
+
+    /// Espera hasta que haya algo distinto de `last` o se cumpla el plazo; devuelve el id y el cuadro (sin
+    /// cuadro si no hay señal o está en pausa).
+    fn wait_frame(&self, last: u64, timeout: Duration) -> (u64, Option<VideoFrame>) {
+        let latest = self.latest.lock().unwrap();
+        let (latest, _) = self
+            .new_frame
+            .wait_timeout_while(latest, timeout, |_| self.frame_id.load(Ordering::SeqCst) == last)
+            .unwrap();
+        let frame = if self.paused.load(Ordering::Relaxed) { None } else { latest.clone() };
+        (self.frame_id.load(Ordering::SeqCst), frame)
+    }
+
     fn take_canvas(&self) -> Vec<u8> {
-        std::mem::take(&mut *self.canvas_pool.lock().unwrap())
+        let mut retired = self.retired.lock().unwrap();
+        let free = retired.iter().position(|c| Arc::strong_count(c) == 1);
+        free.and_then(|i| Arc::try_unwrap(retired.swap_remove(i)).ok()).unwrap_or_default()
     }
 
     fn publish_canvas(&self, ow: u32, oh: u32, canvas: Vec<u8>) {
-        self.frame_id.fetch_add(1, Ordering::SeqCst);
-        let prev = self.latest.lock().unwrap().replace(VideoFrame {
-            width: ow,
-            height: oh,
-            rgb: Arc::new(canvas),
-        });
-        if let Some(old_frame) = prev {
-            if let Ok(mut recycled) = Arc::try_unwrap(old_frame.rgb) {
-                recycled.clear();
-                *self.canvas_pool.lock().unwrap() = recycled;
+        let next = VideoFrame { width: ow, height: oh, rgb: Arc::new(canvas) };
+        if let Some(old) = self.swap_frame(|latest| latest.replace(next)) {
+            let mut retired = self.retired.lock().unwrap();
+            retired.push(old.rgb);
+            if retired.len() > 3 {
+                retired.remove(0);
             }
         }
+    }
 
+    /// Si vale la pena preparar este cuadro: hay alguien mirando o hace rato que no se prepara ninguno.
+    fn should_render(&self) -> bool {
+        let watched = self.preview_on.load(Ordering::Relaxed)
+            || self.vcam_running.load(Ordering::Relaxed)
+            || self.http_viewers.load(Ordering::Relaxed) > 0;
+        let mut last = self.last_render.lock().unwrap();
+        let due = watched || last.is_none_or(|t| t.elapsed() >= UNWATCHED_EVERY);
+        if due {
+            *last = Some(Instant::now());
+        }
+        due
+    }
+
+    /// Cuenta un cuadro recibido para los fps y Mbps que se muestran.
+    fn count_frame(&self) {
         let now = Instant::now();
         {
             let mut times = self.times.lock().unwrap();
@@ -903,28 +728,30 @@ impl Inner {
     }
 
     fn render_rgb(&self, src_rgb: &[u8], sw: usize, sh: usize, frame_rot: i32) {
+        self.render((sw, sh), frame_rot, |scaler, fr, canvas| scaler.rgb(src_rgb, (sw, sh), fr, canvas));
+    }
+
+    fn render_yuv(&self, yf: &YuvFrame) {
+        self.render((yf.width, yf.height), yf.rotation, |scaler, fr, canvas| scaler.yuv(yf, fr, canvas));
+    }
+
+    fn render(&self, (sw, sh): (usize, usize), frame_rot: i32, draw: impl FnOnce(&mut Scaler, &Framing, &mut Vec<u8>)) {
         *self.source_size.lock().unwrap() = (sw as u32, sh as u32);
         if self.frozen.load(Ordering::Relaxed) || self.paused.load(Ordering::Relaxed) {
             return;
         }
         let (ow, oh) = *self.out_size.lock().unwrap();
-        let eng_rot = self.rotation.load(Ordering::Relaxed) as i32;
-        let mirror = self.mirror.load(Ordering::Relaxed);
         let (zoom_pct, pan_x, pan_y) = self.step_ptz();
-        let mut canvas = self.take_canvas();
-        transform_to_canvas_into(
-            src_rgb,
-            sw,
-            sh,
-            frame_rot + eng_rot,
-            mirror,
+        let fr = Framing {
+            angle_deg: frame_rot + self.rotation.load(Ordering::Relaxed) as i32,
+            mirror: self.mirror.load(Ordering::Relaxed),
             zoom_pct,
             pan_x,
             pan_y,
-            ow as usize,
-            oh as usize,
-            &mut canvas,
-        );
+            out: (ow as usize, oh as usize),
+        };
+        let mut canvas = self.take_canvas();
+        draw(&mut self.scaler.lock().unwrap(), &fr, &mut canvas);
         apply_color_adjust(
             &mut canvas,
             self.brightness.load(Ordering::Relaxed),
@@ -932,49 +759,7 @@ impl Inner {
             self.saturation.load(Ordering::Relaxed),
             self.temp.load(Ordering::Relaxed),
         );
-        apply_sharpness(
-            &mut canvas,
-            ow as usize,
-            oh as usize,
-            self.sharpness.load(Ordering::Relaxed),
-        );
-        self.publish_canvas(ow, oh, canvas);
-    }
-
-    fn render_yuv(&self, yf: &YuvFrame) {
-        *self.source_size.lock().unwrap() = (yf.width as u32, yf.height as u32);
-        if self.frozen.load(Ordering::Relaxed) || self.paused.load(Ordering::Relaxed) {
-            return;
-        }
-        let (ow, oh) = *self.out_size.lock().unwrap();
-        let eng_rot = self.rotation.load(Ordering::Relaxed) as i32;
-        let mirror = self.mirror.load(Ordering::Relaxed);
-        let (zoom_pct, pan_x, pan_y) = self.step_ptz();
-        let mut canvas = self.take_canvas();
-        yuv420_to_canvas_into(
-            yf,
-            yf.rotation + eng_rot,
-            mirror,
-            zoom_pct,
-            pan_x,
-            pan_y,
-            ow as usize,
-            oh as usize,
-            &mut canvas,
-        );
-        apply_color_adjust(
-            &mut canvas,
-            self.brightness.load(Ordering::Relaxed),
-            self.contrast.load(Ordering::Relaxed),
-            self.saturation.load(Ordering::Relaxed),
-            self.temp.load(Ordering::Relaxed),
-        );
-        apply_sharpness(
-            &mut canvas,
-            ow as usize,
-            oh as usize,
-            self.sharpness.load(Ordering::Relaxed),
-        );
+        apply_sharpness(&mut canvas, ow as usize, oh as usize, self.sharpness.load(Ordering::Relaxed));
         self.publish_canvas(ow, oh, canvas);
     }
 }
@@ -1017,7 +802,12 @@ impl VideoEngine {
                 codec_name: Mutex::new(String::new()),
                 frame_id: AtomicU64::new(0),
                 latest: Mutex::new(None),
-                canvas_pool: Mutex::new(Vec::new()),
+                new_frame: Condvar::new(),
+                retired: Mutex::new(Vec::new()),
+                scaler: Mutex::new(Scaler::default()),
+                preview_on: AtomicBool::new(false),
+                http_viewers: AtomicUsize::new(0),
+                last_render: Mutex::new(None),
                 idle_rgb: Mutex::new(Arc::new(idle)),
                 stop: AtomicBool::new(false),
                 session_lock: Mutex::new(()),
@@ -1091,7 +881,12 @@ impl VideoEngine {
 
     pub fn set_paused(&self, paused: bool) {
         self.inner.paused.store(paused, Ordering::Relaxed);
-        self.inner.frame_id.fetch_add(1, Ordering::SeqCst);
+        self.inner.swap_frame(|_| ());
+    }
+
+    /// La ventana avisa si la vista previa está a la vista: si nadie mira, no se prepara cada cuadro.
+    pub fn set_preview_on(&self, on: bool) {
+        self.inner.preview_on.store(on, Ordering::Relaxed);
     }
 
     pub fn is_paused(&self) -> bool {
@@ -1141,26 +936,17 @@ impl VideoEngine {
         let (ow, oh) = *self.inner.out_size.lock().unwrap();
         if trimmed.is_empty() {
             *self.inner.idle_rgb.lock().unwrap() = Arc::new(make_idle_rgb(ow, oh));
+            self.inner.swap_frame(|_| ());
             return Ok(());
         }
         let img = image::open(trimmed).map_err(|e| format!("No se pudo abrir la imagen: {e}"))?;
         let rgb = img.to_rgb8();
         let (sw, sh) = rgb.dimensions();
         let mut canvas = Vec::new();
-        transform_to_canvas_into(
-            rgb.as_raw(),
-            sw as usize,
-            sh as usize,
-            0,
-            false,
-            100.0,
-            0.0,
-            0.0,
-            ow as usize,
-            oh as usize,
-            &mut canvas,
-        );
+        let fr = Framing::fit((ow as usize, oh as usize));
+        Scaler::default().rgb(rgb.as_raw(), (sw as usize, sh as usize), &fr, &mut canvas);
         *self.inner.idle_rgb.lock().unwrap() = Arc::new(canvas);
+        self.inner.swap_frame(|_| ());
         Ok(())
     }
 
@@ -1335,6 +1121,13 @@ impl VideoEngine {
                         let Some(item) = slot_w.take(Duration::from_millis(200)) else {
                             continue;
                         };
+                        inner_w.count_frame();
+                        if !inner_w.should_render() {
+                            if let RawSlotItem::Yuv(yf) = item {
+                                slot_w.recycle_yuv(yf);
+                            }
+                            continue;
+                        }
                         match item {
                             RawSlotItem::Jpeg { bytes, rotation } => {
                                 if let Ok(img) =
@@ -1415,6 +1208,7 @@ impl VideoEngine {
         let mut pkt_with_cfg: Vec<u8> = Vec::new();
         let mut have_key = false;
         let mut hdr = [0u8; 7];
+        let mut key_asked: Option<Instant> = None;
 
         loop {
             if inner.stop.load(Ordering::SeqCst) {
@@ -1437,6 +1231,11 @@ impl VideoEngine {
                     .bytes_rx
                     .fetch_add((length + 7) as u64, Ordering::Relaxed);
 
+                if codec == CODEC_H264 && flags & (FLAG_CONFIG | FLAG_KEY) != 0 {
+                    if let Some(fixed) = crate::h264_sps::declare_no_reordering(&h264_payload) {
+                        h264_payload = fixed;
+                    }
+                }
                 if (flags & FLAG_CONFIG) != 0 {
                     config_nal.clear();
                     config_nal.extend_from_slice(&h264_payload);
@@ -1461,6 +1260,7 @@ impl VideoEngine {
 
                 let mut yf = slot.take_reusable_yuv();
                 yf.rotation = rotation;
+                let mut need_key = false;
                 match dec.decode(pkt_slice, &mut yf) {
                     Ok(true) => {
                         key_failures = 0;
@@ -1470,6 +1270,7 @@ impl VideoEngine {
                     Err(e) => {
                         slot.recycle_yuv(yf);
                         have_key = false;
+                        need_key = true;
                         key_failures += 1;
                         if key_failures >= MAX_KEY_FAILURES {
                             return Err(SessionEnd::Codec(format!("Windows no pudo decodificar {base} ({e})")));
@@ -1478,8 +1279,14 @@ impl VideoEngine {
                 }
                 if on_gpu && !dec.on_gpu() {
                     on_gpu = false;
+                    need_key = true;
                     *inner.codec_name.lock().unwrap() = format!("{base} · procesador");
                     inner.log("warn", "La placa de video dejó de decodificar: sigue el procesador");
+                }
+                let can_ask = flags & FLAG_REQUESTS != 0 && key_asked.is_none_or(|t| t.elapsed() >= KEY_REQUEST_EVERY);
+                if need_key && can_ask {
+                    key_asked = Some(Instant::now());
+                    conn.send_all(&[REQUEST_KEY]).map_err(|e| e.to_string())?;
                 }
             } else {
                 let mut payload = vec![0u8; length];
@@ -1550,31 +1357,33 @@ impl VideoEngine {
                 });
                 inner.log("ok", "Cámara virtual activa: OBS Virtual Camera");
 
-                let frame_dur = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
+                let interval = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
+                // El filtro de OBS da por muerta la cola tras 10 lecturas sin cuadro nuevo
+                let keep_alive = interval * 4;
                 let start = Instant::now();
-                let mut next_tick = Instant::now();
+                let mut clock = FrameClock::default();
+                let mut last_id = u64::MAX;
+                let mut skipped = false;
 
                 while !stop.load(Ordering::Relaxed) {
-                    let frame = if inner.paused.load(Ordering::Relaxed) {
-                        None
-                    } else {
-                        inner.latest.lock().unwrap().clone()
-                    };
+                    // Cada cuadro sale apenas está listo, no en el próximo turno de un reloj aparte
+                    let (id, frame) = inner.wait_frame(last_id, keep_alive);
                     let ts_100ns = (start.elapsed().as_nanos() / 100) as u64;
+                    if id == last_id && !skipped {
+                        cam.resend(ts_100ns);
+                        continue;
+                    }
+                    if id != last_id && frame.is_some() && !clock.accept(Instant::now(), interval) {
+                        // Más fps que los pedidos. Si no llega ningún otro, este sale al vencer la espera
+                        (last_id, skipped) = (id, true);
+                        continue;
+                    }
+                    (last_id, skipped) = (id, false);
                     if let Some(f) = frame.filter(|f| f.width == w && f.height == h) {
                         cam.send_rgb(&f.rgb, ts_100ns);
                     } else {
                         let idle = inner.idle_rgb.lock().unwrap().clone();
-                        if idle.len() == (w as usize) * (h as usize) * 3 {
-                            cam.send_rgb(&idle, ts_100ns);
-                        }
-                    }
-                    next_tick += frame_dur;
-                    let now = Instant::now();
-                    if next_tick > now {
-                        thread::sleep(next_tick - now);
-                    } else {
-                        next_tick = now;
+                        cam.send_rgb(&idle, ts_100ns);
                     }
                 }
                 String::new()
@@ -1684,19 +1493,17 @@ impl VideoEngine {
             if stream.write_all(hdr).is_err() {
                 return;
             }
+            inner.http_viewers.fetch_add(1, Ordering::Relaxed);
             let mut last_id = u64::MAX;
+            let mut clock = FrameClock::default();
             while !stop.load(Ordering::SeqCst) {
-                let cur_id = inner.frame_id.load(Ordering::SeqCst);
-                let latest = if inner.paused.load(Ordering::Relaxed) {
-                    None
-                } else {
-                    inner.latest.lock().unwrap().clone()
-                };
-                if cur_id == last_id && latest.is_some() {
-                    thread::sleep(Duration::from_millis(5));
+                // Sin cambios se repite cada tanto: así se nota si el cliente se fue
+                let (id, latest) = inner.wait_frame(last_id, Duration::from_secs(1));
+                let changed = std::mem::replace(&mut last_id, id) != id;
+                let interval = Duration::from_secs_f64(1.0 / f64::from(inner.out_fps.load(Ordering::Relaxed).max(1)));
+                if changed && latest.is_some() && !clock.accept(Instant::now(), interval) {
                     continue;
                 }
-                last_id = cur_id;
 
                 let (w, h, rgb_arc): (u32, u32, Arc<Vec<u8>>) = match latest {
                     Some(f) => (f.width, f.height, f.rgb),
@@ -1721,9 +1528,8 @@ impl VideoEngine {
                 {
                     break;
                 }
-                let fps = inner.out_fps.load(Ordering::Relaxed).max(1);
-                thread::sleep(Duration::from_millis(1000 / fps as u64));
             }
+            inner.http_viewers.fetch_sub(1, Ordering::Relaxed);
         } else {
             let page = b"<!doctype html><meta charset=utf-8><style>html,body{margin:0;height:100%;background:#000}img{width:100%;height:100%;object-fit:contain}</style><img src=/video>";
             let resp = format!(
@@ -1760,29 +1566,8 @@ mod tests {
             y: vec![y_val; w * h],
             u: vec![u_val; uv_len],
             v: vec![v_val; uv_len],
-            rotation: 0,
+            ..Default::default()
         }
-    }
-
-    #[test]
-    fn test_yuv420_4k_downscale_and_rotate() {
-        let yf = make_4k_yuv_frame(235, 128, 128);
-        let mut canvas = Vec::new();
-        for rot in [0, 90, 180, 270] {
-            yuv420_to_canvas_into(&yf, rot, false, 100.0, 0.0, 0.0, 1280, 720, &mut canvas);
-            assert_eq!(canvas.len(), 1280 * 720 * 3);
-            let cy = (720 / 2) * 1280 + (1280 / 2);
-            let px = &canvas[cy * 3..cy * 3 + 3];
-            assert!(px[0] > 245 && px[1] > 245 && px[2] > 245, "rot={rot} px={px:?}");
-        }
-
-        let t0 = Instant::now();
-        for _ in 0..30 {
-            yuv420_to_canvas_into(&yf, 0, false, 100.0, 0.0, 0.0, 1920, 1080, &mut canvas);
-        }
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        eprintln!("4K->1080p YUV420 x30 frames in {elapsed_ms:.2} ms ({:.2} ms/frame)", elapsed_ms / 30.0);
-        assert_eq!(canvas.len(), 1920 * 1080 * 3);
     }
 
     #[cfg(windows)]
@@ -1836,23 +1621,288 @@ mod tests {
         assert!(!is_local_host("GET / HTTP/1.1\r\n\r\n"));
     }
 
-    #[test]
-    fn test_odd_rotation_does_not_panic() {
-        let yf = make_4k_yuv_frame(128, 128, 128);
-        let src = vec![0u8; 64 * 36 * 3];
-        let mut canvas = Vec::new();
-        for rot in [-45, 1, 45, 91, 359, 65_535] {
-            yuv420_to_canvas_into(&yf, rot, false, 100.0, 0.0, 0.0, 64, 36, &mut canvas);
-            transform_to_canvas_into(&src, 64, 36, rot, false, 100.0, 0.0, 0.0, 64, 36, &mut canvas);
-            assert_eq!(canvas.len(), 64 * 36 * 3);
-        }
+    fn engine() -> VideoEngine {
+        VideoEngine::new(Arc::new(|_| {}))
     }
 
     #[test]
-    fn test_transform_rgb_fastpath_and_crop() {
-        let src = vec![0x7Au8; 1280 * 720 * 3];
-        let mut canvas = Vec::new();
-        transform_to_canvas_into(&src, 1280, 720, 0, false, 100.0, 0.0, 0.0, 1280, 720, &mut canvas);
-        assert_eq!(canvas, src);
+    fn el_limite_de_fps_no_tira_de_mas() {
+        let t0 = Instant::now();
+        let count = |src: f64, fps: f64, jitter: &[f64]| {
+            let mut clock = FrameClock::default();
+            (1..=300)
+                .filter(|&n| {
+                    let ms = f64::from(n) * 1000.0 / src + jitter[n as usize % jitter.len()] + 20.0;
+                    clock.accept(t0 + Duration::from_secs_f64(ms / 1e3), Duration::from_secs_f64(1.0 / fps))
+                })
+                .count()
+        };
+        assert_eq!(count(30.0, 30.0, &[0.0, 6.0, -5.0, 7.0, -7.0]), 300);
+        assert_eq!(count(24.0, 30.0, &[0.0, 5.0, -5.0]), 300);
+        assert!((148..=154).contains(&count(60.0, 30.0, &[0.0, 2.0, -2.0])));
+        assert!((238..=246).contains(&count(30.0, 24.0, &[0.0])));
+    }
+
+    #[test]
+    fn sin_nadie_mirando_no_se_prepara_cada_cuadro() {
+        let e = engine();
+        assert!(e.inner.should_render(), "el primero siempre: sirve para la foto");
+        assert!(!e.inner.should_render());
+        e.set_preview_on(true);
+        assert!(e.inner.should_render() && e.inner.should_render());
+        e.set_preview_on(false);
+        e.inner.http_viewers.store(1, Ordering::Relaxed);
+        assert!(e.inner.should_render());
+    }
+
+    #[test]
+    fn la_memoria_de_los_cuadros_se_reusa() {
+        let e = engine();
+        e.inner.publish_canvas(2, 1, vec![1; 6]);
+        let held = e.latest().unwrap();
+        e.inner.publish_canvas(2, 1, vec![2; 6]);
+        assert!(e.inner.take_canvas().is_empty(), "alguien lo sigue leyendo");
+        assert_eq!(*held.rgb, [1; 6]);
+        drop(held);
+        assert_eq!(e.inner.take_canvas(), [1; 6]);
+    }
+
+    #[test]
+    fn quien_espera_se_entera_de_cada_cambio() {
+        let e = engine();
+        let (id, frame) = e.inner.wait_frame(u64::MAX, Duration::ZERO);
+        assert!(frame.is_none());
+        let inner = e.inner.clone();
+        let waiter = thread::spawn(move || inner.wait_frame(id, Duration::from_secs(5)));
+        thread::sleep(Duration::from_millis(20));
+        e.inner.publish_canvas(2, 1, vec![7; 6]);
+        let (next, frame) = waiter.join().unwrap();
+        assert!(next != id && frame.is_some());
+        e.set_paused(true);
+        assert!(e.inner.wait_frame(next, Duration::ZERO).1.is_none());
+    }
+
+    /// Sesión completa con un teléfono de mentira: cabecera, configuración repetida, cuadros y desconexión.
+    #[cfg(windows)]
+    #[test]
+    fn una_sesion_entera_muestra_la_imagen() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, addr) = listener.accept().unwrap();
+        let (a, b, z) = ([1u8; 32], [2u8; 32], [0u8; 32]);
+        let phone = SecureSocket::new(client, b, a, z).unwrap();
+        let e = engine();
+        e.set_preview_on(true);
+        VideoEngine::start_session(&e.inner, Arc::new(SecureSocket::new(server, a, b, z).unwrap()), addr);
+        phone.send_all(&[&MAGIC_V2[..], &[CODEC_H264]].concat()).unwrap();
+        let stream = include_bytes!("../testdata/rojo_709.h264");
+        let mut at: Vec<usize> =
+            stream.windows(5).enumerate().filter(|(_, w)| *w == [0, 0, 0, 1, 9]).map(|(i, _)| i).collect();
+        at.push(stream.len());
+        for (i, unit) in at.windows(2).map(|p| &stream[p[0]..p[1]]).enumerate() {
+            let flags = FLAG_REQUESTS | if i == 0 { FLAG_KEY } else { 0 };
+            let mut packet = (unit.len() as u32).to_be_bytes().to_vec();
+            packet.extend_from_slice(&[0, 0, flags]);
+            packet.extend_from_slice(unit);
+            phone.send_all(&packet).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while e.latest().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let frame = e.latest().expect("no llegó la imagen");
+        assert_eq!((frame.width, frame.height, e.source_size()), (1280, 720, (320, 180)));
+        let px = &frame.rgb[(360 * 1280 + 640) * 3..][..3];
+        assert!(px[0] > 245 && px[1] < 12 && px[2] < 12, "{px:?}");
+        phone.shutdown();
+        while e.latest().is_some() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(e.latest().is_none(), "quedó la imagen vieja");
+    }
+
+    /// Un cuadro roto hace pedir otro clave, pero solo al teléfono que avisó que lo entiende.
+    #[cfg(windows)]
+    #[test]
+    fn pide_un_cuadro_clave_solo_a_quien_lo_entiende() {
+        for flag in [0, FLAG_REQUESTS] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            let (a, b, z) = ([1u8; 32], [2u8; 32], [0u8; 32]);
+            let pc = Arc::new(SecureSocket::new(server, a, b, z).unwrap());
+            let phone = SecureSocket::new(client, b, a, z).unwrap();
+            let e = engine();
+            let inner = e.inner.clone();
+            let reader = thread::spawn(move || {
+                let mut dec = MfVideoDecoder::open(MfCodec::H264, false).unwrap();
+                dec.fail_next();
+                let _ = VideoEngine::read_loop(&inner, &pc, CODEC_H264, Some(dec), &Arc::new(LatestSlot::new()));
+            });
+            let stream = include_bytes!("../testdata/rojo_320x180.h264");
+            let mut packet = (stream.len() as u32).to_be_bytes().to_vec();
+            packet.extend_from_slice(&[0, 0, FLAG_KEY | flag]);
+            packet.extend_from_slice(stream);
+            phone.send_all(&packet).unwrap();
+            let _ = phone.set_read_timeout(Some(Duration::from_millis(if flag == 0 { 700 } else { 5_000 })));
+            let mut got = [0u8; 1];
+            let answer = phone.read_exact(&mut got);
+            assert_eq!(answer.is_ok(), flag != 0);
+            assert!(flag == 0 || got[0] == REQUEST_KEY);
+            phone.shutdown();
+            reader.join().unwrap();
+        }
+    }
+
+    /// Tablero de frecuencias (de liso a muy fino), con color; `scale` agranda sin cambiar el dibujo.
+    fn chart(w: usize, h: usize) -> YuvFrame {
+        let mut f = make_4k_yuv_frame(0, 0, 0);
+        (f.width, f.height, f.y_stride, f.uv_stride) = (w, h, w, w / 2);
+        let wave = |x: usize, y: usize| {
+            let (fx, fy) = (x as f64 / w as f64, y as f64 / h as f64);
+            126.0 + 90.0 * (fx * fx * 500.0 + fy * fy * 280.0).sin()
+        };
+        f.y = (0..w * h).map(|i| wave(i % w, i / w) as u8).collect();
+        f.u = vec![110; w / 2 * (h / 2)];
+        f.v = vec![150; w / 2 * (h / 2)];
+        f
+    }
+
+    /// `cargo test --release -- --ignored mide_transformacion --nocapture`
+    #[test]
+    #[ignore]
+    fn mide_transformacion() {
+        let engine = VideoEngine::new(Arc::new(|_| {}));
+        for (name, (w, h), out_h, rot, zoom) in [
+            ("720 -> 720", (1280, 720), 720, 0, 100),
+            ("1080 -> 720", (1920, 1080), 720, 0, 100),
+            ("1080 -> 1080", (1920, 1080), 1080, 0, 100),
+            ("4K -> 720", (3840, 2160), 720, 0, 100),
+            ("4K -> 1080", (3840, 2160), 1080, 0, 100),
+            ("1080 girado 90 -> 1080", (1920, 1080), 1080, 90, 100),
+            ("4K girado 90 -> 1080", (3840, 2160), 1080, 90, 100),
+            ("1080 zoom 150 -> 1080", (1920, 1080), 1080, 0, 150),
+        ] {
+            let mut yf = chart(w, h);
+            yf.rotation = rot;
+            engine.set_out_height(out_h);
+            engine.set_zoom_pct(zoom);
+            for _ in 0..40 {
+                engine.inner.step_ptz();
+            }
+            let mut ms: Vec<f64> = (0..60)
+                .map(|_| {
+                    let t = Instant::now();
+                    engine.inner.render_yuv(&yf);
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            // Lo que U=110 y V=150 le restan al verde en la matriz en uso
+            let green_shift = -0.391 * 18.0 + 0.813 * 22.0;
+            // Nitidez fiel: contra el mismo dibujo calculado directo al tamaño de salida, promediando 8x8 puntos
+            let mut psnr = String::new();
+            if rot == 0 && zoom == 100 && h != out_h as usize {
+                let (ow, oh) = (out_h as usize * 16 / 9, out_h as usize);
+                let frame = engine.latest().unwrap();
+                let mut err = 0f64;
+                for y in 0..oh {
+                    for x in 0..ow {
+                        let mut sum = 0f64;
+                        for k in 0..64 {
+                            let fx = (x as f64 + ((k % 8) as f64 + 0.5) / 8.0) / ow as f64;
+                            let fy = (y as f64 + ((k / 8) as f64 + 0.5) / 8.0) / oh as f64;
+                            sum += 126.0 + 90.0 * (fx * fx * 500.0 + fy * fy * 280.0).sin();
+                        }
+                        // Con el mismo color en todo el cuadro, el verde sigue a la luma (escala 255/219)
+                        let px = f64::from(frame.rgb[(y * ow + x) * 3 + 1]);
+                        let y_out = (px + green_shift) * 219.0 / 255.0 + 16.0;
+                        err += (y_out - sum / 64.0).powi(2);
+                    }
+                }
+                psnr = format!(", PSNR {:.1} dB", 10.0 * (255.0f64.powi(2) / (err / (ow * oh) as f64)).log10());
+            }
+            eprintln!("{name}: mediana {:.2} ms, p95 {:.2} ms{psnr}", ms[30], ms[57]);
+        }
+    }
+
+    /// Cámara de mentira a 30 fps con temblor de ±6 ms contra la cámara virtual, leída como lo hace OBS.
+    /// `cargo test --release -- --ignored mide_camara_virtual --nocapture`
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn mide_camara_virtual() {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let cpu_ms = || {
+            let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+            let [a, b, k, u] = &mut t;
+            unsafe { GetProcessTimes(GetCurrentProcess(), a, b, k, u) };
+            let ms = |f: &FILETIME| (u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime)) as f64 / 1e4;
+            ms(k) + ms(u)
+        };
+        for (src_fps, fps) in [(30.0, 30), (30.0, 60), (60.0, 30), (24.0, 30), (0.0, 30)] {
+            let engine = VideoEngine::new(Arc::new(|_| {}));
+            engine.set_out_height(1080);
+            let (w, h) = (1920usize, 1080usize);
+            let cam = obs_vcam::ObsVirtualCam::create_named(&format!("MicRelayPrueba{src_fps}-{fps}"), w as u32, h as u32, fps).unwrap();
+            let (idx, frames) = cam.reader();
+            let (stop, inner) = (Arc::new(AtomicBool::new(false)), engine.inner.clone());
+            let (st, inn) = (stop.clone(), inner.clone());
+            let writer = thread::spawn(move || VideoEngine::vcam_run(&inn, &st, (w as u32, h as u32), fps, Ok(cam)));
+            let sent = Arc::new(Mutex::new(vec![Instant::now(); 256]));
+            let (sent_r, st) = (sent.clone(), stop.clone());
+            let reader = thread::spawn(move || {
+                let (mut last, mut writes, mut seen, mut lat) = (0u32, 0u32, Vec::new(), Vec::new());
+                while !st.load(Ordering::Relaxed) {
+                    let i = unsafe { std::ptr::read_volatile(idx as *const u32) };
+                    if i != last {
+                        (last, writes) = (i, writes + 1);
+                        let id = unsafe { std::ptr::read_volatile((frames[i as usize % 3] + w * 540) as *const u8) };
+                        if seen.last().map(|(l, _)| *l) != Some(id) {
+                            seen.push((id, Instant::now()));
+                            lat.push(sent_r.lock().unwrap()[id as usize].elapsed().as_secs_f64() * 1e3);
+                        }
+                    }
+                    thread::sleep(Duration::from_micros(500));
+                }
+                (writes, seen, lat)
+            });
+            let (t0, c0, mut n) = (Instant::now(), cpu_ms(), 0u32);
+            while t0.elapsed() < Duration::from_secs(8) {
+                if src_fps == 0.0 {
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                n += 1;
+                let jitter = [0.0, 5.0, -3.0, 6.0, -6.0, 2.0, -1.0][n as usize % 7] * if src_fps > 30.0 { 0.5 } else { 1.0 };
+                let due = Duration::from_secs_f64((f64::from(n) * 1000.0 / src_fps + jitter) / 1e3);
+                thread::sleep(due.saturating_sub(t0.elapsed()));
+                // Grises separados: la luma de salida identifica al cuadro
+                let gray = 20 + (n % 20) as u8 * 10;
+                let luma = ((220 * i32::from(gray) + 128) >> 8) + 16;
+                let mut canvas = inner.take_canvas();
+                canvas.resize(w * h * 3, 0);
+                canvas.fill(gray);
+                for d in -1..=1 {
+                    sent.lock().unwrap()[(luma + d) as usize] = Instant::now();
+                }
+                inner.publish_canvas(w as u32, h as u32, canvas);
+            }
+            let (secs, cpu) = (t0.elapsed().as_secs_f64(), cpu_ms() - c0);
+            stop.store(true, Ordering::Relaxed);
+            writer.join().unwrap();
+            let (writes, seen, mut lat) = reader.join().unwrap();
+            lat.sort_by(f64::total_cmp);
+            let mut gaps: Vec<f64> = seen.windows(2).map(|p| (p[1].1 - p[0].1).as_secs_f64() * 1e3).collect();
+            gaps.sort_by(f64::total_cmp);
+            let pct = |v: &[f64], p: usize| v.get(v.len() * p / 100).copied().unwrap_or(0.0);
+            eprintln!(
+                "entran {src_fps} fps, salida {fps}: {:.1} cuadros nuevos/s, {:.1} escrituras/s, demora mediana {:.1} ms p95 {:.1} ms, \
+                 separación p5 {:.0} p95 {:.0} ms, CPU {:.1} % de un núcleo",
+                seen.len() as f64 / secs, f64::from(writes) / secs, pct(&lat, 50), pct(&lat, 95), pct(&gaps, 5), pct(&gaps, 95),
+                cpu / secs / 10.0
+            );
+        }
     }
 }

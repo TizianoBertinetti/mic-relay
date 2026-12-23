@@ -1037,6 +1037,7 @@ impl UiState {
             let s = self.settings.borrow();
             (s.cam_hide_preview, s.cam_grid)
         };
+        self.video.set_preview_on(on_stage && !hide_preview);
         if on_stage && !hide_preview {
             let fid = self.video.frame_id();
             if fid != self.preview_id.get() {
@@ -1049,15 +1050,13 @@ impl UiState {
                         let ph = h / 2;
                         let mut rgba = Vec::with_capacity(pw * ph * 4);
                         for row in 0..ph {
-                            let src_row = &frame.rgb[(row * 2) * w * 3..];
-                            for col in 0..pw {
-                                let off = col * 6;
-                                rgba.extend_from_slice(&[
-                                    src_row[off],
-                                    src_row[off + 1],
-                                    src_row[off + 2],
-                                    255,
-                                ]);
+                            // Promedio de 2x2: quedarse con un píxel de cada cuatro deja los bordes dentados
+                            let (top, bottom) = frame.rgb[row * 2 * w * 3..][..w * 6].split_at(w * 3);
+                            for (a, b) in top.chunks_exact(6).zip(bottom.chunks_exact(6)) {
+                                let avg = |c: usize| {
+                                    ((u16::from(a[c]) + u16::from(a[c + 3]) + u16::from(b[c]) + u16::from(b[c + 3]) + 2) / 4) as u8
+                                };
+                                rgba.extend_from_slice(&[avg(0), avg(1), avg(2), 255]);
                             }
                         }
                         (pw as u32, ph as u32, rgba)
