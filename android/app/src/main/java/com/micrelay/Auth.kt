@@ -17,7 +17,7 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Emparejamiento autenticado y cifrado (ver pc/auth.py): la clave llega solo en el QR de la PC.
+ * Emparejamiento autenticado y cifrado (ver pc-rust/src/auth.rs): la clave llega solo en el QR de la PC.
  *
  * TCP ("MRA3"): la PC manda "MRA3" + su reto (16 bytes); el teléfono responde
  * HMAC-SHA256(clave, "micrelay3|phone|canal|" + reto PC + reto teléfono) y su reto (16 bytes); la PC prueba

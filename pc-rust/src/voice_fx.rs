@@ -536,10 +536,6 @@ impl VoiceChain {
         }
     }
 
-    pub fn enabled(&self) -> bool {
-        self.inner.lock().map(|g| g.enabled).unwrap_or(true)
-    }
-
     pub fn set_voice(&self, voice: Voice) {
         if let Ok(mut g) = self.inner.lock() {
             g.voice = voice;

@@ -33,7 +33,7 @@ object AppState {
 }
 
 /**
- * Control remoto: mantiene una conexión con la PC (JSON por líneas, ver pc/control_core.py), le cuenta qué
+ * Control remoto: mantiene una conexión con la PC (JSON por líneas, ver pc-rust/src/control.rs), le cuenta qué
  * soporta el teléfono y en qué estado está, y ejecuta lo que la PC pide (iniciar/detener/cambiar
  * cámara, micrófono y parlante).
  */

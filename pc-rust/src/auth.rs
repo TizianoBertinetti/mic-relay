@@ -1,7 +1,7 @@
 //! Emparejamiento autenticado y cifrado (`MRA3`): solo el teléfono que escaneó el QR de esta PC
 //! puede conectarse, y nadie más en la red puede oír ni ver lo que viaja.
 //!
-//! 100% compatible con `pc/auth.py` y `android/.../Auth.kt`.
+//! 100% compatible con `android/.../Auth.kt`.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -153,7 +153,7 @@ pub fn udp_open(packet: &[u8], key: &[u8; 32]) -> Option<(u64, Vec<u8>)> {
     Some((counter, plain))
 }
 
-/// Ventana deslizante anti-replay (igual que `ReplayWindow` en `pc/auth.py`).
+/// Ventana deslizante anti-replay.
 pub struct ReplayWindow {
     size: usize,
     top: Option<u64>,

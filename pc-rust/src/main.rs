@@ -5,7 +5,7 @@
 //! Modos:
 //! - Sin argumentos (o `--minimized`): interfaz gráfica CreamUI + bandeja del sistema.
 //! - `--list`: lista dispositivos de salida de audio y sale.
-//! - `--headless` (o `--port` / `--device`): receptor por consola (equivalente a `mic_receiver.py`).
+//! - `--headless` (o `--port` / `--device`): receptor por consola.
 
 mod audio_recovery;
 mod auth;
