@@ -43,6 +43,7 @@
     <string name="codec_note" formatted="false">H.264 es el más compatible; H.265 usa ~35% menos WiFi; JPEG es respaldo.</string>
     <string name="codec_rejected">La PC no puede abrir %1$s: sigo en %2$s</string>
     <string name="codec_rejected_note">\u0020(la PC no abre %1$s)</string>
+    <string name="heat_note">\u0020(menos fps: celular caliente)</string>
     <string name="codec_rejected_last">La PC no puede abrir la cámara en %1$s</string>
     <string name="udp_usb_note">Por USB no hay UDP: se manda Opus liviano por TCP.</string>
     <string name="mic_busy_note">Detené el micrófono en Inicio para cambiar la entrada o el modo.</string>

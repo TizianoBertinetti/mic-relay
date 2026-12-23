@@ -229,13 +229,21 @@ object CameraCaps {
         1f to 4f
     }
 
-    /** Rango de AE para pedir `fps`: el fijo [fps, fps] si existe; si no, el de mayor mínimo que llegue a `fps`. */
+    /** Rango de AE para pedir `fps` (ver [CameraTiming.pickRange]). */
     fun fpsRange(context: Context, front: Boolean, fps: Int, cameraId: String = ""): Range<Int>? = try {
         val ranges = (characteristicsById(context, cameraId) ?: characteristics(context, front))
             ?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
-        ranges.firstOrNull { it.lower == fps && it.upper == fps }
-            ?: ranges.filter { it.upper == fps }.maxByOrNull { it.lower }
+        CameraTiming.pickRange(ranges.map { it.lower..it.upper }, fps)?.let { Range(it.first, it.last) }
     } catch (e: Exception) {
         null
+    }
+
+    /** Si la cámara estabiliza moviendo la lente (OIS). */
+    fun hasOis(context: Context, cameraId: String, front: Boolean): Boolean = try {
+        val chars = characteristicsById(context, cameraId) ?: characteristics(context, front)
+        val modes = chars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+        modes != null && CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_ON in modes
+    } catch (e: Exception) {
+        false
     }
 }
