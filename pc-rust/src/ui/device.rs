@@ -37,7 +37,8 @@ fn derive(engine: &str, phase: Option<&str>, has_error: bool, held: Option<&'sta
         ("listening", Some("CONNECTING" | "STREAMING")) => st("warn", "Conectando", true),
         ("listening", Some("RETRYING")) => st("error", "Sin conexión", true),
         ("listening", Some(_)) => st("idle", "Detenido", false),
-        ("listening", None) => st("warn", "Esperando al teléfono", true),
+        // La PC escucha desde que se abre: eso no es algo iniciado que haya que detener
+        ("listening", None) => st("warn", "Esperando al teléfono", false),
         _ => st("idle", "Detenido", false),
     }
 }
@@ -102,6 +103,9 @@ impl Device {
 
     /// Abre la recepción en la PC y, si el teléfono está conectado al control, lo hace transmitir.
     pub fn start(self, st: &Rc<UiState>) {
+        if self == Device::Camera {
+            st.status.borrow_mut().cam_notice.clear();
+        }
         let ok = match self {
             Device::Camera => st.start_camera_engine(),
             Device::Mic => st.start_mic_engine(),
@@ -127,7 +131,8 @@ impl Device {
     }
 
     /// Con control, frena la transmisión en el teléfono y la PC queda lista para volver a recibir.
-    /// Sin control, lo único que se puede hacer es dejar de recibir en la PC.
+    /// Sin control, lo único que se puede hacer es dejar de recibir en la PC (para dejar de escuchar sin
+    /// nada en vivo está «Dejar de recibir», en Teléfono).
     pub fn stop(self, st: &Rc<UiState>) {
         if phone::is_connected(st) {
             phone::stop(st, self.command());
@@ -170,7 +175,7 @@ mod tests {
     #[test]
     fn sin_control_se_espera_al_telefono() {
         let s = derive("listening", None, false, None);
-        assert_eq!((s.level, s.running), ("warn", true));
+        assert_eq!((s.level, s.running), ("warn", false), "no hay nada que detener");
     }
 
     #[test]

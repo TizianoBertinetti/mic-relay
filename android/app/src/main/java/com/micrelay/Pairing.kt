@@ -59,6 +59,9 @@ object Pairing {
             b[0] == 127
     }
 
+    /** Por cable la PC es `127.0.0.1`: `adb reverse` lleva solo TCP. */
+    fun isUsb(host: String): Boolean = host.trim().startsWith("127.")
+
     /** Abre el escáner de QR del sistema (Google Play Services; no pide permiso de cámara). */
     fun scan(context: Context, onError: (String) -> Unit) {
         val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()

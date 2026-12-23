@@ -53,7 +53,7 @@ Los archivos de cada versión publicada están en [Releases](https://github.com/
 | Celular | Android 8.0 o posterior (Opus requiere Android 10) |
 | Red | PC y celular en la misma red WiFi. Por USB hace falta además `adb` ([Platform Tools](https://developer.android.com/tools/releases/platform-tools)) |
 
-Video: Mic Relay usa los códecs de Windows. H.264 viene incluido (en las ediciones N hay que instalar el «Media Feature Pack»; sin él la app debería abrir igual y usar solo JPEG, pero no se probó en una edición N). H.265 puede pedir las «Extensiones de video HEVC» de Microsoft Store; si no están, usá H.264 o JPEG.
+Video: Mic Relay usa los códecs de Windows. H.264 viene incluido (en las ediciones N hay que instalar el «Media Feature Pack»; sin él la app debería abrir igual y usar solo JPEG, pero no se probó en una edición N). H.265 puede pedir las «Extensiones de video HEVC» de Microsoft Store. Si la PC no puede abrir el códec elegido, el celular pasa solo al siguiente (H.265, H.264, JPEG) y las dos apps lo avisan. La decodificación la hace la placa de video por Direct3D 11, sin nada específico de AMD, Intel o NVIDIA; si la placa no puede, la hace el procesador. Solo se midió en AMD: en Intel y NVIDIA no se probó.
 
 ### En la PC
 
@@ -83,7 +83,7 @@ Para desinstalar: borrá la carpeta del `.exe` y `%APPDATA%\MicRelay`, y desinst
 
 La app de PC es una sola pantalla: a la izquierda, el visor (cámara, niveles y lecturas); a la derecha, las filas Cámara, Micrófono, Parlante, Teléfono y Sistema, que se abren de a una. La configuración queda en `%APPDATA%\MicRelay\config.json` y los errores internos en `panic.log`, en la misma carpeta.
 
-**Por USB.** Con la depuración activada, la fila Teléfono arma el túnel (`adb reverse` para los cuatro puertos TCP) y el celular se conecta a `127.0.0.1`. `adb reverse` no lleva UDP: por cable usá PCM u Opus por TCP.
+**Por USB.** Con la depuración activada, la fila Teléfono arma el túnel (`adb reverse` para los cuatro puertos TCP) y el celular se conecta a `127.0.0.1`. `adb reverse` no lleva UDP: por cable, «Opus por UDP» se manda por TCP. Si hay más de un equipo enchufado, la app pregunta con cuál armar el túnel.
 
 **Receptor de consola** (solo micrófono, necesita una clave ya creada abriendo antes la app con interfaz):
 
@@ -99,7 +99,7 @@ mic_relay.exe --headless --port 5005 --device "CABLE" --latency 60 --gain 1.0
 | El celular no encuentra la PC | Misma red WiFi (no la de invitados), red marcada como privada en Windows y la app permitida en el Firewall. El QR sirve aunque el descubrimiento falle |
 | Se conecta pero no se escucha | Instalar VB-Cable y elegir `CABLE Output` en el programa (no `CABLE Input`) |
 | No aparece la webcam | Instalar OBS Studio y marcar «Mostrarla como webcam» |
-| La cámara no se ve en H.265 | Cambiar el códec a H.264 |
+| Elegí H.265 y la cámara sale en H.264 | A Windows le falta el decodificador: instalar «Extensiones de video HEVC» de Microsoft Store y volver a elegir H.265 |
 | El audio se corta con la pantalla apagada | Permitir la excepción de batería en Ajustes |
 | «No se pudo instalar» al actualizar | La app instalada está firmada con otra clave (por ejemplo, una compilada por vos): desinstalala e instalá la de la release |
 
@@ -159,7 +159,7 @@ cd android; .\gradlew.bat assembleDebug
 cd ..\pc-rust; cargo build --release
 ```
 
-`MICRELAY_APK` permite indicar otro APK (con su `output-metadata.json` al lado). Si no hay APK, la app funciona pero no ofrece instalar ni actualizar el celular. Ojo: si existe un APK de release viejo, se usa antes que uno de depuración recién compilado.
+`MICRELAY_APK` permite indicar otro APK (con su `output-metadata.json` al lado). Si no hay APK, la app funciona pero no ofrece instalar ni actualizar el celular. Si hay un APK de release y otro de depuración, entra el más reciente.
 
 Pruebas, las mismas que corre la [CI](.github/workflows/ci.yml) (PC en Windows, Android en Linux, con lint):
 

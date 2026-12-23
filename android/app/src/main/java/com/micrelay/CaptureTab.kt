@@ -109,6 +109,7 @@ internal fun CaptureTab(
                     perRow = 2,
                 )
             }
+            if (audioMode == "udp" && Pairing.isUsb(host)) Note(stringResource(R.string.udp_usb_note))
         }
     }
 }

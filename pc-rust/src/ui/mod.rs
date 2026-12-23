@@ -41,6 +41,7 @@ use crate::hotkeys::{HotkeyEvent, HotkeyManager};
 use crate::mic::{self, MicEngine, OutputDevice};
 use crate::net_common::{self, EngineEvent, NetDiagnostic};
 use crate::settings::{PairedDevice, Settings};
+use crate::phone_app::{self, AdbDevice};
 use crate::speaker::{self, SpeakerEngine};
 use crate::tray::{self, AppTray, SingleInstanceGuard, TrayCmd};
 use crate::update_check;
@@ -84,6 +85,8 @@ pub struct ConnStatus {
     pub cam_error: String,
     pub spk_error: String,
     pub vcam_error: String,
+    /// Por qué el teléfono manda un códec distinto del elegido.
+    pub cam_notice: String,
 }
 
 pub struct UiState {
@@ -104,6 +107,8 @@ pub struct UiState {
     // Diagnóstico de red y USB
     pub usb_status: RefCell<(String, String)>,
     usb_busy: Cell<bool>,
+    /// Hay más de un equipo por USB: falta elegir para cuál es el túnel.
+    pub usb_pick: RefCell<Vec<AdbDevice>>,
     pub net_diag: RefCell<NetDiagnostic>,
     pub cam_idle_path_ctrl: TextController,
     pub ctl_zoom: Cell<f32>,
@@ -574,7 +579,7 @@ impl UiState {
 
     pub fn sync_overlay(&self) {
         let s = self.settings.borrow();
-        let muted = self.mic.chain().enabled() && false || s.muted;
+        let muted = s.muted;
         let mic_live = self.mic.state() == "connected";
         let cam_live = self.video.state() == "connected";
         self.hotkeys
@@ -710,41 +715,69 @@ impl UiState {
         self.settings.borrow().check_updates.then(|| self.new_version.borrow().clone()).flatten()
     }
 
-    /// `adb` puede tardar segundos: corre fuera del hilo de la interfaz.
+    /// Arma el túnel si hay un solo equipo; con varios, deja la lista en `usb_pick` para elegir.
     pub fn activate_usb_tunnel(self: &Rc<Self>) {
+        self.run_usb("Buscando equipos por USB…", phone_app::adb_devices, |st, res| match res {
+            Ok(mut list) if list.len() == 1 => st.open_usb_tunnel(list.remove(0)),
+            Ok(list) => {
+                *st.usb_status.borrow_mut() =
+                    ("idle".to_string(), "Hay más de un equipo. ¿Con cuál armo el túnel?".to_string());
+                *st.usb_pick.borrow_mut() = list;
+            }
+            Err(err) => st.usb_failed(&err),
+        });
+    }
+
+    pub fn open_usb_tunnel(self: &Rc<Self>, dev: AdbDevice) {
+        let ports = {
+            let s = self.settings.borrow();
+            [s.port, s.cam_port, s.speaker_port, s.control_port]
+        };
+        let serial = dev.serial.clone();
+        self.run_usb(
+            "Abriendo el túnel USB…",
+            move || net_common::setup_adb_usb(&serial, ports),
+            move |st, res| match res {
+                Ok(()) => {
+                    *st.usb_status.borrow_mut() = (
+                        "ok".to_string(),
+                        format!("○ Túnel USB activo ({}). En el teléfono elegí «USB (127.0.0.1)».", dev.model),
+                    );
+                    st.add_log("ok", &format!("USB: túnel ADB activo para {} ({})", dev.model, dev.serial));
+                    st.show_message("ok", "Túnel USB activado");
+                }
+                Err(err) => st.usb_failed(&err),
+            },
+        );
+    }
+
+    fn usb_failed(&self, err: &str) {
+        *self.usb_status.borrow_mut() = ("warn".to_string(), format!("△ {err}"));
+        self.show_message("warn", err);
+    }
+
+    /// `adb` puede tardar segundos: corre fuera del hilo de la interfaz, de a una tarea por vez.
+    fn run_usb<T: Send + 'static>(
+        self: &Rc<Self>,
+        busy_text: &str,
+        task: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&Rc<Self>, T) + 'static,
+    ) {
         let Some(app) = self.app.borrow().clone() else {
             return;
         };
         if self.usb_busy.replace(true) {
             return;
         }
-        let s = self.settings.borrow().clone();
-        *self.usb_status.borrow_mut() = ("idle".to_string(), "Abriendo el túnel USB…".to_string());
+        self.usb_pick.borrow_mut().clear();
+        *self.usb_status.borrow_mut() = ("idle".to_string(), busy_text.to_string());
         self.bump();
         let st = self.clone();
-        app.spawn_background(
-            move || net_common::setup_adb_usb(s.port, s.cam_port, s.speaker_port, s.control_port),
-            move |result| st.finish_usb_tunnel(result),
-        );
-    }
-
-    fn finish_usb_tunnel(&self, result: Result<String, String>) {
-        self.usb_busy.set(false);
-        match result {
-            Ok(serial) => {
-                *self.usb_status.borrow_mut() = (
-                    "ok".to_string(),
-                    format!("○ Túnel USB activo ({serial}). En el teléfono elegí «USB (127.0.0.1)»."),
-                );
-                self.add_log("ok", &format!("USB: túnel ADB activo para {serial}"));
-                self.show_message("ok", "Túnel USB activado");
-            }
-            Err(err) => {
-                *self.usb_status.borrow_mut() = ("warn".to_string(), format!("△ {err}"));
-                self.show_message("warn", &err);
-            }
-        }
-        self.bump();
+        app.spawn_background(task, move |result| {
+            st.usb_busy.set(false);
+            done(&st, result);
+            st.bump();
+        });
     }
 
     /// El diagnóstico lanza PowerShell: también va en segundo plano.
@@ -908,6 +941,11 @@ impl UiState {
             EngineEvent::UpdateSent { sent, total } => phone_update::on_progress(self, sent, total),
             EngineEvent::UpdateFinished { error: None } => phone_update::on_ready(self),
             EngineEvent::UpdateFinished { error: Some(msg) } => phone_update::on_error(self, &msg),
+            EngineEvent::CamCodecRejected { reason } => {
+                self.show_message("warn", &reason);
+                self.status.borrow_mut().cam_notice = reason;
+                self.bump();
+            }
             EngineEvent::Vcam { running: _, error } => {
                 self.status.borrow_mut().vcam_error = error;
                 self.bump();
@@ -1283,6 +1321,7 @@ pub fn run_gui(start_minimized: bool) {
         applied_initial_hide: Cell::new(false),
         usb_status: RefCell::new(("idle".to_string(), String::new())),
         usb_busy: Cell::new(false),
+        usb_pick: RefCell::new(Vec::new()),
         net_diag: RefCell::new(net_diag_init),
         cam_idle_path_ctrl: TextController::new(&cam_idle_path_str),
         ctl_zoom: Cell::new(0.0),

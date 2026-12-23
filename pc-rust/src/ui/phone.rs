@@ -699,6 +699,7 @@ pub fn camera_rows(st: &Rc<UiState>, t: &UpliftoTokens) -> CameraRows {
         if !connected {
             return;
         }
+        st_codec.status.borrow_mut().cam_notice.clear();
         *st_codec.ctl_codec.borrow_mut() = match idx {
             1 => "hevc",
             2 => "jpeg",
@@ -1139,6 +1140,7 @@ fn mic_rows(st: &Rc<UiState>, t: &UpliftoTokens) -> (BoxedWidget, BoxedWidget) {
     let connected = is_connected(st);
     let hello = st.control.hello();
     let audio_mode = st.ctl_audio_mode.borrow().clone();
+    let by_usb = st.control.peer().starts_with("127.");
     let mode_idx = match audio_mode.as_str() {
         "opus" => 1,
         "udp" => 2,
@@ -1211,7 +1213,11 @@ fn mic_rows(st: &Rc<UiState>, t: &UpliftoTokens) -> (BoxedWidget, BoxedWidget) {
         widgets::form_row(
             "Envío",
             Box::new(seg_mode),
-            Some("PCM: máxima calidad. Opus TCP: ~10 veces menos datos. Opus UDP: menor demora."),
+            Some(if by_usb && audio_mode == "udp" {
+                "Por USB no hay UDP: el teléfono manda Opus por TCP."
+            } else {
+                "PCM: máxima calidad. Opus TCP: ~10 veces menos datos. Opus UDP: menor demora (solo por WiFi)."
+            }),
             t,
         ),
     )

@@ -161,6 +161,10 @@ class StreamService : Service() {
             effective = MODE_PCM_TCP
             note = " (este teléfono no tiene Opus)"
         }
+        if (effective == MODE_OPUS_UDP && Pairing.isUsb(host)) {
+            effective = MODE_OPUS_TCP
+            note = " (por USB no hay UDP)"
+        }
         val label = when (effective) {
             MODE_OPUS_TCP -> "Opus · TCP"
             MODE_OPUS_UDP -> "Opus · UDP"

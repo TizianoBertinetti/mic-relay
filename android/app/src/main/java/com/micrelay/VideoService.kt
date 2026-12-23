@@ -55,9 +55,10 @@ import java.util.concurrent.Executors
  * Manda la cámara a la PC por TCP, en H.264 (codificador por hardware) o en JPEG (compatibilidad).
  * Corre en primer plano y reconecta solo.
  *
- * Protocolo "CAM2": "CAM2" + codec(u8: 0 = JPEG, 1 = H.264) y luego, por paquete:
+ * Protocolo "CAM2": "CAM2" + codec(u8: 0 = JPEG, 1 = H.264, 2 = H.265) y luego, por paquete:
  * longitud(u32 BE) + rotación(u16 BE, grados horarios para verlo derecho) + flags(u8) + datos.
  * flags: bit0 = cámara frontal, bit1 = cuadro clave, bit2 = configuración (SPS/PPS de H.264).
+ * Si la PC no puede con el códec contesta [VideoPackets.REJECT_CODEC]: se sigue con el próximo.
  */
 @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
 class VideoService : LifecycleService() {
@@ -113,6 +114,7 @@ class VideoService : LifecycleService() {
     private class Sink(val socket: Socket, val out: OutputStream, val codec: Int) {
         @Volatile var alive = true
         @Volatile var needKey = true
+        @Volatile var rejected = false
     }
 
     @Volatile private var running = false
@@ -131,6 +133,8 @@ class VideoService : LifecycleService() {
     private var targetFps = 30
     private var targetHeight = 720
     @Volatile private var codec = CODEC_H264
+    /** Se muestra al lado del estado si la PC no pudo con el códec elegido. */
+    @Volatile private var codecNote = ""
     @Volatile private var zoomRatio = 0f
     @Volatile private var zoomRatioExact = 0f
     @Volatile private var torchEnabled = false
@@ -242,6 +246,7 @@ class VideoService : LifecycleService() {
         targetHeight = intent?.getIntExtra(EXTRA_HEIGHT, 720) ?: 720
         targetFps = intent?.getIntExtra(EXTRA_FPS, 30) ?: 30
         codec = intent?.getIntExtra(EXTRA_CODEC, CODEC_H264) ?: CODEC_H264
+        codecNote = ""
         zoomRatio = intent?.getFloatExtra(EXTRA_ZOOM, 0f) ?: 0f
         zoomRatioExact = intent?.getFloatExtra(EXTRA_ZOOM_RATIO, 0f) ?: 0f
         torchEnabled = intent?.getBooleanExtra(EXTRA_TORCH, false) ?: false
@@ -501,7 +506,7 @@ class VideoService : LifecycleService() {
         }
         if (surface == null) {  // si H.265 falla, bajar a H.264; si H.264 falla, caer a JPEG
             request.willNotProvideSurface()
-            codec = if (codec == CODEC_HEVC) CODEC_H264 else CODEC_JPEG
+            codec = VideoPackets.fallback(codec) ?: CODEC_JPEG
             ContextCompat.getMainExecutor(this).execute { if (running) bindCamera() }
             return
         }
@@ -552,7 +557,8 @@ class VideoService : LifecycleService() {
             encId++
             adaptStartNs = 0L
             goodSeconds = 0
-            encThread = Thread({ drainLoop(c) }, "cam-enc").also { it.start() }
+            val mine = codec
+            encThread = Thread({ drainLoop(c, mine) }, "cam-enc").also { it.start() }
             return surface
         } catch (e: Exception) {
             runCatching { c.release() }
@@ -581,7 +587,8 @@ class VideoService : LifecycleService() {
         }
     }
 
-    private fun drainLoop(c: MediaCodec) {
+    /** [mine] es el códec de este codificador: si cambió, lo que todavía salga no va a la conexión nueva. */
+    private fun drainLoop(c: MediaCodec, mine: Int) {
         val info = MediaCodec.BufferInfo()
         try {
             while (encRunning) {
@@ -594,7 +601,7 @@ class VideoService : LifecycleService() {
                     it.get(data)
                 }
                 c.releaseOutputBuffer(index, false)
-                if (info.size == 0) continue
+                if (info.size == 0 || codec != mine) continue
                 if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                     configBytes = data
                     sendPacket(data, FLAG_CONFIG)
@@ -760,7 +767,7 @@ class VideoService : LifecycleService() {
             val fps = (statFrames * 1e9 / elapsed).toInt()
             val mbps = statBytes * 8 / (elapsed / 1e3)
             val name = VideoPackets.codecName(codec)
-            if (running) _state.value = StreamState(Phase.STREAMING, "$target · ${outW}×${outH} · $fps fps · ${"%.1f".format(mbps)} Mbps · $name")
+            if (running) _state.value = StreamState(Phase.STREAMING, "$target · ${outW}×${outH} · $fps fps · ${"%.1f".format(mbps)} Mbps · $name$codecNote")
             statFrames = 0
             statBytes = 0
             statStartNs = now
@@ -768,6 +775,40 @@ class VideoService : LifecycleService() {
     }
 
     private fun publish(session: Session, state: StreamState) = session.ifActive { _state.value = state }
+
+    /** La PC solo habla para rechazar el códec; si no, se espera el cierre. Termina al cerrarse el socket. */
+    private fun watchPc(link: SecureLink, s: Sink) {
+        Thread({
+            try {
+                s.rejected = link.input.read() == VideoPackets.REJECT_CODEC
+            } catch (e: IOException) {
+                // cerrada o cortada
+            }
+            s.alive = false
+            runCatching { s.socket.close() } // destraba una escritura en curso
+        }, "cam-watch").apply { isDaemon = true }.start()
+    }
+
+    /** La PC no puede decodificar [rejected]: se rearma la cámara con el siguiente y se reconecta. */
+    private fun useNextCodec(session: Session, rejected: Int) {
+        val next = VideoPackets.fallback(rejected)
+        val name = VideoPackets.codecName(rejected)
+        if (next == null) {
+            publish(session, StreamState(Phase.RETRYING, getString(R.string.codec_rejected_last, name)))
+            return
+        }
+        session.ifActive {
+            codecNote = getString(R.string.codec_rejected_note, name)
+            if (codec == rejected) {
+                codec = next
+                configBytes = null
+                ContextCompat.getMainExecutor(this).execute { if (running) bindCamera() }
+            }
+            _state.value = StreamState(
+                Phase.RETRYING, getString(R.string.codec_rejected, name, VideoPackets.codecName(next)),
+            )
+        }
+    }
 
     private fun connectLoop(session: Session, locks: SessionLocks, host: String, port: Int) {
         var backoffMs = 1_000L
@@ -781,7 +822,8 @@ class VideoService : LifecycleService() {
                     socket.keepAlive = true
                     socket.sendBufferSize = 256 * 1024
                     socket.connect(InetSocketAddress(host, port), 4_000)
-                    val out = Auth.handshake(socket, "cam", Auth.key(this)).output
+                    val link = Auth.handshake(socket, "cam", Auth.key(this))
+                    val out = link.output
                     val s = Sink(socket, out, codec)
                     own = s
                     if (s.codec == CODEC_JPEG) s.needKey = false
@@ -792,6 +834,7 @@ class VideoService : LifecycleService() {
                         configBytes?.let { writeLocked(s, it, FLAG_CONFIG) }
                         session.ifActive { sink = s }
                     }
+                    watchPc(link, s)
                     requestKeyFrame()
                     connected = true
                     locks.update(true)
@@ -802,7 +845,8 @@ class VideoService : LifecycleService() {
                         Thread.sleep(200)
                         locks.update(true)
                     }
-                    publish(session, StreamState(Phase.RETRYING, "Se perdió la conexión"))
+                    if (s.rejected) useNextCodec(session, s.codec)
+                    else publish(session, StreamState(Phase.RETRYING, "Se perdió la conexión"))
                 }
             } catch (e: IOException) {
                 publish(session, StreamState(Phase.RETRYING, Errors.human(e)))

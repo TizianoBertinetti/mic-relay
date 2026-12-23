@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use creamui::core::{BoxedWidget, Styled};
-use creamui::widgets::layout::{Align, Flex};
+use creamui::widgets::layout::{Align, Flex, Wrap};
 use creamui::widgets::raw::RawText;
 use creamui::widgets::{Button, ButtonSize, ButtonState, ButtonVariant};
 
@@ -283,6 +283,22 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, more: bool) -> Vec<BoxedWidget
     let (usb_level, usb_status) = st.usb_status.borrow().clone();
     if !usb_status.is_empty() {
         addr_children.push(widgets::status_text(&usb_level, &usb_status, t));
+    }
+    let usb_pick = st.usb_pick.borrow().clone();
+    if !usb_pick.is_empty() {
+        let mut row = Flex::row().full_width().min_width(0.0).wrap(Wrap::Wrap).gap(8.0);
+        for dev in usb_pick {
+            let st_dev = st.clone();
+            // Con el número de serie: puede haber dos equipos del mismo modelo
+            row = row.child(Box::new(Button::styled(
+                ButtonVariant::Secondary,
+                ButtonSize::Sm,
+                format!("{} ({})", dev.model, dev.serial),
+                ButtonState::Normal,
+                move || st_dev.open_usb_tunnel(dev.clone()),
+            )));
+        }
+        addr_children.push(Box::new(row));
     }
 
     if qr_vis {

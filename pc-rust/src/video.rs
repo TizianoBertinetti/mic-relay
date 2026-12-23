@@ -1,7 +1,9 @@
 //! Motor de video de Mic Relay (sin interfaz): recibe la cámara del teléfono y la reparte.
 //!
-//! Protocolo `"CAM2"` (TCP cifrado `MRA3`): `"CAM2" + codec(u8: 0=JPEG, 1=H.264)` y por paquete
+//! Protocolo `"CAM2"` (TCP cifrado `MRA3`): `"CAM2" + codec(u8: 0=JPEG, 1=H.264, 2=H.265)` y por paquete
 //! `>IHB` (longitud u32, rotación horaria u16, flags u8: bit0=frontal, bit1=keyframe, bit2=SPS/PPS).
+//! La PC solo contesta si no puede con ese códec: manda `REJECT_CODEC` (u8) y cierra; el teléfono
+//! vuelve con el siguiente (H.265 -> H.264 -> JPEG).
 //! También acepta `"CAM1"` (solo JPEG).
 //!
 //! Salidas:
@@ -28,6 +30,10 @@ pub const MAGIC_V2: &[u8; 4] = b"CAM2";
 pub const CODEC_JPEG: u8 = 0;
 pub const CODEC_H264: u8 = 1;
 pub const CODEC_HEVC: u8 = 2;
+/// Respuesta al teléfono: esta PC no puede decodificar el códec anunciado.
+pub const REJECT_CODEC: u8 = 1;
+/// Cuadros clave seguidos que fallan (llegan cada 2 s) antes de pedir otro códec.
+const MAX_KEY_FAILURES: u32 = 4;
 pub const FLAG_KEY: u8 = 2;
 pub const FLAG_CONFIG: u8 = 4;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -741,6 +747,45 @@ fn yuv420_to_canvas_into(
     }
 }
 
+/// Por qué terminó una sesión de cámara.
+enum SessionEnd {
+    Lost(String),
+    /// La PC no puede con el códec: el teléfono tiene que mandar otro.
+    Codec(String),
+}
+
+impl From<String> for SessionEnd {
+    fn from(err: String) -> Self {
+        SessionEnd::Lost(err)
+    }
+}
+
+fn open_decoder(codec: MfCodec) -> Result<MfVideoDecoder, SessionEnd> {
+    MfVideoDecoder::new(codec).map_err(|e| {
+        SessionEnd::Codec(match codec {
+            MfCodec::H264 => format!(
+                "falta el decodificador H.264 de Windows ({e}). En Windows N instalá el «Media Feature Pack»; \
+                 mientras tanto el teléfono manda JPEG"
+            ),
+            MfCodec::Hevc => format!(
+                "Windows no puede abrir H.265 ({e}). Instalá «Extensiones de video HEVC» de Microsoft Store; \
+                 mientras tanto el teléfono manda H.264"
+            ),
+        })
+    })
+}
+
+/// Le avisa al teléfono y espera a que cierre: cerrar con datos sin leer borraría el aviso en camino.
+fn reject_codec(conn: &SecureSocket) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+    if conn.send_all(&[REJECT_CODEC]).is_err() {
+        return;
+    }
+    let mut trash = [0u8; 16 * 1024];
+    while Instant::now() < deadline && conn.recv(&mut trash).is_ok_and(|n| n > 0) {}
+}
+
 struct Inner {
     emit: Emit,
     rotation: AtomicU32, // 0, 90, 180, 270
@@ -1241,7 +1286,7 @@ impl VideoEngine {
         let session_done = Arc::new(AtomicBool::new(false));
         let mut worker_handle: Option<JoinHandle<()>> = None;
 
-        let res = (|| -> Result<(), String> {
+        let res = (|| -> Result<(), SessionEnd> {
             let _ = conn.set_nodelay(true);
             let _ = conn.set_read_timeout(Some(DEAD_PEER_TIMEOUT));
 
@@ -1266,6 +1311,13 @@ impl VideoEngine {
                     inner.log("warn", format!("{peer}: códec de video desconocido ({codec})"));
                     return Ok(());
                 }
+            };
+
+            // Antes de anunciarla: si falta el decodificador no hay sesión que mostrar
+            let decoder = match codec {
+                CODEC_H264 => Some(open_decoder(MfCodec::H264)?),
+                CODEC_HEVC => Some(open_decoder(MfCodec::Hevc)?),
+                _ => None,
             };
 
             connected = true;
@@ -1307,16 +1359,23 @@ impl VideoEngine {
                 })
                 .ok();
 
-            Self::read_loop(&inner, &conn, codec, &slot)
+            Self::read_loop(&inner, &conn, codec, decoder, &slot)
         })();
 
         session_done.store(true, Ordering::SeqCst);
         if let Some(wh) = worker_handle {
             let _ = wh.join();
         }
-        if let Err(err) = res {
-            if !inner.stop.load(Ordering::SeqCst) {
+        match res {
+            _ if inner.stop.load(Ordering::SeqCst) => {}
+            Ok(()) => {}
+            Err(SessionEnd::Lost(err)) => {
                 inner.log("warn", format!("{peer} desconectado de la cámara ({err})"));
+            }
+            Err(SessionEnd::Codec(why)) => {
+                inner.log("warn", format!("Cámara: {why}"));
+                (inner.emit)(EngineEvent::CamCodecRejected { reason: why });
+                reject_codec(&conn);
             }
         }
         conn.shutdown();
@@ -1339,29 +1398,18 @@ impl VideoEngine {
         inner: &Arc<Inner>,
         conn: &Arc<SecureSocket>,
         codec: u8,
+        mut nal_dec: Option<MfVideoDecoder>,
         slot: &Arc<LatestSlot>,
-    ) -> Result<(), String> {
+    ) -> Result<(), SessionEnd> {
         // Solo los decodificadores de Windows: no se distribuye ningún códec de video propio
-        let mut nal_dec: Option<MfVideoDecoder> = match codec {
-            CODEC_H264 => {
-                let mf = MfVideoDecoder::new(MfCodec::H264).map_err(|e| {
-                    format!(
-                        "falta el decodificador H.264 de Windows ({e}). En Windows N instalá el \
-                         «Media Feature Pack», o elegí JPEG en el teléfono"
-                    )
-                })?;
-                *inner.codec_name.lock().unwrap() = "H.264 · Windows".to_string();
-                inner.log("ok", "Decodificador H.264 de Windows (Media Foundation) activo");
-                Some(mf)
-            }
-            CODEC_HEVC => {
-                let mf = MfVideoDecoder::new(MfCodec::Hevc)?;
-                *inner.codec_name.lock().unwrap() = "H.265 · Windows".to_string();
-                inner.log("ok", "Decodificador H.265 (HEVC Media Foundation) activo");
-                Some(mf)
-            }
-            _ => None,
-        };
+        let base = if codec == CODEC_HEVC { "H.265" } else { "H.264" };
+        let mut on_gpu = nal_dec.as_ref().is_some_and(MfVideoDecoder::on_gpu);
+        if nal_dec.is_some() {
+            let how = if on_gpu { "GPU" } else { "procesador" };
+            *inner.codec_name.lock().unwrap() = format!("{base} · {how}");
+            inner.log("ok", format!("Decodificador {base} de Windows activo ({how})"));
+        }
+        let mut key_failures = 0u32;
         let mut config_nal: Vec<u8> = Vec::new();
         let mut h264_payload: Vec<u8> = Vec::new();
         let mut pkt_with_cfg: Vec<u8> = Vec::new();
@@ -1378,7 +1426,7 @@ impl VideoEngine {
             let flags = hdr[6];
 
             if length == 0 || length > MAX_FRAME_BYTES {
-                return Err("paquete inválido".to_string());
+                return Err("paquete inválido".to_string().into());
             }
 
             if let Some(dec) = nal_dec.as_mut() {
@@ -1414,16 +1462,24 @@ impl VideoEngine {
                 let mut yf = slot.take_reusable_yuv();
                 yf.rotation = rotation;
                 match dec.decode(pkt_slice, &mut yf) {
-                    Ok(true) if yf.width > 0 && yf.height > 0 => {
+                    Ok(true) => {
+                        key_failures = 0;
                         slot.put(RawSlotItem::Yuv(yf));
                     }
-                    Ok(_) => {
-                        slot.recycle_yuv(yf);
-                    }
-                    Err(_) => {
+                    Ok(false) => slot.recycle_yuv(yf),
+                    Err(e) => {
                         slot.recycle_yuv(yf);
                         have_key = false;
+                        key_failures += 1;
+                        if key_failures >= MAX_KEY_FAILURES {
+                            return Err(SessionEnd::Codec(format!("Windows no pudo decodificar {base} ({e})")));
+                        }
                     }
+                }
+                if on_gpu && !dec.on_gpu() {
+                    on_gpu = false;
+                    *inner.codec_name.lock().unwrap() = format!("{base} · procesador");
+                    inner.log("warn", "La placa de video dejó de decodificar: sigue el procesador");
                 }
             } else {
                 let mut payload = vec![0u8; length];
@@ -1442,7 +1498,8 @@ impl VideoEngine {
     // --- Cámara virtual OBS ---
     pub fn set_vcam(&self, enabled: bool) {
         if enabled {
-            if self.vcam_thread.lock().unwrap().is_some() {
+            // Un hilo que ya terminó (no pudo abrirla) no impide probar de nuevo
+            if self.vcam_thread.lock().unwrap().as_ref().is_some_and(|h| !h.is_finished()) {
                 return;
             }
             let (ok, reason) = vcam_available();
@@ -1473,7 +1530,18 @@ impl VideoEngine {
     fn vcam_loop(inner: Arc<Inner>, stop: Arc<AtomicBool>) {
         let (w, h) = *inner.out_size.lock().unwrap();
         let fps = inner.out_fps.load(Ordering::Relaxed);
-        match obs_vcam::ObsVirtualCam::create(w, h, fps) {
+        Self::vcam_run(&inner, &stop, (w, h), fps, obs_vcam::ObsVirtualCam::create(w, h, fps));
+    }
+
+    #[cfg(windows)]
+    fn vcam_run(
+        inner: &Inner,
+        stop: &AtomicBool,
+        (w, h): (u32, u32),
+        fps: u32,
+        cam: Result<obs_vcam::ObsVirtualCam, String>,
+    ) {
+        let error = match cam {
             Ok(mut cam) => {
                 inner.vcam_running.store(true, Ordering::Relaxed);
                 (inner.emit)(EngineEvent::Vcam {
@@ -1509,20 +1577,15 @@ impl VideoEngine {
                         next_tick = now;
                     }
                 }
+                String::new()
             }
             Err(err) => {
-                (inner.emit)(EngineEvent::Vcam {
-                    running: false,
-                    error: err.clone(),
-                });
                 inner.log("error", format!("Cámara virtual: {err}"));
+                err
             }
-        }
+        };
         inner.vcam_running.store(false, Ordering::Relaxed);
-        (inner.emit)(EngineEvent::Vcam {
-            running: false,
-            error: String::new(),
-        });
+        (inner.emit)(EngineEvent::Vcam { running: false, error });
     }
 
     #[cfg(not(windows))]
@@ -1720,6 +1783,46 @@ mod tests {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         eprintln!("4K->1080p YUV420 x30 frames in {elapsed_ms:.2} ms ({:.2} ms/frame)", elapsed_ms / 30.0);
         assert_eq!(canvas.len(), 1920 * 1080 * 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn el_error_de_la_camara_virtual_no_se_borra() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        let engine = VideoEngine::new(Arc::new(move |ev| {
+            if let EngineEvent::Vcam { error, .. } = ev {
+                seen.lock().unwrap().push(error);
+            }
+        }));
+        let stop = AtomicBool::new(false);
+        VideoEngine::vcam_run(&engine.inner, &stop, (1280, 720), 30, Err("en uso".to_string()));
+        assert_eq!(events.lock().unwrap().last().map(String::as_str), Some("en uso"));
+        assert!(!engine.vcam_running());
+    }
+
+    /// El aviso tiene que llegar aunque el teléfono siga mandando cuadros: sin leerlos, cerrar lo borraría.
+    #[test]
+    fn el_rechazo_del_codec_llega_al_telefono() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let (a, b, z) = ([1u8; 32], [2u8; 32], [0u8; 32]);
+        let pc = SecureSocket::new(server, a, b, z).unwrap();
+        let phone = Arc::new(SecureSocket::new(client, b, a, z).unwrap());
+        let tx = phone.clone();
+        let sender = thread::spawn(move || while tx.send_all(&[0u8; 60_000]).is_ok() {});
+        let rejecter = thread::spawn(move || {
+            reject_codec(&pc);
+            pc.shutdown();
+        });
+        thread::sleep(Duration::from_millis(100));
+        let mut got = [0u8; 1];
+        phone.read_exact(&mut got).expect("el aviso se perdió");
+        assert_eq!(got[0], REJECT_CODEC);
+        phone.shutdown();
+        sender.join().unwrap();
+        rejecter.join().unwrap();
     }
 
     #[test]

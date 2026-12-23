@@ -481,7 +481,7 @@ fn build_editor(st: &Rc<UiState>, voice: &Voice, t: &UpliftoTokens) -> BoxedWidg
                         .flex_shrink(0.0),
                 )),
         ),
-        Some("Silencia el micrófono cuando no hablás. Más alto = más estricta."),
+        Some("Silencia el micrófono cuando no hablás. Cuanto más cerca de 0 dB, más corta: -30 dB es más estricta que -60 dB."),
         t,
     ));
 

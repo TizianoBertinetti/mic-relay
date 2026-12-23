@@ -54,6 +54,10 @@ pub enum EngineEvent {
         ok: bool,
         msg: String,
     },
+    /// La cámara del teléfono usa un códec que esta PC no puede abrir (se le pide otro).
+    CamCodecRejected {
+        reason: String,
+    },
     Vcam {
         #[allow(dead_code)] // la interfaz consulta el motor
         running: bool,
@@ -201,9 +205,9 @@ pub fn port_busy_error(what: &str, port: u16, err: &io::Error) -> String {
     let code = err.raw_os_error();
     let busy = matches!(code, Some(10013) | Some(10048) | Some(98));
     if busy {
-        format!("El puerto {port} ({what}) está ocupado por otro programa. Cambialo en Ajustes.")
+        format!("El puerto {port} ({what}) está ocupado por otro programa. Cambialo en Sistema › Más ajustes.")
     } else {
-        format!("El puerto {port} ({what}) no se pudo abrir. Cambialo en Ajustes.")
+        format!("El puerto {port} ({what}) no se pudo abrir. Cambialo en Sistema › Más ajustes.")
     }
 }
 
@@ -320,30 +324,10 @@ pub fn adb_program() -> String {
     "adb".to_string()
 }
 
-pub fn setup_adb_usb(mic: u16, cam: u16, spk: u16, ctl: u16) -> Result<String, String> {
+/// Abre los cuatro puertos por el cable del equipo `serial`. Lanza procesos: no llamar en el hilo de la UI.
+pub fn setup_adb_usb(serial: &str, ports: [u16; 4]) -> Result<(), String> {
     let adb = adb_program();
-    let out = hidden_command(&adb)
-        .arg("devices")
-        .output()
-        .map_err(|_| "No se encontró `adb` en el sistema (instalá Android Platform Tools).".to_string())?;
-    if !out.status.success() {
-        return Err("Error al consultar `adb devices`.".to_string());
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let device_line = stdout
-        .lines()
-        .skip(1)
-        .map(str::trim)
-        .find(|l| !l.is_empty() && l.ends_with("\tdevice"));
-    let Some(dev) = device_line else {
-        if stdout.lines().any(|l| l.contains("unauthorized")) {
-            return Err("Aceptá la depuración USB en la pantalla del teléfono.".to_string());
-        }
-        return Err("No hay ningún teléfono conectado por USB con depuración USB activa.".to_string());
-    };
-    let serial = dev.split_whitespace().next().unwrap_or("USB");
-
-    for port in [mic, cam, spk, ctl] {
+    for port in ports {
         let spec = format!("tcp:{port}");
         let res = hidden_command(&adb)
             .args(["-s", serial, "reverse", &spec, &spec])
@@ -355,7 +339,7 @@ pub fn setup_adb_usb(mic: u16, cam: u16, spk: u16, ctl: u16) -> Result<String, S
         }
         own_tunnels().insert((serial.to_string(), port));
     }
-    Ok(serial.to_string())
+    Ok(())
 }
 
 /// Túneles que abrió esta app: al salir se quitan solo esos, no los de otras herramientas.
@@ -410,7 +394,9 @@ impl Default for NetDiagnostic {
 pub fn diagnose_network() -> NetDiagnostic {
     #[cfg(windows)]
     {
-        let out = hidden_command("powershell")
+        // Con la ruta completa: por nombre, Windows busca antes en la carpeta del .exe
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let out = hidden_command(&format!("{root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
             .args([
                 "-NoProfile",
                 "-Command",

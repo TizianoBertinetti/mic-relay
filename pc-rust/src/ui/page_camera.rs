@@ -133,6 +133,10 @@ pub fn basic(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
     } else {
         vec![phone::missing_note(t)]
     };
+    let notice = st.status.borrow().cam_notice.clone();
+    if !notice.is_empty() {
+        rows.push(widgets::status_text("warn", &format!("△ {notice}"), t));
+    }
     let st_vcam = st.clone();
     rows.push(widgets::labeled_checkbox(
         "Mostrarla como webcam (OBS Virtual Camera)",
@@ -145,6 +149,14 @@ pub fn basic(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
     let err = st.status.borrow().vcam_error.clone();
     if !err.is_empty() {
         rows.push(widgets::status_text("error", &format!("× {err}"), t));
+        let st_retry = st.clone();
+        rows.push(Box::new(Flex::row().child(Box::new(Button::styled(
+            ButtonVariant::Secondary,
+            ButtonSize::Sm,
+            "Probar de nuevo",
+            ButtonState::Normal,
+            move || st_retry.enable_vcam(true),
+        )))));
     } else if !avail {
         let st_obs = st.clone();
         rows.push(widgets::status_text("warn", &format!("△ {reason}"), t));
