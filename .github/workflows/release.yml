@@ -1,7 +1,7 @@
 # Al subir un tag vX.Y.Z: tests, APK, .exe y SHA-256, y deja la release en BORRADOR para revisarla.
 #
-# Firma del APK (opcional): secretos ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD,
-# ANDROID_KEY_ALIAS y ANDROID_KEY_PASSWORD. Sin ellos el paquete sale sin firmar y se avisa.
+# Firma del APK: secretos ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD,
+# ANDROID_KEY_ALIAS y ANDROID_KEY_PASSWORD. Si falta alguno, falla: Android no actualiza un APK firmado con otra clave.
 name: Release
 
 on:
@@ -33,7 +33,7 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
 
-      - name: Clave de firma, si está en los secretos
+      - name: Clave de firma
         shell: pwsh
         env:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -41,9 +41,8 @@ jobs:
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if (-not $env:KEYSTORE) {
-            Write-Host "::warning::No hay secretos de firma: el paquete sale sin firmar"
-            exit 0
+          if (-not ($env:KEYSTORE -and $env:STORE_PASSWORD -and $env:KEY_ALIAS -and $env:KEY_PASSWORD)) {
+            throw "Faltan secretos de firma: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS o ANDROID_KEY_PASSWORD"
           }
           $path = Join-Path $env:RUNNER_TEMP "release.jks"
           [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:KEYSTORE))

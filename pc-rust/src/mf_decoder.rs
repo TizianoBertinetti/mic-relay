@@ -190,8 +190,6 @@ mod imp {
         pts_100ns: i64,
         out_buf_size: u32,
         provides_samples: bool,
-        /// Muestra de salida propia: se reutiliza entre cuadros.
-        out_sample: Option<IMFSample>,
     }
 
     impl MfVideoDecoder {
@@ -273,7 +271,6 @@ mod imp {
                     pts_100ns: 0,
                     out_buf_size: 0,
                     provides_samples: false,
-                    out_sample: None,
                 };
                 dec.configure_nv12_output()?;
 
@@ -368,7 +365,6 @@ mod imp {
             self.out_buf_size = info.cbSize;
             // MFT_OUTPUT_STREAM_PROVIDES_SAMPLES = 0x100, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES = 0x200
             self.provides_samples = (info.dwFlags & 0x300) != 0;
-            self.out_sample = None;
             Ok(())
         }
 
@@ -453,12 +449,11 @@ mod imp {
             Ok(false)
         }
 
-        unsafe fn output_sample(&mut self) -> Result<IMFSample, String> {
+        unsafe fn output_sample(&self) -> Result<IMFSample, String> {
             let s = MFCreateSample().map_err(|e| format!("MFCreateSample out: {e}"))?;
             let min_sz = self.out_buf_size.max((self.width * self.height * 3 / 2) as u32).max(65536);
             let b = MFCreateMemoryBuffer(min_sz).map_err(|e| format!("MFCreateMemoryBuffer out: {e}"))?;
             s.AddBuffer(&b).map_err(|e| format!("AddBuffer out: {e}"))?;
-            self.out_sample = Some(s.clone());
             Ok(s)
         }
 
