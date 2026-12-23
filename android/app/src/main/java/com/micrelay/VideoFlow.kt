@@ -1,5 +1,7 @@
 package com.micrelay
 
+import kotlin.math.roundToLong
+
 /**
  * Cuadros codificados que esperan salir por la red. Si el más viejo pasa de [maxAgeNs] se tiran todos y se
  * espera un cuadro clave: es mejor un salto corto que una imagen que llega cada vez más tarde.
@@ -167,6 +169,25 @@ internal object CameraTiming {
             else -> return frame
         }
         return maxOf(1, frame / pulse) * pulse
+    }
+
+    /**
+     * Con uno solo a mano, el otro sale de la luz que había en automático ([light], ISO por segundos): así pasar a
+     * manual no cambia de golpe la imagen. La exposición nunca dura más que un cuadro.
+     */
+    fun manualExposure(
+        iso: Int, shutterNs: Long, light: Float, fps: Int, isoRange: IntRange, shutterRange: LongRange, antibanding: String,
+    ): Pair<Int, Long> {
+        val longest = minOf(shutterRange.last, 1_000_000_000L / fps)
+        fun shutter(ns: Long) = ns.coerceIn(minOf(shutterRange.first, longest), longest)
+        if (shutterNs > 0) {
+            val fixed = shutter(shutterNs)
+            val auto = if (light > 0) (light / (fixed / 1e9)).toInt() else isoRange.first * 4
+            return (if (iso > 0) iso else auto).coerceIn(isoRange) to fixed
+        }
+        val fixed = iso.coerceIn(isoRange)
+        val frame = manualExposureNs(fps, antibanding)
+        return fixed to shutter(if (light > 0) minOf((light / fixed * 1e9).roundToLong(), frame) else frame)
     }
 
     /** fps con el celular caliente ([status] de PowerManager): 3 es severo, 4 crítico. */

@@ -10,6 +10,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::color::{from_old_scale, Look};
 use crate::voice_fx::{custom_default, Voice};
 
 pub const APP_NAME: &str = "MicRelay";
@@ -148,6 +149,29 @@ pub struct PtzPreset {
     pub zoom_pct: i32,
     pub pan_x: i32,
     pub pan_y: i32,
+    /// Lo de la sección Pro. Los perfiles guardados antes no lo tienen y no lo tocan.
+    pub pro: Option<ProPreset>,
+}
+
+/// Color en la PC y ajustes de la cámara del teléfono que guarda un perfil.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProPreset {
+    pub look: Look,
+    pub sharpness: i32,
+    /// None si no había teléfono conectado al guardarlo.
+    pub phone: Option<PhonePro>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhonePro {
+    pub ev: i32,
+    pub iso: i32,
+    pub shutter_us: i64,
+    pub wb: String,
+    pub wb_k: i32,
+    pub wb_tint: i32,
 }
 
 impl Default for PtzPreset {
@@ -157,6 +181,7 @@ impl Default for PtzPreset {
             zoom_pct: 100,
             pan_x: 0,
             pan_y: 0,
+            pro: None,
         }
     }
 }
@@ -168,18 +193,21 @@ pub fn default_ptz_presets() -> Vec<PtzPreset> {
             zoom_pct: 100,
             pan_x: 0,
             pan_y: 0,
+            pro: None,
         },
         PtzPreset {
             name: "Primer plano".to_string(),
             zoom_pct: 165,
             pan_x: 0,
             pan_y: -12,
+            pro: None,
         },
         PtzPreset {
             name: "Escritorio".to_string(),
             zoom_pct: 185,
             pan_x: 0,
             pan_y: 45,
+            pro: None,
         },
     ]
 }
@@ -215,10 +243,7 @@ pub struct Settings {
     pub cam_zoom_pct: i32,
     pub cam_pan_x: i32,
     pub cam_pan_y: i32,
-    pub cam_brightness: i32,
-    pub cam_contrast: i32,
-    pub cam_saturation: i32,
-    pub cam_temp: i32,
+    pub cam_look: Look,
     pub cam_sharpness: i32,
     pub cam_grid: bool,
     pub cam_hide_preview: bool,
@@ -278,10 +303,7 @@ impl Default for Settings {
             cam_zoom_pct: 100,
             cam_pan_x: 0,
             cam_pan_y: 0,
-            cam_brightness: 0,
-            cam_contrast: 0,
-            cam_saturation: 0,
-            cam_temp: 0,
+            cam_look: Look::default(),
             cam_sharpness: crate::sharpen::AUTO,
             cam_grid: false,
             cam_hide_preview: false,
@@ -390,10 +412,14 @@ impl Settings {
             cam_zoom_pct: get_i32(obj, "cam_zoom_pct", def.cam_zoom_pct).clamp(100, 300),
             cam_pan_x: get_i32(obj, "cam_pan_x", def.cam_pan_x).clamp(-100, 100),
             cam_pan_y: get_i32(obj, "cam_pan_y", def.cam_pan_y).clamp(-100, 100),
-            cam_brightness: get_i32(obj, "cam_brightness", def.cam_brightness).clamp(-50, 50),
-            cam_contrast: get_i32(obj, "cam_contrast", def.cam_contrast).clamp(-50, 50),
-            cam_saturation: get_i32(obj, "cam_saturation", def.cam_saturation).clamp(-50, 50),
-            cam_temp: get_i32(obj, "cam_temp", def.cam_temp).clamp(-50, 50),
+            cam_look: match obj.get("cam_look") {
+                Some(v) => serde_json::from_value(v.clone()).unwrap_or_default(),
+                // Hasta la 1.0 eran cuatro valores de -50 a 50 con otras curvas
+                None => {
+                    let old = |key| get_i32(obj, key, 0).clamp(-50, 50);
+                    from_old_scale(old("cam_brightness"), old("cam_contrast"), old("cam_saturation"), old("cam_temp"))
+                }
+            },
             cam_sharpness: get_i32(obj, "cam_sharpness", def.cam_sharpness).clamp(crate::sharpen::AUTO, 100),
             cam_grid: get_bool(obj, "cam_grid", def.cam_grid),
             cam_hide_preview: get_bool(obj, "cam_hide_preview", def.cam_hide_preview),

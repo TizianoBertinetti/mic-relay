@@ -12,13 +12,13 @@ use creamui::widgets::{
 use serde_json::{json, Value};
 
 use crate::ui::theme::UpliftoTokens;
-use crate::ui::{page_camera, widgets, UiState};
+use crate::ui::{page_camera, page_pro, widgets, UiState};
 
 const MAX_JPEG_HEIGHT: u32 = 1440;
 /// Desde esta temperatura se avisa y se ofrece bajar la calidad.
 const HOT_C: f64 = 43.0;
 
-fn active_camera_caps(st: &UiState) -> Value {
+pub fn active_camera_caps(st: &UiState) -> Value {
     let cams = st.ctl_cameras.borrow();
     if !cams.is_empty() {
         let wanted = st.ctl_camera_id.borrow().clone();
@@ -182,6 +182,11 @@ pub fn on_phone_state(st: &UiState, data: Value) {
         if let Some(iso) = cfg.get("iso").and_then(|v| v.as_i64()) {
             st.ctl_iso.set(iso as i32);
         }
+        let number = |key: &str, default: i64| cfg.get(key).and_then(|v| v.as_i64()).unwrap_or(default);
+        st.ctl_shutter_us.set(number("shutter_us", 0));
+        st.ctl_wb_k.set(number("wb_k", 5000) as i32);
+        st.ctl_wb_tint.set(number("wb_tint", 0) as i32);
+        st.ctl_awb_lock.set(cfg.get("awb_lock").and_then(|v| v.as_bool()).unwrap_or(false));
         if let Some(bs) = cfg.get("black_screen").and_then(|v| v.as_bool()) {
             st.ctl_black_screen.set(bs);
         }
@@ -317,7 +322,7 @@ pub fn quality_rows(st: &Rc<UiState>, t: &UpliftoTokens) -> Option<Vec<BoxedWidg
     Some(vec![widgets::form_row("Calidad", Box::new(pick), hint.as_deref(), t)])
 }
 
-fn send_cam_adv(st: &UiState) {
+pub fn send_cam_adv(st: &UiState) {
     let (front, height, fps, codec) = cam_params(st);
     let camera_id = st.ctl_camera_id.borrow().clone();
     let aspect = st.ctl_aspect.borrow().clone();
@@ -344,6 +349,10 @@ fn send_cam_adv(st: &UiState) {
             "antibanding": st.ctl_antibanding.borrow().as_str(),
             "nr_mode": st.ctl_nr_mode.borrow().as_str(),
             "iso": st.ctl_iso.get(),
+            "shutter_us": st.ctl_shutter_us.get(),
+            "awb_lock": st.ctl_awb_lock.get(),
+            "wb_k": st.ctl_wb_k.get(),
+            "wb_tint": st.ctl_wb_tint.get(),
         }),
     );
 }
@@ -561,13 +570,9 @@ pub struct CameraRows {
     pub zoom: BoxedWidget,
     pub focus: BoxedWidget,
     pub focus_dist: Option<BoxedWidget>,
-    pub iso: BoxedWidget,
-    pub exposure: BoxedWidget,
-    pub white_balance: BoxedWidget,
     pub antibanding: BoxedWidget,
     pub noise: BoxedWidget,
     pub torch: BoxedWidget,
-    pub ae_lock: BoxedWidget,
     pub stabilization: BoxedWidget,
 }
 
@@ -803,7 +808,20 @@ pub fn camera_rows(st: &Rc<UiState>, t: &UpliftoTokens) -> CameraRows {
         .and_then(|v| v.as_bool())
         .unwrap_or(!st.ctl_lens_front.get());
 
+    let zoom_range = lens_caps.get("zoom_range").and_then(|v| v.as_array());
+    let min_zoom = zoom_range
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0);
+    let max_zoom = zoom_range
+        .and_then(|a| a.get(1))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(4.0);
+
+    // El deslizador va parejo en ángulo de visión, como lo entiende el teléfono
+    let place = move |ratio: f64| ((1.0 / min_zoom - 1.0 / ratio) / (1.0 / min_zoom - 1.0 / max_zoom).max(1e-6)).clamp(0.0, 1.0) as f32;
     let zoom_val = st.ctl_zoom.get();
+    let zoom_ratio = 1.0 / (1.0 / min_zoom - f64::from(zoom_val) * (1.0 / min_zoom - 1.0 / max_zoom));
     let st_zoom = st.clone();
     let sl_zoom = Slider::new(zoom_val.clamp(0.0, 1.0), move |v| {
         st_zoom.ctl_zoom.set(v);
@@ -823,7 +841,7 @@ pub fn camera_rows(st: &Rc<UiState>, t: &UpliftoTokens) -> CameraRows {
         .align(Align::Center)
         .child(Box::new(sl_zoom))
         .child(Box::new(
-            RawText::new(format!("{:.0} %", zoom_val * 100.0), t.ink_2, 12.0)
+            RawText::new(format!("{zoom_ratio:.1}×").replace('.', ","), t.ink_2, 12.0)
                 .width(48.0)
                 .flex_shrink(0.0),
         ));
@@ -842,93 +860,6 @@ pub fn camera_rows(st: &Rc<UiState>, t: &UpliftoTokens) -> CameraRows {
         },
         t,
     );
-
-    let st_ae = st.clone();
-    let chk_ae = widgets::labeled_checkbox(
-        "Bloquear exposición / foco (AE/AF)",
-        st.ctl_ae_lock.get(),
-        connected,
-        move |on| {
-            st_ae.ctl_ae_lock.set(on);
-            if connected {
-                send_cam_adv(&st_ae);
-            }
-            st_ae.bump();
-        },
-        t,
-    );
-
-    let ev_val = st.ctl_ev.get();
-    let st_ev_dec = st.clone();
-    let btn_ev_dec = Button::styled(
-        ButtonVariant::Secondary,
-        ButtonSize::Sm,
-        "-",
-        ButtonState::Normal,
-        move || {
-            let next = (st_ev_dec.ctl_ev.get() - 1).clamp(-12, 12);
-            st_ev_dec.ctl_ev.set(next);
-            if connected {
-                send_cam_adv(&st_ev_dec);
-            }
-            st_ev_dec.bump();
-        },
-    )
-    .disabled(!connected);
-    let st_ev_zero = st.clone();
-    let btn_ev_zero = Button::styled(
-        ButtonVariant::Tertiary,
-        ButtonSize::Sm,
-        "0",
-        ButtonState::Normal,
-        move || {
-            st_ev_zero.ctl_ev.set(0);
-            if connected {
-                send_cam_adv(&st_ev_zero);
-            }
-            st_ev_zero.bump();
-        },
-    )
-    .disabled(!connected);
-    let st_ev_inc = st.clone();
-    let btn_ev_inc = Button::styled(
-        ButtonVariant::Secondary,
-        ButtonSize::Sm,
-        "+",
-        ButtonState::Normal,
-        move || {
-            let next = (st_ev_inc.ctl_ev.get() + 1).clamp(-12, 12);
-            st_ev_inc.ctl_ev.set(next);
-            if connected {
-                send_cam_adv(&st_ev_inc);
-            }
-            st_ev_inc.bump();
-        },
-    )
-    .disabled(!connected);
-    let ev_row = Flex::row()
-        .full_width()
-        .min_width(0.0)
-        .gap(8.0)
-        .align(Align::Center)
-        .child(Box::new(btn_ev_dec))
-        .child(Box::new(btn_ev_zero))
-        .child(Box::new(btn_ev_inc))
-        .child(Box::new(
-            RawText::new(format!("EV {:+}", ev_val), t.ink_2, 12.0)
-                .width(56.0)
-                .flex_shrink(0.0),
-        ));
-
-    let zoom_range = lens_caps.get("zoom_range").and_then(|v| v.as_array());
-    let min_zoom = zoom_range
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_f64())
-        .unwrap_or(1.0);
-    let max_zoom = zoom_range
-        .and_then(|a| a.get(1))
-        .and_then(|v| v.as_f64())
-        .unwrap_or(4.0);
 
     let mut quick_zoom_row = Flex::row().full_width().min_width(0.0).gap(6.0);
     let mut ratios: Vec<(f64, &str)> = Vec::new();
@@ -952,48 +883,15 @@ pub fn camera_rows(st: &Rc<UiState>, t: &UpliftoTokens) -> CameraRows {
                 ButtonState::Normal,
                 move || {
                     if connected {
-                        send_cmd(
-                            &st_qr,
-                            json!({"cmd": "camera", "action": "set", "zoom_ratio": r}),
-                        );
+                        st_qr.ctl_zoom.set(place(r));
+                        send_cam_adv(&st_qr);
+                        st_qr.bump();
                     }
                 },
             )
             .disabled(!connected),
         ));
     }
-
-    let wb_cur = st.ctl_wb.borrow().clone();
-    let wb_idx = match wb_cur.as_str() {
-        "daylight" => 1,
-        "cloudy" => 2,
-        "incandescent" => 3,
-        "fluorescent" => 4,
-        "shade" => 5,
-        _ => 0,
-    };
-    let st_wb = st.clone();
-    let seg_wb = widgets::choices(
-        &["Auto", "Día", "Nublado", "Tungsteno", "Fluorescente", "Sombra"],
-        Some(wb_idx),
-        move |idx| {
-        if !connected {
-            return;
-        }
-        let next = match idx {
-            1 => "daylight",
-            2 => "cloudy",
-            3 => "incandescent",
-            4 => "fluorescent",
-            5 => "shade",
-            _ => "auto",
-        };
-        *st_wb.ctl_wb.borrow_mut() = next.to_string();
-        send_cam_adv(&st_wb);
-        st_wb.bump();
-    },
-        t,
-    );
 
     // Enfoque (Auto / Manual + Reenfocar + Distancia manual)
     let focus_mode_cur = st.ctl_focus_mode.borrow().clone();
@@ -1002,6 +900,12 @@ pub fn camera_rows(st: &Rc<UiState>, t: &UpliftoTokens) -> CameraRows {
     let seg_focus = SegmentedControl::new(focus_idx, move |idx| {
         if !connected {
             return;
+        }
+        if idx == 1 {
+            // Se parte de donde estaba el automático
+            if let Some(now) = page_pro::live(&st_fm) {
+                st_fm.ctl_focus_dist.set(now.focus);
+            }
         }
         *st_fm.ctl_focus_mode.borrow_mut() = if idx == 1 { "manual" } else { "auto" }.to_string();
         send_cam_adv(&st_fm);
@@ -1053,31 +957,10 @@ pub fn camera_rows(st: &Rc<UiState>, t: &UpliftoTokens) -> CameraRows {
         .align(Align::Center)
         .child(Box::new(sl_focus))
         .child(Box::new(
-            RawText::new(format!("{:.0} %", focus_dist * 100.0), t.ink_2, 12.0)
+            RawText::new(page_pro::focus_text(focus_dist, lens_caps.get("min_focus_dist").and_then(|v| v.as_f64()).unwrap_or(10.0)), t.ink_2, 12.0)
                 .width(48.0)
                 .flex_shrink(0.0),
         ));
-
-    // ISO (Auto / 100..3200)
-    let iso_vals = [0, 100, 200, 400, 800, 1600, 3200];
-    let iso_cur = st.ctl_iso.get();
-    let iso_idx = iso_vals.iter().position(|&v| v == iso_cur).unwrap_or(0);
-    let st_iso = st.clone();
-    let seg_iso = widgets::choices(
-        &["Auto", "100", "200", "400", "800", "1600", "3200"],
-        Some(iso_idx),
-        move |idx| {
-        if !connected {
-            return;
-        }
-        if let Some(&v) = iso_vals.get(idx) {
-            st_iso.ctl_iso.set(v);
-            send_cam_adv(&st_iso);
-            st_iso.bump();
-        }
-    },
-        t,
-    );
 
     // Anti-parpadeo (50 Hz Argentina / 60 Hz)
     let ab_cur = st.ctl_antibanding.borrow().clone();
@@ -1162,15 +1045,39 @@ pub fn camera_rows(st: &Rc<UiState>, t: &UpliftoTokens) -> CameraRows {
         focus: widgets::form_row("Enfoque", Box::new(focus_row), None, t),
         focus_dist: (focus_mode_cur == "manual")
             .then(|| widgets::form_row("Distancia", Box::new(focus_dist_row), None, t)),
-        iso: widgets::form_row("ISO", seg_iso, None, t),
-        exposure: widgets::form_row("Exposición", Box::new(ev_row), None, t),
-        white_balance: widgets::form_row("Bal. blancos", seg_wb, None, t),
         antibanding: widgets::form_row("Anti-parpadeo", seg_ab, None, t),
         noise: widgets::form_row("Red. ruido", seg_nr, None, t),
         torch: chk_torch,
-        ae_lock: chk_ae,
         stabilization: chk_stab,
     }
+}
+
+/// Balance de blancos del teléfono; `can_mix` agrega el manual, en kelvin.
+pub fn white_balance_row(st: &Rc<UiState>, can_mix: bool, t: &UpliftoTokens) -> BoxedWidget {
+    const MODES: [(&str, &str); 7] = [
+        ("auto", "Auto"),
+        ("daylight", "Día"),
+        ("cloudy", "Nublado"),
+        ("incandescent", "Tungsteno"),
+        ("fluorescent", "Fluorescente"),
+        ("shade", "Sombra"),
+        ("manual", "Manual"),
+    ];
+    let offered = &MODES[..if can_mix { 7 } else { 6 }];
+    let labels: Vec<&str> = offered.iter().map(|m| m.1).collect();
+    let current = offered.iter().position(|m| m.0 == *st.ctl_wb.borrow());
+    let st_wb = st.clone();
+    let pick = widgets::choices(
+        &labels,
+        current.or(Some(0)),
+        move |idx| {
+            *st_wb.ctl_wb.borrow_mut() = MODES[idx].0.to_string();
+            send_cam_adv(&st_wb);
+            st_wb.bump();
+        },
+        t,
+    );
+    widgets::form_row("Bal. blancos", pick, None, t)
 }
 
 pub fn mic_input_row(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {

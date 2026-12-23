@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.params.ColorSpaceTransform
 import android.media.MediaCodec
 import android.os.Build
 import android.util.Range
@@ -51,9 +52,20 @@ data class CameraDesc(
     val isoMax: Int,
     val hasOis: Boolean,
     val hasEis: Boolean,
+    val manual: ManualCaps,
 ) {
     fun toLensCaps(): LensCaps = LensCaps(sizes, fpsValues, sizes43)
 }
+
+/** Lo que la lente deja manejar a mano. */
+data class ManualCaps(
+    /** Vacío si no admite ISO y velocidad a mano. */
+    val shutterNs: LongRange = LongRange.EMPTY,
+    val iso: IntRange = 100..3200,
+    val evStep: Float = 1f / 6,
+    /** Para pasar de kelvin a ganancias; null si no admite balance de blancos a mano. */
+    val color: SensorColor? = null,
+)
 
 /** Consulta a Camera2 qué cámaras, lentes, resoluciones y controles pro soporta el teléfono. */
 object CameraCaps {
@@ -96,6 +108,37 @@ object CameraCaps {
             fpsValues = fps.ifEmpty { listOf(30) },
             sizes43 = sizes43.ifEmpty { FALLBACK.sizes43 },
         )
+    }
+
+    private fun manualCaps(chars: CameraCharacteristics): ManualCaps {
+        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+        val shutter = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            ?.takeIf { CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps }
+        val iso = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        fun matrix(key: CameraCharacteristics.Key<ColorSpaceTransform>) = chars.get(key)?.let { m ->
+            FloatArray(9) { m.getElement(it % 3, it / 3).toFloat() }
+        }
+        val color = if (CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING in caps) {
+            val first = matrix(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)
+            val light1 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1)
+            val second = matrix(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2)
+            val light2 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt()
+            if (first == null || light1 == null) null else SensorColor(first, light1, second ?: first, light2 ?: light1)
+        } else {
+            null
+        }
+        return ManualCaps(
+            shutterNs = shutter?.let { it.lower..it.upper } ?: LongRange.EMPTY,
+            iso = iso?.let { it.lower..it.upper } ?: 100..3200,
+            evStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: (1f / 6),
+            color = color,
+        )
+    }
+
+    fun manual(context: Context, cameraId: String, front: Boolean): ManualCaps = try {
+        (characteristicsById(context, cameraId) ?: characteristics(context, front))?.let(::manualCaps) ?: ManualCaps()
+    } catch (e: Exception) {
+        ManualCaps()
     }
 
     private fun characteristicsById(context: Context, cameraId: String): CameraCharacteristics? = try {
@@ -192,6 +235,7 @@ object CameraCaps {
                     isoMax = isoMax,
                     hasOis = hasOis,
                     hasEis = hasEis,
+                    manual = manualCaps(chars),
                 )
             )
         }

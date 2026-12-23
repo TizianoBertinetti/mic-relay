@@ -13,7 +13,7 @@ use crate::mic;
 use crate::ui::device::Device;
 use crate::ui::theme::UpliftoTokens;
 use crate::ui::{
-    page_camera, page_log, page_mic, page_phone, page_settings, page_speaker, page_voice, phone,
+    page_camera, page_log, page_mic, page_phone, page_pro, page_settings, page_speaker, page_voice, phone,
     phone_update,     widgets, Stage, UiState,
 };
 use crate::video;
@@ -286,8 +286,23 @@ fn row_body(st: &Rc<UiState>, t: &UpliftoTokens, row: Row, pad: f32) -> BoxedWid
         Row::System => page_settings::basic(st, t),
     };
     if row != Row::Speaker {
+        let mut folds = Flex::row().gap(8.0);
+        if row == Row::Camera {
+            let pro = st.pro_open.get();
+            let st_pro = st.clone();
+            folds = folds.child(Box::new(Button::styled(
+                ButtonVariant::Secondary,
+                ButtonSize::Sm,
+                if pro { "Cerrar Pro" } else { "Pro" },
+                ButtonState::Normal,
+                move || st_pro.pro_open.set(!pro),
+            )));
+            if pro {
+                items.extend(page_pro::build(st, t));
+            }
+        }
         let st_more = st.clone();
-        items.push(Box::new(Flex::row().child(Box::new(Button::styled(
+        items.push(Box::new(folds.child(Box::new(Button::styled(
             ButtonVariant::Secondary,
             ButtonSize::Sm,
             if more { "Menos ajustes" } else { "Más ajustes" },

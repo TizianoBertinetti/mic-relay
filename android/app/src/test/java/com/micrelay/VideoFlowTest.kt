@@ -8,6 +8,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VideoFlowTest {
+    @Test
+    fun goingManualKeepsTheBrightness() {
+        fun exposure(iso: Int, shutterNs: Long, light: Float = 2f, fps: Int = 30, ab: String = "auto") =
+            CameraTiming.manualExposure(iso, shutterNs, light, fps, 100..16000, 100_000L..160_000_000L, ab)
+        assertEquals(400 to 5_000_000L, exposure(400, 0)) // 400 por 5 ms = 2
+        assertEquals(500, exposure(0, 4_000_000).first)
+        assertEquals(800 to 1_000_000L, exposure(800, 1_000_000))
+        // Nunca más largo que un cuadro, aunque falte luz
+        assertEquals(16_666_666L, exposure(100, 0, light = 50f, fps = 60).second)
+        assertEquals(30_000_000L, exposure(100, 0, light = 50f, ab = "50hz").second)
+        assertEquals(33_333_333L, exposure(100, 900_000_000).second)
+        // Sin medición previa, algo razonable
+        assertEquals(400, exposure(0, 10_000_000, light = 0f).first)
+        assertEquals(16000, exposure(0, 100_000, light = 50f).first)
+    }
+
     private val ms = 1_000_000L
 
     private fun packet(id: Int, atMs: Long, flags: Int = 0) = SendQueue.Packet(byteArrayOf(id.toByte()), flags, atMs * ms)

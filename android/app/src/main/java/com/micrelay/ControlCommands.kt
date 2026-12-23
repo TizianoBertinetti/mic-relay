@@ -18,6 +18,8 @@ object ControlCommands {
         mode: String? = null,
         mic: String? = null,
         quality: String? = null,
+        shutterUs: Long? = null,
+        whiteK: Int? = null,
         action: String = "",
     ): String? = when {
         action !in ACTIONS -> "Acción desconocida: $action"
@@ -25,6 +27,8 @@ object ControlCommands {
         fps != null && fps !in FPS -> "Cuadros por segundo no permitidos: $fps"
         codec != null && codec !in CODECS -> "Códec no permitido: $codec"
         quality != null && quality !in AutoQuality.MODES -> "Calidad no permitida: $quality"
+        shutterUs != null && shutterUs !in 0L..1_000_000L -> "Velocidad no permitida: $shutterUs"
+        whiteK != null && whiteK !in ManualColor.KELVIN -> "Temperatura no permitida: $whiteK"
         mode != null && mode !in MODES -> "Modo de audio no permitido: $mode"
         mic != null && (mic.length > MAX_MIC_KEY || mic.any { it.isISOControl() }) -> "Entrada de micrófono no válida"
         else -> null

@@ -25,6 +25,8 @@ use image::{ColorType, ImageFormat};
 use crate::auth::SecureSocket;
 use crate::mf_decoder::{MfCodec, MfVideoDecoder};
 use crate::net_common::{Emit, EngineEvent, TcpChannelServer, AUTH_FAIL, DEAD_PEER_TIMEOUT};
+use crate::color::{self, Grader, Look};
+use crate::sharpen;
 use crate::scaler::{Framing, Scaler, YuvColor};
 
 pub const MAGIC_V1: &[u8; 4] = b"CAM1";
@@ -418,56 +420,6 @@ fn make_idle_rgb(w: u32, h: u32) -> Vec<u8> {
     buf
 }
 
-fn build_bc_lut(brightness: i32, contrast: i32) -> [u8; 256] {
-    let b = brightness as f32 * 2.0; // -100..+100
-    let c = (100.0 + contrast as f32) / 100.0; // 0.5..1.5
-    let mut lut = [0u8; 256];
-    for (i, out) in lut.iter_mut().enumerate() {
-        let v = ((i as f32 - 128.0) * c + 128.0 + b).round().clamp(0.0, 255.0);
-        *out = v as u8;
-    }
-    lut
-}
-
-fn apply_color_adjust(
-    canvas: &mut [u8],
-    brightness: i32,
-    contrast: i32,
-    saturation: i32,
-    temp: i32,
-) {
-    if brightness == 0 && contrast == 0 && saturation == 0 && temp == 0 {
-        return;
-    }
-    let has_bc = brightness != 0 || contrast != 0;
-    let lut = if has_bc {
-        build_bc_lut(brightness, contrast)
-    } else {
-        [0u8; 256]
-    };
-    let sat_fp = ((100 + saturation * 2).clamp(0, 200) * 256) / 100; // 256 = 1.0x
-    let r_shift = (temp * 3) / 4; // -37..+37
-    let b_shift = -r_shift;
-    for px in canvas.chunks_exact_mut(3) {
-        let mut r = if has_bc { lut[px[0] as usize] } else { px[0] } as i32;
-        let mut g = if has_bc { lut[px[1] as usize] } else { px[1] } as i32;
-        let mut b = if has_bc { lut[px[2] as usize] } else { px[2] } as i32;
-        if temp != 0 {
-            r = (r + r_shift).clamp(0, 255);
-            b = (b + b_shift).clamp(0, 255);
-        }
-        if saturation != 0 {
-            let luma = (77 * r + 150 * g + 29 * b) >> 8;
-            r = (luma + (((r - luma) * sat_fp) >> 8)).clamp(0, 255);
-            g = (luma + (((g - luma) * sat_fp) >> 8)).clamp(0, 255);
-            b = (luma + (((b - luma) * sat_fp) >> 8)).clamp(0, 255);
-        }
-        px[0] = r as u8;
-        px[1] = g as u8;
-        px[2] = b as u8;
-    }
-}
-
 /// Límite de cuadros por segundo. Si la fuente ya viene al ritmo pedido (o hasta un 10 % más) pasa todo:
 /// comparar cada cuadro contra un reloj tiraba los que llegaban apenas antes por el temblor de la red.
 #[derive(Default)]
@@ -545,10 +497,9 @@ struct Inner {
     pan_x: AtomicI32,
     pan_y: AtomicI32,
     ptz_smooth: Mutex<(f32, f32, f32)>, // (zoom, pan_x, pan_y) interpolados
-    brightness: AtomicI32,
-    contrast: AtomicI32,
-    saturation: AtomicI32,
-    temp: AtomicI32,
+    look: Mutex<(Look, Grader)>,
+    /// Porcentaje de la imagen sin detalle por exceso de luz.
+    clipped_pct: AtomicU32,
     sharpness: AtomicI32,
     paused: AtomicBool,
     frozen: AtomicBool,
@@ -741,13 +692,11 @@ impl Inner {
         };
         let mut canvas = self.take_canvas();
         draw(&mut self.scaler.lock().unwrap(), &fr, &mut canvas);
-        apply_color_adjust(
-            &mut canvas,
-            self.brightness.load(Ordering::Relaxed),
-            self.contrast.load(Ordering::Relaxed),
-            self.saturation.load(Ordering::Relaxed),
-            self.temp.load(Ordering::Relaxed),
-        );
+        self.clipped_pct.store(color::clipped_pct(&canvas), Ordering::Relaxed);
+        {
+            let (look, grader) = &mut *self.look.lock().unwrap();
+            grader.apply(&mut canvas, ow as usize, *look);
+        }
         self.publish_canvas(ow, oh, canvas);
     }
 }
@@ -773,10 +722,8 @@ impl VideoEngine {
                 pan_x: AtomicI32::new(0),
                 pan_y: AtomicI32::new(0),
                 ptz_smooth: Mutex::new((100.0, 0.0, 0.0)),
-                brightness: AtomicI32::new(0),
-                contrast: AtomicI32::new(0),
-                saturation: AtomicI32::new(0),
-                temp: AtomicI32::new(0),
+                look: Mutex::new(Default::default()),
+                clipped_pct: AtomicU32::new(0),
                 sharpness: AtomicI32::new(0),
                 paused: AtomicBool::new(false),
                 frozen: AtomicBool::new(false),
@@ -844,29 +791,13 @@ impl VideoEngine {
         self.set_pan(pan_x, pan_y);
     }
 
-    pub fn set_color_adjust(
-        &self,
-        brightness: i32,
-        contrast: i32,
-        saturation: i32,
-        temp: i32,
-        sharpness: i32,
-    ) {
-        self.inner
-            .brightness
-            .store(brightness.clamp(-50, 50), Ordering::Relaxed);
-        self.inner
-            .contrast
-            .store(contrast.clamp(-50, 50), Ordering::Relaxed);
-        self.inner
-            .saturation
-            .store(saturation.clamp(-50, 50), Ordering::Relaxed);
-        self.inner
-            .temp
-            .store(temp.clamp(-50, 50), Ordering::Relaxed);
-        self.inner
-            .sharpness
-            .store(sharpness.clamp(crate::sharpen::AUTO, 100), Ordering::Relaxed);
+    pub fn set_look(&self, look: Look, sharpness: i32) {
+        self.inner.look.lock().unwrap().0 = look;
+        self.inner.sharpness.store(sharpness.clamp(sharpen::AUTO, 100), Ordering::Relaxed);
+    }
+
+    pub fn clipped_pct(&self) -> u32 {
+        self.inner.clipped_pct.load(Ordering::Relaxed)
     }
 
     pub fn set_paused(&self, paused: bool) {

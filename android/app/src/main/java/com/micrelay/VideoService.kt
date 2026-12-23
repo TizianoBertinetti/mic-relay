@@ -15,6 +15,8 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.ColorSpaceTransform
+import android.hardware.camera2.params.RggbChannelVector
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
@@ -96,6 +98,10 @@ class VideoService : LifecycleService() {
         const val EXTRA_ANTIBANDING = "antibanding"
         const val EXTRA_NR_MODE = "nr_mode"
         const val EXTRA_ISO = "iso"
+        const val EXTRA_SHUTTER_US = "shutter_us"
+        const val EXTRA_AWB_LOCK = "awb_lock"
+        const val EXTRA_WB_K = "wb_k"
+        const val EXTRA_WB_TINT = "wb_tint"
 
         const val CODEC_JPEG = 0
         const val CODEC_H264 = 1
@@ -113,6 +119,12 @@ class VideoService : LifecycleService() {
 
         private val _state = MutableStateFlow(StreamState())
         val state: StateFlow<StreamState> = _state
+
+        /** Lo que la cámara está usando de verdad; null si no transmite. [focus] va de 0 (lejos) a 1 (cerca). */
+        class Live(val iso: Int, val shutterNs: Long, val focus: Float)
+
+        @Volatile var live: Live? = null
+            private set
 
         /** Lo que eligió el modo automático en esta transmisión, en palabras; vacío si no hay o es manual. */
         @Volatile var autoText = ""
@@ -158,6 +170,13 @@ class VideoService : LifecycleService() {
     @Volatile private var antibandingMode = "auto"
     @Volatile private var nrMode = "auto"
     @Volatile private var manualIso = 0
+    @Volatile private var manualShutterNs = 0L
+    @Volatile private var awbLocked = false
+    @Volatile private var whiteK = 5000
+    @Volatile private var whiteTint = 0
+    private var manual = ManualCaps()
+    /** Pasa el color del sensor a sRGB: sale del balance automático y hace falta para el manual. */
+    @Volatile private var colorTransform: ColorSpaceTransform? = null
     private var minFocusDist = 0f
     private var target = ""
     @Volatile private var rotation = 0
@@ -241,6 +260,7 @@ class VideoService : LifecycleService() {
             if (intent.hasExtra(EXTRA_ANTIBANDING)) antibandingMode = intent.getStringExtra(EXTRA_ANTIBANDING) ?: antibandingMode
             if (intent.hasExtra(EXTRA_NR_MODE)) nrMode = intent.getStringExtra(EXTRA_NR_MODE) ?: nrMode
             if (intent.hasExtra(EXTRA_ISO)) manualIso = intent.getIntExtra(EXTRA_ISO, manualIso).coerceAtLeast(0)
+            readManual(intent)
             if (intent.hasExtra(EXTRA_BITRATE_PROFILE)) {
                 val bp = intent.getStringExtra(EXTRA_BITRATE_PROFILE) ?: bitrateProfile
                 if (bp != bitrateProfile) {
@@ -298,8 +318,18 @@ class VideoService : LifecycleService() {
         antibandingMode = intent?.getStringExtra(EXTRA_ANTIBANDING) ?: "auto"
         nrMode = intent?.getStringExtra(EXTRA_NR_MODE) ?: "auto"
         manualIso = intent?.getIntExtra(EXTRA_ISO, 0)?.coerceAtLeast(0) ?: 0
+        manualShutterNs = 0
+        awbLocked = false
+        intent?.let(::readManual)
         startStreaming(host.trim(), port)
         return START_NOT_STICKY
+    }
+
+    private fun readManual(intent: Intent) {
+        if (intent.hasExtra(EXTRA_SHUTTER_US)) manualShutterNs = intent.getLongExtra(EXTRA_SHUTTER_US, 0) * 1000
+        if (intent.hasExtra(EXTRA_AWB_LOCK)) awbLocked = intent.getBooleanExtra(EXTRA_AWB_LOCK, false)
+        if (intent.hasExtra(EXTRA_WB_K)) whiteK = intent.getIntExtra(EXTRA_WB_K, 5000)
+        if (intent.hasExtra(EXTRA_WB_TINT)) whiteTint = intent.getIntExtra(EXTRA_WB_TINT, 0)
     }
 
     override fun onDestroy() {
@@ -366,6 +396,7 @@ class VideoService : LifecycleService() {
             stopEncoder()
         }
         autoText = ""
+        live = null
         _state.value = StreamState(Phase.IDLE)
     }
 
@@ -417,6 +448,13 @@ class VideoService : LifecycleService() {
             if (result.frameNumber % 15 != 0L) return
             val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: return
             val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return
+            val focus = if (minFocusDist > 0f) (result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f) / minFocusDist else 0f
+            live = Live(iso, exposure, focus.coerceIn(0f, 1f))
+            result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let {
+                if (result.get(CaptureResult.CONTROL_AWB_MODE) != CaptureResult.CONTROL_AWB_MODE_OFF) colorTransform = it
+            }
+            // A mano, lo que junta la cámara no dice cuánta luz hay
+            if (result.get(CaptureResult.CONTROL_AE_MODE) == CaptureResult.CONTROL_AE_MODE_OFF) return
             val boost = result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100
             light = iso * (boost / 100f) * (exposure / 1e9f)
         }
@@ -455,6 +493,7 @@ class VideoService : LifecycleService() {
             sensorFps = range?.upper ?: 0
             hasOis = CameraCaps.hasOis(this, cameraId, front)
             minFocusDist = CameraCaps.minFocusDistance(this, cameraId, front)
+            manual = CameraCaps.manual(this, cameraId, front)
             val camera = if (cameraId.isNotBlank()) {
                 val wantedId = cameraId
                 val wantedFacing = if (front) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
@@ -483,7 +522,7 @@ class VideoService : LifecycleService() {
                     val builder = Preview.Builder().setResolutionSelector(selector)
                     val interop = Camera2Interop.Extender(builder)
                     range?.let { interop.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
-                    if (quality != AutoQuality.MANUAL) interop.setSessionCaptureCallback(lightMeter)
+                    interop.setSessionCaptureCallback(lightMeter)
                     val preview = builder.build()
                     preview.setSurfaceProvider(analysisExecutor, ::onSurfaceRequest)
                     boundCamera = provider.bindToLifecycle(this, camera, preview)
@@ -533,7 +572,8 @@ class VideoService : LifecycleService() {
                 cam.cameraControl.enableTorch(torchEnabled)
             }
         }
-        if (manualIso <= 0) {
+        val byHand = (manualIso > 0 || manualShutterNs > 0) && !manual.shutterNs.isEmpty()
+        if (!byHand) {
             runCatching {
                 val exp = cam.cameraInfo.exposureState
                 if (exp.isExposureCompensationSupported) {
@@ -543,7 +583,10 @@ class VideoService : LifecycleService() {
             }
         }
         runCatching {
-            val awb = when (wbMode) {
+            val white = if (wbMode == "manual") manual.color?.let { ManualColor.gains(it, whiteK, whiteTint) } else null
+            val transform = colorTransform
+            val awb = when (if (white != null && transform != null) "manual" else wbMode) {
+                "manual" -> if (white == null || transform == null) CaptureRequest.CONTROL_AWB_MODE_AUTO else CaptureRequest.CONTROL_AWB_MODE_OFF
                 "daylight" -> CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT
                 "cloudy" -> CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT
                 "incandescent" -> CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT
@@ -578,21 +621,29 @@ class VideoService : LifecycleService() {
             }
             val builder = CaptureRequestOptions.Builder()
                 .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, awb)
-                .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, aeLockEnabled)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, awbLocked)
                 .setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, stab)
                 .setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, ois)
                 .setCaptureRequestOption(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, ab)
                 .setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, nr)
                 .setCaptureRequestOption(CaptureRequest.EDGE_MODE, edge)
 
-            if (manualIso > 0) {
+            if (white != null && transform != null) {
+                builder
+                    .setCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+                    .setCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_TRANSFORM, transform)
+                    .setCaptureRequestOption(
+                        CaptureRequest.COLOR_CORRECTION_GAINS, RggbChannelVector(white[0], white[1], white[1], white[2]),
+                    )
+            }
+            if (byHand) {
+                val (iso, shutter) = CameraTiming.manualExposure(
+                    manualIso, manualShutterNs, light, activeFps, manual.iso, manual.shutterNs, antibandingMode,
+                )
                 builder
                     .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-                    .setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, manualIso)
-                    .setCaptureRequestOption(
-                        CaptureRequest.SENSOR_EXPOSURE_TIME,
-                        CameraTiming.manualExposureNs(activeFps.coerceIn(15, 60), antibandingMode),
-                    )
+                    .setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                    .setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, shutter)
                     // Sin exposición automática el rango de fps no rige: el ritmo sale de acá
                     .setCaptureRequestOption(CaptureRequest.SENSOR_FRAME_DURATION, 1_000_000_000L / activeFps)
             } else {

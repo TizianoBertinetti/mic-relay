@@ -268,6 +268,12 @@ class ControlService : Service() {
                     .put("ev_range", JSONArray(listOf(cam.evMin, cam.evMax)))
                     .put("min_focus_dist", cam.minFocusDist.toDouble())
                     .put("iso_range", JSONArray(listOf(cam.isoMin, cam.isoMax)))
+                    .put("ev_step", cam.manual.evStep.toDouble())
+                    .put("wb_manual", cam.manual.color != null)
+                    .apply {
+                        val shutter = cam.manual.shutterNs
+                        if (!shutter.isEmpty()) put("shutter_range_us", JSONArray(listOf(shutter.first / 1000, shutter.last / 1000)))
+                    }
                     .put("has_ois", cam.hasOis)
                     .put("has_eis", cam.hasEis)
             }
@@ -318,9 +324,16 @@ class ControlService : Service() {
                     .put("antibanding", prefs.getString(Prefs.CAM_ANTIBANDING, "auto"))
                     .put("nr_mode", prefs.getString(Prefs.CAM_NR_MODE, "auto"))
                     .put("iso", prefs.getInt(Prefs.CAM_ISO, 0))
+                    .put("shutter_us", prefs.getLong(Prefs.CAM_SHUTTER_US, 0))
+                    .put("awb_lock", prefs.getBoolean(Prefs.CAM_AWB_LOCK, false))
+                    .put("wb_k", prefs.getInt(Prefs.CAM_WB_K, 5000))
+                    .put("wb_tint", prefs.getInt(Prefs.CAM_WB_TINT, 0))
                     .put("black_screen", AppState.blackScreen.value),
             )
             .put("cam_auto", autoText(prefs))
+            .put("cam_live", VideoService.live?.let {
+                JSONObject().put("iso", it.iso).put("shutter_us", it.shutterNs / 1000).put("focus", it.focus.toDouble())
+            })
             .put("battery", readBattery())
             .put("visible", AppState.visible)
     }
@@ -349,6 +362,8 @@ class ControlService : Service() {
             codec = if (cmd.has("codec")) cmd.optString("codec") else null,
             mode = if (cmd.has("mode")) cmd.optString("mode") else null,
             mic = if (cmd.has("mic")) cmd.optString("mic") else null,
+            shutterUs = if (cmd.has("shutter_us")) cmd.optLong("shutter_us", -1) else null,
+            whiteK = if (cmd.has("wb_k")) cmd.optInt("wb_k", -1) else null,
             quality = if (cmd.has("quality")) cmd.optString("quality") else null,
             action = action,
         )?.let { return result(false, it) }
@@ -392,7 +407,7 @@ class ControlService : Service() {
                 if (cmd.has("zoom")) edit.putFloat(Prefs.CAM_ZOOM, cmd.getDouble("zoom").toFloat().coerceIn(0f, 1f))
                 if (cmd.has("torch")) edit.putBoolean(Prefs.CAM_TORCH, cmd.getBoolean("torch"))
                 if (cmd.has("ae_lock")) edit.putBoolean(Prefs.CAM_AE_LOCK, cmd.getBoolean("ae_lock"))
-                if (cmd.has("ev")) edit.putInt(Prefs.CAM_EV, cmd.getInt("ev").coerceIn(-12, 12))
+                if (cmd.has("ev")) edit.putInt(Prefs.CAM_EV, cmd.getInt("ev").coerceIn(-60, 60))
                 if (cmd.has("wb")) edit.putString(Prefs.CAM_WB, cmd.getString("wb"))
                 if (cmd.has("stab")) edit.putBoolean(Prefs.CAM_STAB, cmd.getBoolean("stab"))
                 if (cmd.has("bitrate_profile")) edit.putString(Prefs.CAM_BITRATE_PROFILE, cmd.getString("bitrate_profile"))
@@ -400,7 +415,11 @@ class ControlService : Service() {
                 if (cmd.has("focus_dist")) edit.putFloat(Prefs.CAM_FOCUS_DIST, cmd.getDouble("focus_dist").toFloat().coerceIn(0f, 1f))
                 if (cmd.has("antibanding")) edit.putString(Prefs.CAM_ANTIBANDING, cmd.getString("antibanding"))
                 if (cmd.has("nr_mode")) edit.putString(Prefs.CAM_NR_MODE, cmd.getString("nr_mode"))
-                if (cmd.has("iso")) edit.putInt(Prefs.CAM_ISO, cmd.getInt("iso").coerceIn(0, 12800))
+                if (cmd.has("iso")) edit.putInt(Prefs.CAM_ISO, cmd.getInt("iso").coerceIn(0, 102_400))
+                if (cmd.has("shutter_us")) edit.putLong(Prefs.CAM_SHUTTER_US, cmd.getLong("shutter_us"))
+                if (cmd.has("awb_lock")) edit.putBoolean(Prefs.CAM_AWB_LOCK, cmd.getBoolean("awb_lock"))
+                if (cmd.has("wb_k")) edit.putInt(Prefs.CAM_WB_K, cmd.getInt("wb_k"))
+                if (cmd.has("wb_tint")) edit.putInt(Prefs.CAM_WB_TINT, cmd.getInt("wb_tint").coerceIn(-100, 100))
                 edit.apply()
                 val running = VideoService.state.value.phase != Phase.IDLE
                 if (action == "set" && !running) return result(true, "Ajustes guardados")
@@ -427,6 +446,10 @@ class ControlService : Service() {
                         .putExtra(VideoService.EXTRA_ANTIBANDING, prefs.getString(Prefs.CAM_ANTIBANDING, "auto"))
                         .putExtra(VideoService.EXTRA_NR_MODE, prefs.getString(Prefs.CAM_NR_MODE, "auto"))
                         .putExtra(VideoService.EXTRA_ISO, prefs.getInt(Prefs.CAM_ISO, 0))
+                        .putExtra(VideoService.EXTRA_SHUTTER_US, prefs.getLong(Prefs.CAM_SHUTTER_US, 0))
+                        .putExtra(VideoService.EXTRA_AWB_LOCK, prefs.getBoolean(Prefs.CAM_AWB_LOCK, false))
+                        .putExtra(VideoService.EXTRA_WB_K, prefs.getInt(Prefs.CAM_WB_K, 5000))
+                        .putExtra(VideoService.EXTRA_WB_TINT, prefs.getInt(Prefs.CAM_WB_TINT, 0))
                     if (cmd.has("zoom_ratio")) {
                         adj.putExtra(VideoService.EXTRA_ZOOM_RATIO, cmd.getDouble("zoom_ratio").toFloat())
                     } else if (cmd.has("zoom")) {
@@ -463,6 +486,10 @@ class ControlService : Service() {
                     .putExtra(VideoService.EXTRA_ANTIBANDING, prefs.getString(Prefs.CAM_ANTIBANDING, "auto"))
                     .putExtra(VideoService.EXTRA_NR_MODE, prefs.getString(Prefs.CAM_NR_MODE, "auto"))
                     .putExtra(VideoService.EXTRA_ISO, prefs.getInt(Prefs.CAM_ISO, 0))
+                    .putExtra(VideoService.EXTRA_SHUTTER_US, prefs.getLong(Prefs.CAM_SHUTTER_US, 0))
+                    .putExtra(VideoService.EXTRA_AWB_LOCK, prefs.getBoolean(Prefs.CAM_AWB_LOCK, false))
+                    .putExtra(VideoService.EXTRA_WB_K, prefs.getInt(Prefs.CAM_WB_K, 5000))
+                    .putExtra(VideoService.EXTRA_WB_TINT, prefs.getInt(Prefs.CAM_WB_TINT, 0))
                 launch(intent, running, "la cámara")
             }
             "mic" -> {

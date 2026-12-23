@@ -12,7 +12,7 @@ use creamui::widgets::{
 
 use crate::ui::theme::UpliftoTokens;
 use crate::settings::Settings;
-use crate::ui::{phone, widgets, UiState, OBS_URL};
+use crate::ui::{page_pro, phone, widgets, UiState, OBS_URL};
 use crate::{sharpen, video};
 
 /// La imagen de la cámara con alto fijo.
@@ -140,7 +140,7 @@ pub fn use_auto_output(st: &UiState) {
     };
     st.video.set_out_height(0);
     apply_out_fps(&st.video, &s);
-    st.video.set_color_adjust(s.cam_brightness, s.cam_contrast, s.cam_saturation, s.cam_temp, s.cam_sharpness);
+    st.video.set_look(s.cam_look, s.cam_sharpness);
     st.schedule_save();
 }
 
@@ -198,7 +198,7 @@ pub fn basic(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
     rows
 }
 
-/// El resto, en tres pestañas.
+/// El resto, en dos pestañas.
 pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
     let s = st.settings.borrow().clone();
 
@@ -479,6 +479,9 @@ pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
                 sg.cam_pan_y = p.pan_y;
             }
             st_p.video.set_ptz(p.zoom_pct, p.pan_x, p.pan_y);
+            if let Some(pro) = p.pro {
+                page_pro::use_preset(&st_p, &pro);
+            }
             st_p.schedule_save();
             st_p.bump();
         },
@@ -489,6 +492,7 @@ pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
         &names,
         None,
         move |idx| {
+            let pro = page_pro::to_preset(&st_sv);
             let name = {
                 let mut sg = st_sv.settings.borrow_mut();
                 let (z, px, py) = (sg.cam_zoom_pct, sg.cam_pan_x, sg.cam_pan_y);
@@ -498,10 +502,11 @@ pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
                 slot.zoom_pct = z;
                 slot.pan_x = px;
                 slot.pan_y = py;
+                slot.pro = Some(pro);
                 slot.name.clone()
             };
             st_sv.schedule_save();
-            st_sv.show_message("ok", &format!("Encuadre guardado en «{name}»"));
+            st_sv.show_message("ok", &format!("Encuadre, color y ajustes Pro guardados en «{name}»"));
             st_sv.bump();
         },
         t,
@@ -554,77 +559,6 @@ pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
         }),
     );
 
-    let apply_color = |st_c: &Rc<UiState>| {
-        let sg = st_c.settings.borrow();
-        st_c.video.set_color_adjust(
-            sg.cam_brightness,
-            sg.cam_contrast,
-            sg.cam_saturation,
-            sg.cam_temp,
-            sg.cam_sharpness,
-        );
-    };
-
-    let st_bri = st.clone();
-    let bri_row = slider_row(
-        (s.cam_brightness + 50) as f32 / 100.0,
-        format!("{:+}", s.cam_brightness),
-        Box::new(move |v| {
-            st_bri.settings.borrow_mut().cam_brightness = (v * 100.0 - 50.0).round() as i32;
-            apply_color(&st_bri);
-            st_bri.schedule_save();
-            st_bri.bump();
-        }),
-    );
-
-    let st_con = st.clone();
-    let con_row = slider_row(
-        (s.cam_contrast + 50) as f32 / 100.0,
-        format!("{:+}", s.cam_contrast),
-        Box::new(move |v| {
-            st_con.settings.borrow_mut().cam_contrast = (v * 100.0 - 50.0).round() as i32;
-            apply_color(&st_con);
-            st_con.schedule_save();
-            st_con.bump();
-        }),
-    );
-
-    let st_sat = st.clone();
-    let sat_row = slider_row(
-        (s.cam_saturation + 50) as f32 / 100.0,
-        format!("{:+}", s.cam_saturation),
-        Box::new(move |v| {
-            st_sat.settings.borrow_mut().cam_saturation = (v * 100.0 - 50.0).round() as i32;
-            apply_color(&st_sat);
-            st_sat.schedule_save();
-            st_sat.bump();
-        }),
-    );
-
-    let st_tmp = st.clone();
-    let temp_row = slider_row(
-        (s.cam_temp + 50) as f32 / 100.0,
-        format!("{:+}", s.cam_temp),
-        Box::new(move |v| {
-            st_tmp.settings.borrow_mut().cam_temp = (v * 100.0 - 50.0).round() as i32;
-            apply_color(&st_tmp);
-            st_tmp.schedule_save();
-            st_tmp.bump();
-        }),
-    );
-
-    let st_shp = st.clone();
-    let sharp_row = slider_row(
-        s.cam_sharpness.max(0) as f32 / 100.0,
-        if s.cam_sharpness == sharpen::AUTO { "Auto".to_string() } else { format!("{} %", s.cam_sharpness) },
-        Box::new(move |v| {
-            st_shp.settings.borrow_mut().cam_sharpness = (v * 100.0).round() as i32;
-            apply_color(&st_shp);
-            st_shp.schedule_save();
-            st_shp.bump();
-        }),
-    );
-
     let st_fx_reset = st.clone();
     let btn_fx_reset = Button::styled(
         ButtonVariant::Tertiary,
@@ -637,14 +571,8 @@ pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
                 sg.cam_zoom_pct = 100;
                 sg.cam_pan_x = 0;
                 sg.cam_pan_y = 0;
-                sg.cam_brightness = 0;
-                sg.cam_contrast = 0;
-                sg.cam_saturation = 0;
-                sg.cam_temp = 0;
-                sg.cam_sharpness = sharpen::AUTO;
             }
             st_fx_reset.video.set_ptz(100, 0, 0);
-            st_fx_reset.video.set_color_adjust(0, 0, 0, 0, sharpen::AUTO);
             st_fx_reset.schedule_save();
             st_fx_reset.bump();
         },
@@ -655,7 +583,7 @@ pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
         vec![Box::new(btn_fx_reset)],
         vec![
             widgets::form_row("Usar", ptz_apply_row, None, t),
-            widgets::form_row("Guardar actual en", ptz_save_row, None, t),
+            widgets::form_row("Guardar actual en", ptz_save_row, Some("Guarda también el color y los ajustes Pro."), t),
             widgets::form_row("Zoom digital", zoom_row, None, t),
             widgets::form_row("Horizontal", pan_x_row, None, t),
             widgets::form_row("Vertical", pan_y_row, None, t),
@@ -670,48 +598,14 @@ pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
         t,
     );
     let viewer_panel = widgets::section("Visor", vec![], vec![chk_grid, chk_hide], t);
-    let color_panel = widgets::section(
-        "Color en la PC",
-        vec![],
-        vec![
-            widgets::form_row("Brillo", bri_row, None, t),
-            widgets::form_row("Contraste", con_row, None, t),
-            widgets::form_row("Saturación", sat_row, None, t),
-            widgets::form_row("Temperatura", temp_row, None, t),
-            widgets::form_row("Nitidez", sharp_row, None, t),
-        ],
-        t,
-    );
-
     let tab = st.cam_tab.get();
     let st_tab = st.clone();
     let tabs = SegmentedControl::new(tab, move |idx| st_tab.cam_tab.set(idx))
-        .option("Imagen")
         .option("Encuadre")
         .option("Salida");
     let mut out: Vec<BoxedWidget> = vec![Box::new(tabs)];
     match tab {
-        0 => {
-            if phone::is_connected(st) {
-                let r = phone::camera_rows(st, t);
-                out.push(widgets::section(
-                    "En el teléfono",
-                    vec![],
-                    vec![
-                        r.iso,
-                        r.exposure,
-                        r.white_balance,
-                        r.antibanding,
-                        r.noise,
-                        r.ae_lock,
-                        r.stabilization,
-                    ],
-                    t,
-                ));
-            }
-            out.push(color_panel);
-        }
-        1 => out.extend([framing_panel, viewer_panel]),
+        0 => out.extend([framing_panel, viewer_panel]),
         _ => {
             let (sw, sh) = st.video.source_size();
             let signal = if sw > 0 && sh > 0 {

@@ -40,4 +40,8 @@ object Prefs {
     const val CAM_ANTIBANDING = "cam_antibanding"
     const val CAM_NR_MODE = "cam_nr_mode"
     const val CAM_ISO = "cam_iso"
+    const val CAM_SHUTTER_US = "cam_shutter_us"
+    const val CAM_AWB_LOCK = "cam_awb_lock"
+    const val CAM_WB_K = "cam_wb_k"
+    const val CAM_WB_TINT = "cam_wb_tint"
 }

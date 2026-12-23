@@ -2,6 +2,7 @@
 
 pub mod device;
 pub mod page_camera;
+pub mod page_pro;
 pub mod page_guide;
 pub mod page_home;
 pub mod page_log;
@@ -128,6 +129,10 @@ pub struct UiState {
     pub ctl_antibanding: RefCell<String>,
     pub ctl_nr_mode: RefCell<String>,
     pub ctl_iso: Cell<i32>,
+    pub ctl_shutter_us: Cell<i64>,
+    pub ctl_awb_lock: Cell<bool>,
+    pub ctl_wb_k: Cell<i32>,
+    pub ctl_wb_tint: Cell<i32>,
     pub ptt_capturing: Cell<bool>,
     pub window_visible: Cell<bool>,
 
@@ -137,6 +142,8 @@ pub struct UiState {
     pub open_row: Signal<Option<Row>>,
     /// «Más ajustes» de la fila abierta.
     pub more_open: Signal<bool>,
+    /// «Pro» de la cámara.
+    pub pro_open: Signal<bool>,
     pub cam_tab: Signal<usize>,
     pub theme_mode: Signal<String>,
     pub rev: Signal<u64>,
@@ -238,6 +245,7 @@ impl UiState {
         let next = (self.open_row.peek() != Some(row)).then_some(row);
         self.open_row.set(next);
         self.more_open.set(false);
+        self.pro_open.set(false);
     }
 
     /// `true` si llega o sale señal por algún canal, aunque el control no esté conectado.
@@ -1230,13 +1238,7 @@ pub fn run_gui(start_minimized: bool) {
         initial_settings.cam_pan_x,
         initial_settings.cam_pan_y,
     );
-    video.set_color_adjust(
-        initial_settings.cam_brightness,
-        initial_settings.cam_contrast,
-        initial_settings.cam_saturation,
-        initial_settings.cam_temp,
-        initial_settings.cam_sharpness,
-    );
+    video.set_look(initial_settings.cam_look, initial_settings.cam_sharpness);
     video.set_out_height(initial_settings.cam_out_height);
     page_camera::apply_out_fps(&video, &initial_settings);
     if !initial_settings.cam_idle_image.is_empty() {
@@ -1347,6 +1349,10 @@ pub fn run_gui(start_minimized: bool) {
         ctl_antibanding: RefCell::new("auto".to_string()),
         ctl_nr_mode: RefCell::new("auto".to_string()),
         ctl_iso: Cell::new(0),
+        ctl_shutter_us: Cell::new(0),
+        ctl_awb_lock: Cell::new(false),
+        ctl_wb_k: Cell::new(5000),
+        ctl_wb_tint: Cell::new(0),
         ptt_capturing: Cell::new(false),
         window_visible: Cell::new(!start_minimized),
         view: Signal::new(if !initial_settings.has_paired {
@@ -1357,6 +1363,7 @@ pub fn run_gui(start_minimized: bool) {
         stage: Signal::new(Stage::Camera),
         open_row: Signal::new(Some(Row::Camera)),
         more_open: Signal::new(false),
+        pro_open: Signal::new(false),
         cam_tab: Signal::new(0),
         theme_mode: Signal::new(theme_mode_str),
         rev: Signal::new(0),

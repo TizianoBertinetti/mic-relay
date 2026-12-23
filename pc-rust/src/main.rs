@@ -19,6 +19,7 @@ mod mf_decoder;
 mod mic;
 mod net_common;
 mod phone_app;
+mod color;
 mod scaler;
 mod sharpen;
 mod settings;
