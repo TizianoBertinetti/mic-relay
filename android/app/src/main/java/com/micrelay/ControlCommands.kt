@@ -17,12 +17,14 @@ object ControlCommands {
         codec: String? = null,
         mode: String? = null,
         mic: String? = null,
+        quality: String? = null,
         action: String = "",
     ): String? = when {
         action !in ACTIONS -> "Acción desconocida: $action"
         height != null && height !in HEIGHTS -> "Resolución no permitida: $height"
         fps != null && fps !in FPS -> "Cuadros por segundo no permitidos: $fps"
         codec != null && codec !in CODECS -> "Códec no permitido: $codec"
+        quality != null && quality !in AutoQuality.MODES -> "Calidad no permitida: $quality"
         mode != null && mode !in MODES -> "Modo de audio no permitido: $mode"
         mic != null && (mic.length > MAX_MIC_KEY || mic.any { it.isISOControl() }) -> "Entrada de micrófono no válida"
         else -> null

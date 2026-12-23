@@ -10,8 +10,11 @@ import android.content.pm.ServiceInfo
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.YuvImage
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
@@ -76,6 +79,7 @@ class VideoService : LifecycleService() {
         const val EXTRA_CAMERA_ID = "camera_id"
         const val EXTRA_ASPECT = "aspect"
         const val EXTRA_FRONT = "front"
+        const val EXTRA_QUALITY = "quality"
         const val EXTRA_HEIGHT = "height"
         const val EXTRA_FPS = "fps"
         const val EXTRA_CODEC = "codec"
@@ -109,6 +113,10 @@ class VideoService : LifecycleService() {
 
         private val _state = MutableStateFlow(StreamState())
         val state: StateFlow<StreamState> = _state
+
+        /** Lo que eligió el modo automático en esta transmisión, en palabras; vacío si no hay o es manual. */
+        @Volatile var autoText = ""
+            private set
     }
 
     /** Conexión viva: la usan el analizador/codificador para escribir paquetes. */
@@ -169,6 +177,15 @@ class VideoService : LifecycleService() {
     private var statFrames = 0
     private var statBytes = 0L
     private var statStartNs = 0L
+
+    // Calidad automática
+    private var quality = AutoQuality.MANUAL
+    private var lens = CameraCaps.FALLBACK
+    private var guard = AutoGuard()
+    private var usableCodecs = Encoders.preferred
+    private var hasFineModes = false
+    /** ISO por segundos de exposición que está usando la cámara: mide cuánta luz falta. */
+    @Volatile private var light = 0f
 
     // JPEG
     private val jpegClock = FrameClock()
@@ -258,9 +275,16 @@ class VideoService : LifecycleService() {
         front = intent?.getBooleanExtra(EXTRA_FRONT, false) ?: false
         targetHeight = intent?.getIntExtra(EXTRA_HEIGHT, 720) ?: 720
         targetFps = (intent?.getIntExtra(EXTRA_FPS, 30) ?: 30).coerceIn(1, 120)
-        activeFps = CameraTiming.coolFps(targetFps, thermalStatus())
         codec = intent?.getIntExtra(EXTRA_CODEC, CODEC_H264) ?: CODEC_H264
         codecNote = ""
+        quality = intent?.getStringExtra(EXTRA_QUALITY)?.takeIf { it in AutoQuality.MODES } ?: AutoQuality.MANUAL
+        lens = CameraCaps.queryById(this, cameraId, front)
+        hasFineModes = CameraCaps.hasFineModes(this, cameraId, front)
+        usableCodecs = Encoders.preferred
+        guard = AutoGuard().apply { onHeat(thermalStatus()) }
+        light = 0f
+        if (quality == AutoQuality.MANUAL) autoText = "" else applyPick()
+        activeFps = CameraTiming.coolFps(targetFps, thermalStatus())
         zoomRatio = intent?.getFloatExtra(EXTRA_ZOOM, 0f) ?: 0f
         zoomRatioExact = intent?.getFloatExtra(EXTRA_ZOOM_RATIO, 0f) ?: 0f
         torchEnabled = intent?.getBooleanExtra(EXTRA_TORCH, false) ?: false
@@ -341,6 +365,7 @@ class VideoService : LifecycleService() {
             cameraProvider = null
             stopEncoder()
         }
+        autoText = ""
         _state.value = StreamState(Phase.IDLE)
     }
 
@@ -351,11 +376,50 @@ class VideoService : LifecycleService() {
 
     /** Con el celular muy caliente baja los fps antes de que el sistema corte la cámara; al enfriarse vuelve. */
     private fun onThermalStatus(status: Int) {
+        if (guard.onHeat(status) && quality != AutoQuality.MANUAL) return replan()
         val fps = CameraTiming.coolFps(targetFps, status)
         // Recién sube cuando se enfrió de verdad: si no, estaría cambiando a cada rato
         if (!running || fps == activeFps || (fps > activeFps && status > PowerManager.THERMAL_STATUS_LIGHT)) return
         activeFps = fps
         if (!parked) bindCamera()
+    }
+
+    /** Pone lo que corresponde a las condiciones de ahora. Devuelve si hay que rearmar la cámara. */
+    private fun applyPick(): Boolean {
+        val pick = autoPick(quality, lens, aspect, usableCodecs, guard.limits)
+        autoText = describe(pick)
+        val fps = CameraTiming.coolFps(pick.fps, guard.limits.heat)
+        if (pick.size.height == targetHeight && fps == activeFps && pick.codec == codec) return false
+        targetHeight = pick.size.height
+        targetFps = pick.fps
+        activeFps = fps
+        codec = pick.codec
+        return true
+    }
+
+    private fun replan() {
+        if (!running) return
+        if (!applyPick()) applyCameraControls() else if (!parked) bindCamera()
+    }
+
+    /** Un códec que no se puede usar acá o en la PC. Devuelve el que sigue, o null si ya no queda ninguno. */
+    private fun skipCodec(bad: Int): Int? {
+        if (quality == AutoQuality.MANUAL) return VideoPackets.fallback(bad)
+        if (bad == CODEC_JPEG) return null
+        usableCodecs = usableCodecs - bad
+        applyPick()
+        return codec
+    }
+
+    /** Anota cuánta luz junta la cámara; alcanza con mirar un cuadro cada tanto. */
+    private val lightMeter = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            if (result.frameNumber % 15 != 0L) return
+            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: return
+            val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return
+            val boost = result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100
+            light = iso * (boost / 100f) * (exposure / 1e9f)
+        }
     }
 
     private fun parkCamera() {
@@ -376,9 +440,10 @@ class VideoService : LifecycleService() {
         future.addListener({
             if (!running || parked) return@addListener
             val provider = future.get()
+            guard.restarted()
             cameraProvider = provider
             val is43 = aspect == "4:3"
-            val size = CameraCaps.queryById(this, cameraId, front).sizeFor(targetHeight, aspect)
+            val size = lens.sizeFor(targetHeight, aspect)
             val fallbackW = if (is43) targetHeight * 4 / 3 else targetHeight * 16 / 9
             val requested = Size(size?.width ?: fallbackW, size?.height ?: targetHeight)
             val aspectRatio = if (is43) AspectRatio.RATIO_4_3 else AspectRatio.RATIO_16_9
@@ -416,9 +481,9 @@ class VideoService : LifecycleService() {
                 provider.unbindAll()
                 if (codec == CODEC_H264 || codec == CODEC_HEVC) {
                     val builder = Preview.Builder().setResolutionSelector(selector)
-                    range?.let {
-                        Camera2Interop.Extender(builder).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
-                    }
+                    val interop = Camera2Interop.Extender(builder)
+                    range?.let { interop.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+                    if (quality != AutoQuality.MANUAL) interop.setSessionCaptureCallback(lightMeter)
                     val preview = builder.build()
                     preview.setSurfaceProvider(analysisExecutor, ::onSurfaceRequest)
                     boundCamera = provider.bindToLifecycle(this, camera, preview)
@@ -503,8 +568,11 @@ class VideoService : LifecycleService() {
                 "off" -> CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_OFF
                 else -> CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
             }
-            val nr = when (nrMode) {
-                "hq" -> CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+            // Los modos finos pueden bajar los fps: solo a pedido o si se eligió nitidez y se comprobó que rinden
+            val sharp = quality == AutoQuality.SHARP && nrMode == "auto" && !guard.limits.plain
+            val fine = hasFineModes && (nrMode == "hq" || sharp)
+            val edge = if (fine) CaptureRequest.EDGE_MODE_HIGH_QUALITY else CaptureRequest.EDGE_MODE_FAST
+            val nr = if (fine) CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY else when (nrMode) {
                 "off" -> CaptureRequest.NOISE_REDUCTION_MODE_OFF
                 else -> CaptureRequest.NOISE_REDUCTION_MODE_FAST
             }
@@ -515,6 +583,7 @@ class VideoService : LifecycleService() {
                 .setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, ois)
                 .setCaptureRequestOption(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, ab)
                 .setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, nr)
+                .setCaptureRequestOption(CaptureRequest.EDGE_MODE, edge)
 
             if (manualIso > 0) {
                 builder
@@ -557,8 +626,10 @@ class VideoService : LifecycleService() {
         }
         if (surface == null) {  // si H.265 falla, bajar a H.264; si H.264 falla, caer a JPEG
             request.willNotProvideSurface()
-            codec = VideoPackets.fallback(codec) ?: CODEC_JPEG
-            ContextCompat.getMainExecutor(this).execute { if (running) bindCamera() }
+            ContextCompat.getMainExecutor(this).execute {
+                codec = skipCodec(codec) ?: CODEC_JPEG
+                if (running) bindCamera()
+            }
             return
         }
         outW = res.width
@@ -571,14 +642,15 @@ class VideoService : LifecycleService() {
 
     /** ~10 Mbps a 1080p30 en modo equilibrado, proporcional a píxeles, fps y perfil de bitrate. */
     private fun bitrateFor(w: Int, h: Int): Int {
-        val mult = when (bitrateProfile) {
-            "eco" -> 0.55
-            "high" -> 1.45
+        val mult = when {
+            bitrateProfile == "eco" -> 0.55
+            bitrateProfile == "high" || quality == AutoQuality.SHARP -> 1.45
             else -> 1.0
         }
         val hevcMult = if (codec == CODEC_HEVC) 0.72 else 1.0
         val scaled = 10_000_000.0 * (w.toLong() * h) / (1920.0 * 1080.0) * (activeFps / 30.0) * mult * hevcMult
-        return scaled.toInt().coerceIn(900_000, 35_000_000)
+        val top = minOf(60_000_000, Encoders.bitrateRange(codec)?.last ?: Int.MAX_VALUE)
+        return scaled.toInt().coerceIn(900_000, maxOf(900_000, top))
     }
 
     @Synchronized
@@ -815,8 +887,19 @@ class VideoService : LifecycleService() {
             val fps = (statFrames * 1e9 / elapsed).toInt()
             val mbps = statBytes * 8 / (elapsed / 1e3)
             val name = VideoPackets.codecName(codec)
-            val heatNote = if (activeFps < targetFps) getString(R.string.heat_note) else ""
+            val heatNote = when {
+                autoText.isNotEmpty() -> " · $autoText"
+                activeFps < targetFps -> getString(R.string.heat_note)
+                else -> ""
+            }
             if (running) _state.value = StreamState(Phase.STREAMING, "$target · ${outW}×${outH} · $fps fps · ${"%.1f".format(mbps)} Mbps · $name$codecNote$heatNote")
+            if (running && quality != AutoQuality.MANUAL) {
+                val share = if (codec != CODEC_JPEG && bitrate.target > 0) bitrate.current.toFloat() / bitrate.target else 1f
+                val fine = quality == AutoQuality.SHARP && hasFineModes && nrMode == "auto"
+                if (guard.onSecond(fps, activeFps, share, light, fine)) {
+                    ContextCompat.getMainExecutor(this).execute(::replan)
+                }
+            }
             statFrames = 0
             statBytes = 0
             statStartNs = now
@@ -844,7 +927,7 @@ class VideoService : LifecycleService() {
 
     /** La PC no puede decodificar [rejected]: se rearma la cámara con el siguiente y se reconecta. */
     private fun useNextCodec(session: Session, rejected: Int) {
-        val next = VideoPackets.fallback(rejected)
+        val next = skipCodec(rejected)
         val name = VideoPackets.codecName(rejected)
         if (next == null) {
             publish(session, StreamState(Phase.RETRYING, getString(R.string.codec_rejected_last, name)))
@@ -852,7 +935,7 @@ class VideoService : LifecycleService() {
         }
         session.ifActive {
             codecNote = getString(R.string.codec_rejected_note, name)
-            if (codec == rejected) {
+            if (codec == rejected || quality != AutoQuality.MANUAL) {
                 codec = next
                 configBytes = null
                 ContextCompat.getMainExecutor(this).execute { if (running) bindCamera() }

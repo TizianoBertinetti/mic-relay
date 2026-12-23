@@ -27,6 +27,7 @@ object Prefs {
     const val MIC_KEY = "mic_key"
     const val REMOTE = "remote"
     const val UI_THEME = "ui_theme"
+    const val CAM_QUALITY = "cam_quality"
     const val CAM_ZOOM = "cam_zoom"
     const val CAM_TORCH = "cam_torch"
     const val CAM_AE_LOCK = "cam_ae_lock"

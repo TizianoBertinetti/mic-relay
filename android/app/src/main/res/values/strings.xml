@@ -39,6 +39,18 @@
     <string name="aspect_label">Formato</string>
     <string name="resolution">Resolución</string>
     <string name="fps_label">Cuadros por segundo</string>
+    <string name="quality">Calidad</string>
+    <string name="quality_auto">Automático</string>
+    <string name="quality_sharp">Más nitidez</string>
+    <string name="quality_manual">Manual</string>
+    <string name="quality_auto_note">Recomendado. Se adapta a la luz, a la red y a la temperatura del celular. Ahora: %1$s.</string>
+    <string name="quality_sharp_note">Más detalle con menos fluidez. Ahora: %1$s.</string>
+    <string name="auto_smooth">%1$dp a %2$d fps, fluido</string>
+    <string name="auto_sharp">%1$dp a %2$d fps, con más detalle</string>
+    <string name="auto_lens">%1$dp a %2$d fps, lo mejor para esta lente</string>
+    <string name="auto_dark">%1$dp a %2$d fps, porque hay poca luz</string>
+    <string name="auto_hot">%1$dp a %2$d fps, porque el celular está caliente</string>
+    <string name="auto_strain">%1$dp a %2$d fps, porque la conexión o el celular no daban más</string>
     <string name="video_codec">Códec de video</string>
     <string name="codec_note" formatted="false">H.264 es el más compatible; H.265 usa ~35% menos WiFi; JPEG es respaldo.</string>
     <string name="codec_rejected">La PC no puede abrir %1$s: sigo en %2$s</string>

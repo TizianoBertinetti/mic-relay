@@ -327,6 +327,7 @@ private fun MainScreen(darkTheme: Boolean, onToggleTheme: () -> Unit) {
                 .putExtra(VideoService.EXTRA_CAMERA_ID, form.cameraId)
                 .putExtra(VideoService.EXTRA_ASPECT, form.aspect)
                 .putExtra(VideoService.EXTRA_FRONT, form.front)
+                .putExtra(VideoService.EXTRA_QUALITY, form.quality)
                 .putExtra(VideoService.EXTRA_HEIGHT, form.shownHeight)
                 .putExtra(VideoService.EXTRA_FPS, form.shownFps)
                 .putExtra(

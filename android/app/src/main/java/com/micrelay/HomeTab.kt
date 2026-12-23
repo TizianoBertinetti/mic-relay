@@ -55,7 +55,8 @@ internal fun HomeTab(
         }
         val camSummary = buildString {
             append(activeCam?.label ?: if (front) stringResource(R.string.lens_front) else stringResource(R.string.lens_back))
-            append(" · ${shownHeight}p ${shownFps}fps · $aspect · ${codec.uppercase()}")
+            append(" · ")
+            append(plan?.let(context::describe) ?: "${shownHeight}p ${shownFps}fps · $aspect · ${codec.uppercase()}")
         }
         val canStartMic = canStart(micPort)
         val canStartCam = canStart(camPort)

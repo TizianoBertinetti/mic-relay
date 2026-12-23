@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.os.BatteryManager
 import android.os.Build
@@ -302,6 +303,7 @@ class ControlService : Service() {
                     .put("height", prefs.getInt(Prefs.HEIGHT, 720))
                     .put("fps", prefs.getInt(Prefs.FPS, 30))
                     .put("codec", prefs.getString(Prefs.CODEC, "h264"))
+                    .put("quality", savedQuality(prefs))
                     .put("audio_mode", prefs.getString(Prefs.AUDIO_MODE, "pcm"))
                     .put("mic_key", prefs.getString(Prefs.MIC_KEY, ""))
                     .put("zoom", prefs.getFloat(Prefs.CAM_ZOOM, 0f).toDouble())
@@ -318,8 +320,19 @@ class ControlService : Service() {
                     .put("iso", prefs.getInt(Prefs.CAM_ISO, 0))
                     .put("black_screen", AppState.blackScreen.value),
             )
+            .put("cam_auto", autoText(prefs))
             .put("battery", readBattery())
             .put("visible", AppState.visible)
+    }
+
+    /** Lo que eligió el modo automático, o lo que va a elegir al arrancar; vacío en manual. */
+    private fun autoText(prefs: SharedPreferences): String {
+        val mode = savedQuality(prefs)
+        if (mode == AutoQuality.MANUAL) return ""
+        return VideoService.autoText.ifEmpty {
+            val caps = CameraCaps.queryById(this, prefs.getString(Prefs.CAMERA_ID, "") ?: "", prefs.getBoolean(Prefs.FRONT, false))
+            describe(autoPick(mode, caps, prefs.getString(Prefs.ASPECT, "16:9") ?: "16:9"))
+        }
     }
 
     private fun result(ok: Boolean, msg: String) = JSONObject().put("evt", "result").put("ok", ok).put("msg", msg)
@@ -336,6 +349,7 @@ class ControlService : Service() {
             codec = if (cmd.has("codec")) cmd.optString("codec") else null,
             mode = if (cmd.has("mode")) cmd.optString("mode") else null,
             mic = if (cmd.has("mic")) cmd.optString("mic") else null,
+            quality = if (cmd.has("quality")) cmd.optString("quality") else null,
             action = action,
         )?.let { return result(false, it) }
         return when (cmd.optString("cmd")) {
@@ -355,13 +369,14 @@ class ControlService : Service() {
                     }
                     return result(true, "Reenfocando cámara")
                 }
-                val hasStreamChange = cmd.has("camera_id") || cmd.has("aspect") || cmd.has("front") || cmd.has("height") || cmd.has("fps") || cmd.has("codec")
+                val hasStreamChange = cmd.has("camera_id") || cmd.has("aspect") || cmd.has("front") || cmd.has("height") || cmd.has("fps") || cmd.has("codec") || cmd.has("quality")
                 val prevCamId = prefs.getString(Prefs.CAMERA_ID, "") ?: ""
                 val prevAspect = prefs.getString(Prefs.ASPECT, "16:9") ?: "16:9"
                 val prevFront = prefs.getBoolean(Prefs.FRONT, false)
                 val prevHeight = prefs.getInt(Prefs.HEIGHT, 720)
                 val prevFps = prefs.getInt(Prefs.FPS, 30)
                 val prevCodec = prefs.getString(Prefs.CODEC, "h264")
+                val prevQuality = savedQuality(prefs)
                 val edit = prefs.edit()
                 if (cmd.has("camera_id")) edit.putString(Prefs.CAMERA_ID, cmd.getString("camera_id"))
                 if (cmd.has("aspect")) edit.putString(Prefs.ASPECT, if (cmd.getString("aspect") == "4:3") "4:3" else "16:9")
@@ -369,6 +384,11 @@ class ControlService : Service() {
                 if (cmd.has("height")) edit.putInt(Prefs.HEIGHT, cmd.getInt("height"))
                 if (cmd.has("fps")) edit.putInt(Prefs.FPS, cmd.getInt("fps"))
                 if (cmd.has("codec")) edit.putString(Prefs.CODEC, cmd.getString("codec"))
+                // Una PC anterior no conoce «quality»: si cambia algo de esto, quiere manejarlo a mano
+                val byHand = cmd.has("height") && cmd.getInt("height") != prevHeight ||
+                    cmd.has("fps") && cmd.getInt("fps") != prevFps || cmd.has("codec") && cmd.getString("codec") != prevCodec
+                val quality = if (cmd.has("quality")) cmd.getString("quality") else if (byHand) AutoQuality.MANUAL else prevQuality
+                edit.putString(Prefs.CAM_QUALITY, quality)
                 if (cmd.has("zoom")) edit.putFloat(Prefs.CAM_ZOOM, cmd.getDouble("zoom").toFloat().coerceIn(0f, 1f))
                 if (cmd.has("torch")) edit.putBoolean(Prefs.CAM_TORCH, cmd.getBoolean("torch"))
                 if (cmd.has("ae_lock")) edit.putBoolean(Prefs.CAM_AE_LOCK, cmd.getBoolean("ae_lock"))
@@ -390,7 +410,8 @@ class ControlService : Service() {
                     prefs.getBoolean(Prefs.FRONT, false) != prevFront ||
                     prefs.getInt(Prefs.HEIGHT, 720) != prevHeight ||
                     prefs.getInt(Prefs.FPS, 30) != prevFps ||
-                    prefs.getString(Prefs.CODEC, "h264") != prevCodec
+                    prefs.getString(Prefs.CODEC, "h264") != prevCodec ||
+                    quality != prevQuality
                 )
                 if (action == "set" && running && !streamChanged) {
                     val adj = Intent(this, VideoService::class.java)
@@ -426,6 +447,7 @@ class ControlService : Service() {
                     .putExtra(VideoService.EXTRA_CAMERA_ID, prefs.getString(Prefs.CAMERA_ID, "") ?: "")
                     .putExtra(VideoService.EXTRA_ASPECT, prefs.getString(Prefs.ASPECT, "16:9") ?: "16:9")
                     .putExtra(VideoService.EXTRA_FRONT, prefs.getBoolean(Prefs.FRONT, false))
+                    .putExtra(VideoService.EXTRA_QUALITY, quality)
                     .putExtra(VideoService.EXTRA_HEIGHT, prefs.getInt(Prefs.HEIGHT, 720))
                     .putExtra(VideoService.EXTRA_FPS, prefs.getInt(Prefs.FPS, 30))
                     .putExtra(VideoService.EXTRA_CODEC, codecCode)

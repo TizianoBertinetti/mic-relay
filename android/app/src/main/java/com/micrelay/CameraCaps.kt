@@ -4,8 +4,10 @@ import android.content.Context
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.MediaCodec
 import android.os.Build
 import android.util.Range
+import android.util.Size
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -71,14 +73,18 @@ object CameraCaps {
     private fun extractLensCaps(chars: CameraCharacteristics): LensCaps {
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return FALLBACK
         val all = map.getOutputSizes(ImageFormat.YUV_420_888).orEmpty()
+        /** El menor entre la salida de fotos (JPEG) y la que va directo al codificador. */
+        fun maxFps(size: Size): Int {
+            val toEncoder = runCatching { map.getOutputMinFrameDuration(MediaCodec::class.java, size) }.getOrDefault(0L)
+            val duration = maxOf(map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, size), toEncoder)
+            return if (duration > 0) (1e9 / duration).roundToInt() else 30
+        }
         fun pick(targetAspect: Double, allowedHeights: List<Int>): List<CamSize> = all
             .filter { abs(it.width.toDouble() / it.height - targetAspect) < 0.05 && it.height in allowedHeights }
             .groupBy { it.height }
             .map { (_, group) -> group.minBy { abs(it.width.toDouble() / it.height - targetAspect) } }
-            .map { size ->
-                val duration = map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, size)
-                CamSize(size.width, size.height, if (duration > 0) (1e9 / duration).roundToInt() else 30)
-            }
+            .map { CamSize(it.width, it.height, maxFps(it)) }
+            .filter(Encoders::acceptsAny)
             .sortedBy { it.height }
 
         val sizes169 = pick(ASPECT_16_9, HEIGHTS)
@@ -236,6 +242,17 @@ object CameraCaps {
         CameraTiming.pickRange(ranges.map { it.lower..it.upper }, fps)?.let { Range(it.first, it.last) }
     } catch (e: Exception) {
         null
+    }
+
+    /** Si la lente ofrece el realce de bordes y la reducción de ruido de más calidad. */
+    fun hasFineModes(context: Context, cameraId: String, front: Boolean): Boolean = try {
+        val chars = characteristicsById(context, cameraId) ?: characteristics(context, front)
+        val edge = chars?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+        val noise = chars?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+        edge != null && noise != null && CameraCharacteristics.EDGE_MODE_HIGH_QUALITY in edge &&
+            CameraCharacteristics.NOISE_REDUCTION_MODE_HIGH_QUALITY in noise
+    } catch (e: Exception) {
+        false
     }
 
     /** Si la cámara estabiliza moviendo la lente (OIS). */
