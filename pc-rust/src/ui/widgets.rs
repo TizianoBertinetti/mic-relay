@@ -1,5 +1,6 @@
 //! Widgets reutilizables de Mic Relay con estética Uplifto sobre CreamUI (`RawCanvas`, `RawView`, etc.).
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -13,7 +14,8 @@ use creamui::widgets::{Button, ButtonSize, ButtonState, ButtonVariant, Checkbox}
 use qrcode::{Color as QrModule, QrCode};
 
 use crate::ui::theme::UpliftoTokens;
-use crate::voice_fx::{self, Voice, BAND_FREQS};
+use crate::mic::ScopeBlock;
+use crate::voice_fx::{self, Voice, BAND_FREQS, GAIN_LIMIT};
 
 /// Logo de la app (estilo *washi* / sello bermellón).
 pub fn seal_mark(size: f32, t: &UpliftoTokens) -> BoxedWidget {
@@ -501,11 +503,112 @@ pub fn meter_bar(level: f32, t: &UpliftoTokens) -> BoxedWidget {
     }))
 }
 
-/// Curva de respuesta del ecualizador (eje logarítmico 30 Hz..16 kHz, ±15 dB).
-pub fn eq_curve(voice: &Voice, active: bool, t: &UpliftoTokens) -> BoxedWidget {
-    const F_MIN: f64 = 30.0;
-    const F_MAX: f64 = 16_000.0;
-    const DB_RANGE: f64 = 15.0;
+/// La onda viaja del celular a la PC y a mitad de camino pasa por los efectos: a la izquierda, lo que
+/// entra; a la derecha, lo que sale, con lo que entró de fondo. `blocks` va del más nuevo al más viejo.
+pub fn wave_strip(blocks: Vec<ScopeBlock>, gain: f32, t: &UpliftoTokens) -> BoxedWidget {
+    const HEIGHT: f32 = 186.0;
+    const STEP: f32 = 4.0;
+    let (ink, ink_2, panel, idle, ghost, out) = (t.ink, t.ink_2, t.panel, t.hover, t.line_strong, t.shu);
+    let style = Style {
+        size: creamui::core::layout::Size {
+            width: Dimension::Percent(1.0),
+            height: Dimension::Length(HEIGHT),
+        },
+        min_size: creamui::core::layout::Size {
+            width: Dimension::Length(60.0),
+            height: Dimension::Length(HEIGHT),
+        },
+        ..Default::default()
+    };
+    // En escala lineal una voz normal casi no se vería
+    let shown = |level: f32| level.clamp(0.0, 1.0).powf(0.6);
+    Box::new(RawCanvas::new(style, move |c| {
+        let rect = |x: f32, y: f32, width: f32, height: f32| Rect { x, y, width, height };
+        let (phone_w, phone_h, pc_w, pc_h) = (62.0, 116.0, 112.0, 78.0);
+        let mid = 80.0;
+        let label_y = 160.0;
+        let left = phone_w + 18.0;
+        let right = (c.width - pc_w - 18.0).max(left + STEP * 4.0);
+        let half = ((right - left) * 0.5 / STEP).floor() as usize;
+        let split = left + half as f32 * STEP;
+
+        // Celular
+        let level_in = blocks.first().map_or(0.0, |b| shown(b.raw_peak));
+        let y = mid - phone_h * 0.5;
+        c.fill_rect(rect(0.0, y, phone_w, phone_h), ink, 11.0);
+        c.fill_rect(rect(2.0, y + 2.0, phone_w - 4.0, phone_h - 4.0), panel, 9.0);
+        let (sx, sy, sw, sh) = (7.0, y + 7.0, phone_w - 14.0, phone_h - 14.0);
+        c.fill_rect(rect(sx, sy, sw, sh), idle, 4.0);
+        c.fill_rect(rect(sx, sy + sh * (1.0 - level_in), sw, sh * level_in), ink_2, 4.0);
+        c.fill_rect(rect(phone_w * 0.5 - 6.0, y + 10.0, 12.0, 4.0), ink, 2.0);
+        c.fill_text(rect(0.0, label_y, phone_w, 18.0), "Celular", ink, 12.5, TextAlign::Center);
+
+        // PC
+        let level_out = blocks.get(half * 2).map_or(0.0, |b| shown(b.fx_peak * gain));
+        let px = c.width - pc_w;
+        let y = mid - pc_h * 0.5 - 8.0;
+        c.fill_rect(rect(px, y, pc_w, pc_h), ink, 5.0);
+        c.fill_rect(rect(px + 2.0, y + 2.0, pc_w - 4.0, pc_h - 4.0), panel, 3.0);
+        let (sx, sy, sw, sh) = (px + 7.0, y + 7.0, pc_w - 14.0, pc_h - 14.0);
+        c.fill_rect(rect(sx, sy, sw, sh), idle, 2.0);
+        c.fill_rect(rect(sx, sy + sh * (1.0 - level_out), sw, sh * level_out), out, 2.0);
+        c.fill_rect(rect(px + pc_w * 0.5 - 4.0, y + pc_h, 8.0, 14.0), ink, 0.0);
+        c.fill_rect(rect(px + pc_w * 0.5 - 26.0, y + pc_h + 14.0, 52.0, 2.0), ink, 0.0);
+        c.fill_text(rect(px, label_y, pc_w, 18.0), "PC", ink, 12.5, TextAlign::Center);
+
+        // Onda
+        let bar = |level: f32| (shown(level) * 124.0).max(2.0);
+        for i in 0..half * 2 {
+            let x = left + i as f32 * STEP;
+            let block = blocks.get(i).copied().unwrap_or_default();
+            let raw = bar(block.raw_peak);
+            let raw_color = if i < half { ink_2 } else { ghost };
+            c.fill_rect(rect(x, mid - raw * 0.5, 2.5, raw), raw_color, 1.0);
+            if i >= half {
+                let fx = bar(block.fx_peak * gain);
+                c.fill_rect(rect(x, mid - fx * 0.5, 2.5, fx), out, 1.0);
+            }
+        }
+        c.fill_rect(rect(split - 2.0, 16.0, 2.0, 132.0), ink, 0.0);
+        c.fill_text(rect(split - 80.0, 0.0, 160.0, 16.0), "Efectos de voz", ink_2, 11.5, TextAlign::Center);
+    }))
+}
+
+const EQ_F_MIN: f64 = 30.0;
+const EQ_F_MAX: f64 = 16_000.0;
+const EQ_DB_RANGE: f64 = 15.0;
+const EQ_HEIGHT: f32 = 210.0;
+/// Margen del gráfico para los números: izquierda, arriba, derecha y abajo.
+const EQ_MARGIN: [f32; 4] = [34.0, 10.0, 12.0, 22.0];
+
+/// Qué banda toca y a cuántos dB lleva un punto del gráfico. `band` fija la que ya se arrastra.
+fn eq_at(point: Point, width: f32, height: f32, band: Option<usize>) -> (usize, f32) {
+    let [left, top, right, bottom] = EQ_MARGIN;
+    let log_min = EQ_F_MIN.log10();
+    let log_span = EQ_F_MAX.log10() - log_min;
+    let nx = (point.x - left) / (width - left - right).max(1.0);
+    let band = band.unwrap_or_else(|| {
+        let distance = |f: f32| (((f as f64).log10() - log_min) / log_span) as f32 - nx;
+        (0..BAND_FREQS.len())
+            .min_by(|&a, &b| distance(BAND_FREQS[a]).abs().total_cmp(&distance(BAND_FREQS[b]).abs()))
+            .unwrap_or(0)
+    });
+    let half = (height - top - bottom).max(1.0) * 0.5;
+    let db = (top + half - point.y) / half * EQ_DB_RANGE as f32;
+    (band, (db.clamp(-GAIN_LIMIT, GAIN_LIMIT) * 10.0).round() / 10.0)
+}
+
+/// Ecualizador: la curva de respuesta (30 Hz..16 kHz, ±15 dB) y cinco puntos que se arrastran.
+pub fn eq_curve(
+    voice: &Voice,
+    active: bool,
+    dragging: Rc<Cell<Option<usize>>>,
+    on_change: impl Fn(usize, f32) + 'static,
+    t: &UpliftoTokens,
+) -> BoxedWidget {
+    const F_MIN: f64 = EQ_F_MIN;
+    const F_MAX: f64 = EQ_F_MAX;
+    const DB_RANGE: f64 = EQ_DB_RANGE;
     const N_PTS: usize = 120;
 
     let log_min = F_MIN.log10();
@@ -553,16 +656,19 @@ pub fn eq_curve(voice: &Voice, active: bool, t: &UpliftoTokens) -> BoxedWidget {
     let style = Style {
         size: creamui::core::layout::Size {
             width: Dimension::Percent(1.0),
-            height: Dimension::Length(154.0),
+            height: Dimension::Length(EQ_HEIGHT),
         },
         min_size: creamui::core::layout::Size {
             width: Dimension::Length(60.0),
-            height: Dimension::Length(154.0),
+            height: Dimension::Length(EQ_HEIGHT),
         },
         ..Default::default()
     };
 
-    Box::new(RawCanvas::new(style, move |c| {
+    let on_change: Rc<dyn Fn(usize, f32)> = Rc::new(on_change);
+    let (on_start, on_move) = (on_change.clone(), on_change);
+    let (start, moving, end) = (dragging.clone(), dragging.clone(), dragging);
+    let canvas = RawCanvas::new(style, move |c| {
         let w = c.width;
         let h = c.height;
         c.fill_rect(Rect { x: 0.0, y: 0.0, width: w, height: h }, bg, 2.0);
@@ -571,10 +677,9 @@ pub fn eq_curve(voice: &Voice, active: bool, t: &UpliftoTokens) -> BoxedWidget {
         c.stroke_line(Point { x: 0.5, y: 0.0 }, Point { x: 0.5, y: h }, line_strong, 1.0);
         c.stroke_line(Point { x: w - 0.5, y: 0.0 }, Point { x: w - 0.5, y: h }, line_strong, 1.0);
 
-        let left = 34.0;
-        let top = 10.0;
-        let right = (w - 12.0).max(left + 20.0);
-        let bottom = (h - 22.0).max(top + 20.0);
+        let [left, top, margin_right, margin_bottom] = EQ_MARGIN;
+        let right = (w - margin_right).max(left + 20.0);
+        let bottom = (h - margin_bottom).max(top + 20.0);
         let pw = right - left;
         let ph = bottom - top;
         let mid_y = top + ph * 0.5;
@@ -624,18 +729,31 @@ pub fn eq_curve(voice: &Voice, active: bool, t: &UpliftoTokens) -> BoxedWidget {
             let cx = left + nx * pw;
             let cy = mid_y - ny * half_ph;
             c.fill_rect(
-                Rect { x: cx - 4.0, y: cy - 4.0, width: 8.0, height: 8.0 },
+                Rect { x: cx - 8.0, y: cy - 8.0, width: 16.0, height: 16.0 },
                 curve_col,
-                4.0,
+                8.0,
             );
             c.fill_rect(
-                Rect { x: cx - 2.0, y: cy - 2.0, width: 4.0, height: 4.0 },
+                Rect { x: cx - 5.0, y: cy - 5.0, width: 10.0, height: 10.0 },
                 node_fill,
-                2.0,
+                5.0,
             );
         }
-    }))
+    })
+    .on_drag_start(move |p, rect| {
+        let (band, db) = eq_at(p, rect.width, rect.height, None);
+        start.set(Some(band));
+        on_start(band, db);
+    })
+    .on_drag(move |p, rect| {
+        if let Some(band) = moving.get() {
+            on_move(band, eq_at(p, rect.width, rect.height, Some(band)).1);
+        }
+    })
+    .on_drag_end(move || end.set(None));
+    Box::new(canvas)
 }
+
 
 /// Código QR renderizado con módulos nítidos negro sobre blanco (sin depender del tema).
 pub fn qr_canvas(uri: &str, size: f32) -> BoxedWidget {
@@ -695,7 +813,7 @@ pub fn qr_canvas(uri: &str, size: f32) -> BoxedWidget {
     }))
 }
 
-/// Tarjeta de preajuste de voz (icono 3 barras, nombre y estrella de favorito).
+/// Tarjeta de preajuste de voz (nombre y estrella de favorito).
 pub fn preset_card(
     voice: &Voice,
     active: bool,
@@ -708,33 +826,7 @@ pub fn preset_card(
     let vid_fav = voice.id.clone();
     let border_col = if active { t.shu } else { t.line_strong };
     let border_w = if active { 2.0 } else { 1.0 };
-    let icon_bg = if active { t.shu } else { t.line };
-    let bar_col = if active { t.on_shu } else { t.ink_3 };
     let fav_col = if fav { t.shu_text } else { t.ink_3 };
-
-    let icon_style = Style {
-        size: creamui::core::layout::Size {
-            width: Dimension::Length(38.0),
-            height: Dimension::Length(38.0),
-        },
-        flex_shrink: 0.0,
-        ..Default::default()
-    };
-    let icon = RawCanvas::new(icon_style, move |c| {
-        c.fill_rect(Rect { x: 0.0, y: 0.0, width: c.width, height: c.height }, icon_bg, 2.0);
-        for (i, bh) in [10.0f32, 20.0, 14.0].iter().enumerate() {
-            c.fill_rect(
-                Rect {
-                    x: 8.5 + i as f32 * 8.0,
-                    y: (c.height - bh) * 0.5,
-                    width: 5.0,
-                    height: *bh,
-                },
-                bar_col,
-                0.0,
-            );
-        }
-    });
 
     let select_btn = RawButton::new(
         Style::default(),
@@ -743,19 +835,18 @@ pub fn preset_card(
     .flex_grow(1.0)
     .flex_shrink(1.0)
     .min_width(0.0)
-    .height(54.0)
+    .height(40.0 - border_w * 2.0)
     .background(t.field)
     .hover_style(StateStyle::new().background(t.hover))
     .child(Box::new(
         Flex::row()
             .fill()
             .min_width(0.0)
-            .padding_xy(8.0, 6.0)
+            .padding_xy(12.0, 4.0)
             .gap(10.0)
             .align(Align::Center)
-            .child(Box::new(icon))
             .child(Box::new(
-                RawText::new(&voice.name, t.ink, 12.5)
+                RawText::new(&voice.name, if active { t.shu_text } else { t.ink }, 12.5)
                     .bold(active)
                     .flex_grow(1.0)
                     .flex_shrink(1.0)
@@ -769,7 +860,7 @@ pub fn preset_card(
     )
     .width(34.0)
     .flex_shrink(0.0)
-    .height(54.0)
+    .height(40.0 - border_w * 2.0)
     .background(t.field)
     .hover_style(StateStyle::new().background(t.hover))
     .child(Box::new(
@@ -787,7 +878,7 @@ pub fn preset_card(
         Flex::row()
             .full_width()
             .min_width(0.0)
-            .height(56.0)
+            .height(40.0)
             .border(border_col, border_w)
             .corner_radius(3.0)
             .background(t.field)
@@ -837,4 +928,21 @@ pub fn labeled_checkbox(
                 )),
         )),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn el_ecualizador_toma_la_banda_mas_cercana_y_respeta_el_tope() {
+        let (w, h) = (446.0, EQ_HEIGHT);
+        let mid = EQ_MARGIN[1] + (h - EQ_MARGIN[1] - EQ_MARGIN[3]) * 0.5;
+        let at = |x: f32, y: f32, band| eq_at(Point { x, y }, w, h, band);
+        assert_eq!(at(EQ_MARGIN[0] + 400.0 * 0.558, mid, None), (2, 0.0));
+        assert_eq!(at(0.0, 0.0, None), (0, GAIN_LIMIT));
+        assert_eq!(at(w, h, None), (4, -GAIN_LIMIT));
+        // Mientras se arrastra, pasar por encima de otra banda no la cambia
+        assert_eq!(at(w, mid, Some(1)), (1, 0.0));
+    }
 }

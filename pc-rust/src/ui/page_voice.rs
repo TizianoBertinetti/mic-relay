@@ -1,4 +1,5 @@
-//! Editor de voz (se abre en el lugar del visor): curva EQ, prueba de grabación 5 s, favoritos, navegador de preajustes y editor completo.
+//! Editor de voz (se abre en el lugar del visor): la onda antes y después de los efectos, la prueba de
+//! grabación, los preajustes y los controles.
 
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,18 +8,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use creamui::core::{BoxedWidget, Styled};
-use creamui::widgets::layout::{Align, Flex, Wrap};
+use creamui::widgets::layout::{Align, Flex, Justify, Wrap};
 use creamui::widgets::raw::RawText;
-use creamui::widgets::{
-    Button, ButtonSize, ButtonState, ButtonVariant, NumberInput, SegmentedControl, Slider,
-    TextInput,
-};
+use creamui::widgets::{Button, ButtonSize, ButtonState, ButtonVariant, Slider, TextInput};
 
-use crate::mic;
+use crate::mic::{self, ScopeBlock};
 use crate::ui::theme::UpliftoTokens;
 use crate::ui::widgets;
 use crate::ui::UiState;
-use crate::voice_fx::{self, Voice, BAND_FREQS, BAND_NAMES, CUSTOM_ID, GAIN_LIMIT};
+use crate::voice_fx::{self, Voice, BAND_NAMES, CUSTOM_ID};
 
 const MAX_FAVORITES: usize = 9;
 
@@ -57,7 +55,10 @@ where
         }
         active.id
     };
-    let _ = new_id;
+    // El desplegable de la fila Micrófono sigue al preajuste que quedó activo
+    if let Some(idx) = st.all_voices().iter().position(|v| v.id == new_id) {
+        st.voice_select.select(idx);
+    }
     st.schedule_save();
     st.bump();
 }
@@ -83,15 +84,147 @@ fn toggle_fav(st: &Rc<UiState>, vid: &str) {
     st.bump();
 }
 
-pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget {
-    let s = st.settings.borrow().clone();
-    let voice = st.active_voice();
+/// Bloques de onda que se guardan: 6 s, más de lo que entra en la ventana más ancha.
+pub const WAVE_BLOCKS: usize = 300;
+/// Nivel al que apunta «Ajustar solo», en dB por debajo del máximo.
+const TARGET_DB: f32 = -6.0;
+/// Por debajo de este nivel, en una llamada cuesta escucharte.
+const LOW_DB: f32 = -18.0;
 
-    // --- Preajuste activo + Curva ---
+fn to_db(level: f32) -> f32 {
+    20.0 * level.max(1e-5).log10()
+}
+
+/// Lo que dice la onda: ruido de fondo antes y después, y a qué nivel sale la voz.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WaveStats {
+    floor_in: f32,
+    floor_out: f32,
+    /// `None` si en ese rato no habló nadie.
+    voice_out: Option<f32>,
+}
+
+/// `gain` es el volumen general, que se aplica después de los efectos.
+fn wave_stats(blocks: &[ScopeBlock], gain: f32) -> Option<WaveStats> {
+    // Con menos de dos segundos, el percentil salta de un lado a otro
+    if blocks.len() < 100 {
+        return None;
+    }
+    let at = |level: fn(&ScopeBlock) -> f32, part: f32| {
+        let mut all: Vec<f32> = blocks.iter().map(level).collect();
+        all.sort_by(f32::total_cmp);
+        all[((all.len() - 1) as f32 * part).round() as usize]
+    };
+    let floor_in = to_db(at(|b| b.raw_rms, 0.1));
+    let speaking = to_db(at(|b| b.raw_rms, 0.95)) > floor_in + 12.0;
+    Some(WaveStats {
+        floor_in,
+        floor_out: to_db(at(|b| b.fx_rms, 0.1) * gain),
+        voice_out: speaking.then(|| to_db(at(|b| b.fx_peak, 0.95) * gain)),
+    })
+}
+
+/// Volumen (en %) que lleva la voz al nivel buscado, dentro de lo que permite el control.
+fn suggested_gain(current_pct: i32, voice_out: f32) -> i32 {
+    let pct = current_pct as f32 * 10f32.powf((TARGET_DB - voice_out) / 20.0);
+    ((pct / 5.0).round() as i32 * 5).clamp(25, 300)
+}
+
+fn set_gain(st: &Rc<UiState>, pct: i32) {
+    st.mic.set_gain(pct as f32 / 100.0);
+    st.settings.borrow_mut().gain_pct = pct;
+    st.schedule_save();
+    st.bump();
+}
+
+pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget {
+    let voice = st.active_voice();
+    Box::new(
+        Flex::column()
+            .full_width()
+            .min_width(0.0)
+            .gap(14.0)
+            .child(wave_panel(st, t))
+            .child(presets_panel(st, &voice, t, content_w))
+            .child(build_editor(st, &voice, t, content_w)),
+    )
+}
+
+/// El recorrido del sonido: celular, efectos, PC. Abajo, cómo probarlo.
+fn wave_panel(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
+    st.wave_rev.get();
+    let s = st.settings.borrow().clone();
+    let gain = if s.muted { 0.0 } else { s.gain_pct as f32 / 100.0 };
+    let blocks: Vec<ScopeBlock> = st.wave.borrow().iter().copied().collect();
+    let connected = st.mic.state() == "connected";
+    let stats = if s.muted { None } else { wave_stats(&blocks, gain) };
+
+    let (tone, text) = match stats {
+        _ if !connected => ("idle", "Prendé el micrófono del celular para ver tu voz acá.".to_string()),
+        _ if s.muted => ("warn", "El micrófono está silenciado.".to_string()),
+        None => ("idle", "Midiendo…".to_string()),
+        Some(w) => {
+            let floor = format!("Ruido: de {:.0} a {:.0} dB.", w.floor_in, w.floor_out);
+            match w.voice_out {
+                Some(v) if v < LOW_DB => ("warn", format!("Se te escucha bajo ({v:.0} dB). {floor}")),
+                Some(v) if v > -0.5 => ("warn", format!("El volumen está al tope y puede distorsionar. {floor}")),
+                Some(v) => ("ok", format!("Tu voz sale a {v:.0} dB. {floor}")),
+                None => ("idle", floor),
+            }
+        }
+    };
+    let voice_out = stats.and_then(|w| w.voice_out);
+    let st_auto = st.clone();
+    let current = s.gain_pct;
+    let btn_auto = Button::styled(
+        ButtonVariant::Secondary,
+        ButtonSize::Sm,
+        "Ajustar volumen",
+        ButtonState::Normal,
+        move || {
+            if let Some(v) = voice_out {
+                let pct = suggested_gain(current, v);
+                set_gain(&st_auto, pct);
+                st_auto.show_message("ok", &format!("Volumen: {pct} %"));
+            }
+        },
+    )
+    .disabled(voice_out.is_none())
+    .flex_shrink(0.0);
+
+    let status = Flex::row()
+        .full_width()
+        .min_width(0.0)
+        .min_height(36.0)
+        .gap(12.0)
+        .align(Align::Center)
+        .child(Box::new(
+            Flex::row()
+                .grow(1.0)
+                .basis(0.0)
+                .min_width(0.0)
+                .child(widgets::status_text(tone, &text, t)),
+        ))
+        .child(Box::new(btn_auto));
+
+    widgets::panel(
+        "Así entra y así sale",
+        vec![effects_checkbox(st, s.voice_enabled, t)],
+        vec![
+            widgets::wave_strip(blocks, gain, t),
+            Box::new(status),
+            widgets::hrule(t),
+            test_row(st, t),
+        ],
+        t,
+    )
+}
+
+fn effects_checkbox(st: &Rc<UiState>, enabled: bool, t: &UpliftoTokens) -> BoxedWidget {
     let st_en = st.clone();
-    let chk_enabled = widgets::labeled_checkbox(
+    widgets::labeled_checkbox(
         "Efectos activados",
-        s.voice_enabled,
+        enabled,
         true,
         move |enabled| {
             st_en.settings.borrow_mut().voice_enabled = enabled;
@@ -99,33 +232,11 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
             st_en.apply_voice();
         },
         t,
-    );
+    )
+}
 
-    let active_panel = widgets::panel(
-        "Preajuste activo",
-        vec![],
-        vec![
-            Box::new(
-                Flex::row()
-                    .full_width()
-                    .min_width(0.0)
-                    .wrap(Wrap::Wrap)
-                    .gap(12.0)
-                    .align(Align::Center)
-                    .child(Box::new(
-                        RawText::new(&voice.name, t.ink, 16.0)
-                            .bold(true)
-                            .min_width(0.0)
-                            .flex_shrink(1.0),
-                    ))
-                    .child(chk_enabled),
-            ),
-            widgets::eq_curve(&voice, s.voice_enabled, t),
-        ],
-        t,
-    );
-
-    // --- Probar (grabar 5 s + oír con/sin efectos) ---
+/// Grabar 5 segundos y compararlos con y sin efectos, o escucharse en vivo.
+fn test_row(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
     let is_rec = st.mic.is_recording();
     let has_rec = st.mic.recording().is_some();
     let (rec_st, rec_txt) = st.rec_status.borrow().clone();
@@ -193,142 +304,41 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens, content_w: f32) -> BoxedWidget
         t,
     );
 
-    let test_panel = widgets::panel(
-        "Probar",
-        vec![],
-        vec![
-            Box::new(
-                RawText::new(
-                    "Graba 5 segundos de tu voz y los reproduce con y sin efectos, para comparar.",
-                    t.ink,
-                    12.5,
-                )
-                .width("100%")
-                .min_width(0.0),
-            ),
-            Box::new(
-                Flex::row()
-                    .full_width()
-                    .min_width(0.0)
-                    .wrap(Wrap::Wrap)
-                    .gap(8.0)
-                    .child(Box::new(btn_rec))
-                    .child(Box::new(btn_fx))
-                    .child(Box::new(btn_raw)),
-            ),
-            chk_monitor,
-            widgets::status_text(&rec_st, &rec_txt, t),
-        ],
-        t,
-    );
-
-    let top_row = widgets::columns(vec![active_panel], 3.0, vec![test_panel], 2.0, content_w);
-
-    // --- Favoritos ---
-    let all_voices = st.all_voices();
-    let find_voice = |vid: &str| -> Voice {
-        all_voices
-            .iter()
-            .find(|v| v.id == vid)
-            .cloned()
-            .unwrap_or_else(|| voice_fx::builtin_voices().into_iter().next().unwrap())
-    };
-    let fav_list: Vec<Voice> = s.voice_favorites.iter().map(|id| find_voice(id)).collect();
-    let fav_title = format!("Favoritos ({}/{})", fav_list.len(), MAX_FAVORITES);
-    let fav_content = if fav_list.is_empty() {
-        vec![widgets::note_text(
-            "Tocá la estrella ☆ de un preajuste para dejarlo acá.",
-            t,
-        )]
-    } else {
-        build_card_grid(st, &fav_list, &s.voice_preset, &s.voice_favorites, content_w, t)
-    };
-    let fav_panel = widgets::panel(&fav_title, vec![], fav_content, t);
-
-    // --- Navegar ---
-    let filter_idx = st.voice_filter.get();
-    let st_flt = st.clone();
-    let seg_filter = SegmentedControl::new(filter_idx, move |idx| {
-        st_flt.voice_filter.set(idx);
-    })
-    .option("Todo")
-    .option("Mic Relay")
-    .option("Favoritos")
-    .option("Mis preajustes");
-
-    let search_input = TextInput::controlled(&st.voice_search)
-        .placeholder("Búsqueda")
-        .width("100%")
+    let buttons = Flex::row()
+        .full_width()
         .min_width(0.0)
-        .flex_grow(1.0)
-        .flex_shrink(1.0);
-
-    let query = st.voice_search.value().trim().to_lowercase();
-    let filtered: Vec<Voice> = all_voices
-        .iter()
-        .filter(|v| {
-            if !query.is_empty() && !v.name.to_lowercase().contains(&query) {
-                return false;
-            }
-            match filter_idx {
-                1 => v.group == "builtin",
-                2 => s.voice_favorites.contains(&v.id),
-                3 => v.group == "user",
-                _ => true,
-            }
-        })
-        .cloned()
-        .collect();
-
-    let mut browse_children: Vec<BoxedWidget> = vec![Box::new(seg_filter), Box::new(search_input)];
-    if filtered.is_empty() {
-        browse_children.push(widgets::note_text("No hay preajustes para mostrar.", t));
-    } else {
-        browse_children.extend(build_card_grid(
-            st,
-            &filtered,
-            &s.voice_preset,
-            &s.voice_favorites,
-            content_w,
-            t,
-        ));
-    }
-    let browse_panel = widgets::panel("Navegar", vec![], browse_children, t);
-
-    // --- Editar ---
-    let edit_panel = build_editor(st, &voice, t);
-
-    Box::new(
-        Flex::column()
-            .full_width()
-            .min_width(0.0)
-            .gap(14.0)
-            .child(top_row)
-            .child(fav_panel)
-            .child(browse_panel)
-            .child(edit_panel),
-    )
+        .wrap(Wrap::Wrap)
+        .gap(8.0)
+        .align(Align::Center)
+        .child(Box::new(btn_rec))
+        .child(Box::new(btn_fx))
+        .child(Box::new(btn_raw))
+        .child(chk_monitor);
+    widgets::stack(vec![Box::new(buttons), widgets::status_text(&rec_st, &rec_txt, t)], 8.0)
 }
 
-fn build_card_grid(
-    st: &Rc<UiState>,
-    list: &[Voice],
-    active_id: &str,
-    favs: &[String],
-    content_w: f32,
-    t: &UpliftoTokens,
-) -> Vec<BoxedWidget> {
-    let cols = if content_w < 640.0 { 2 } else { 3 };
-    let mut rows = Vec::new();
-    for chunk in list.chunks(cols) {
+/// Los preajustes, con los favoritos primero.
+fn presets_panel(st: &Rc<UiState>, voice: &Voice, t: &UpliftoTokens, content_w: f32) -> BoxedWidget {
+    let s = st.settings.borrow().clone();
+    let mut voices = st.all_voices();
+    voices.sort_by_key(|v| s.voice_favorites.iter().position(|f| f == &v.id).unwrap_or(usize::MAX));
+
+    let cols = match content_w {
+        w if w < 520.0 => 2,
+        w if w < 860.0 => 3,
+        w if w < 1080.0 => 4,
+        _ => 5,
+    };
+    let mut rows: Vec<BoxedWidget> = Vec::new();
+    for chunk in voices.chunks(cols) {
         let mut row = Flex::row().full_width().min_width(0.0).gap(8.0);
         for v in chunk {
             let st_sel = st.clone();
             let st_fav = st.clone();
             let card = widgets::preset_card(
                 v,
-                v.id == active_id,
-                favs.contains(&v.id),
+                v.id == voice.id,
+                s.voice_favorites.contains(&v.id),
                 move |id| select_voice(&st_sel, &id),
                 move |id| toggle_fav(&st_fav, &id),
                 t,
@@ -340,224 +350,213 @@ fn build_card_grid(
         for _ in chunk.len()..cols {
             row = row.child(Box::new(Flex::column().grow(1.0).basis(0.0).min_width(0.0)));
         }
-        rows.push(Box::new(row) as BoxedWidget);
+        rows.push(Box::new(row));
     }
-    rows
+    let active: BoxedWidget = Box::new(RawText::new(format!("Activo: {}", voice.name), t.ink_2, 12.5));
+    widgets::panel("Preajustes", vec![active], rows, t)
 }
 
-fn build_editor(st: &Rc<UiState>, voice: &Voice, t: &UpliftoTokens) -> BoxedWidget {
-    let mut rows: Vec<BoxedWidget> = Vec::new();
-
-    for i in 0..5 {
-        let f0 = BAND_FREQS[i];
-        let name = BAND_NAMES[i];
-        let g = voice.gains[i];
-        let norm = ((g + GAIN_LIMIT) / (2.0 * GAIN_LIMIT)).clamp(0.0, 1.0);
-        let st_b = st.clone();
-        let slider = Slider::new(norm, move |val| {
-            let db = ((val * 2.0 * GAIN_LIMIT - GAIN_LIMIT) * 10.0).round() / 10.0;
-            apply_voice_edit(&st_b, move |v| v.gains[i] = db);
-        })
-        .width("100%")
-        .min_width(0.0)
-        .flex_grow(1.0)
-        .flex_shrink(1.0);
-
-        let label = if f0 >= 1000.0 {
-            format!("{name} ({} kHz)", f0 / 1000.0)
-        } else {
-            format!("{name} ({f0} Hz)")
-        };
-        let ctrl = Flex::row()
-            .full_width()
+/// Control con su nombre y su valor arriba, y abajo una línea que dice para qué sirve.
+fn knob(
+    label: &str,
+    value: String,
+    norm: f32,
+    hint: &str,
+    on_change: impl Fn(f32) + 'static,
+    t: &UpliftoTokens,
+) -> BoxedWidget {
+    Box::new(
+        Flex::column()
+            .grow(1.0)
+            .basis(0.0)
             .min_width(0.0)
-            .gap(10.0)
-            .align(Align::Center)
-            .child(Box::new(slider))
+            .gap(6.0)
             .child(Box::new(
-                RawText::new(format!("{g:+.1} dB"), t.ink_2, 12.0)
-                    .width(62.0)
-                    .flex_shrink(0.0),
-            ));
-        rows.push(widgets::form_row(&label, Box::new(ctrl), None, t));
+                Flex::row()
+                    .full_width()
+                    .min_width(0.0)
+                    .gap(8.0)
+                    .justify(Justify::Between)
+                    .child(Box::new(
+                        RawText::new(label, t.ink, 13.0).min_width(0.0).flex_shrink(1.0),
+                    ))
+                    .child(Box::new(RawText::new(value, t.ink_2, 12.5).flex_shrink(0.0))),
+            ))
+            .child(Box::new(
+                Slider::new(norm.clamp(0.0, 1.0), on_change).width("100%").min_width(0.0),
+            ))
+            .child(Box::new(
+                RawText::new(hint, t.ink_3, 11.5).width("100%").min_width(0.0),
+            )),
+    )
+}
+
+fn db_text(db: f32) -> String {
+    if db.abs() < 0.05 {
+        "0 dB".to_string()
+    } else {
+        format!("{db:+.1} dB")
     }
+}
 
-    rows.push(widgets::hrule(t));
-
-    // Cortar graves (Highpass 0..600 Hz)
-    let st_hp = st.clone();
-    let num_hp = NumberInput::new(&st.hp_ctrl, voice.hp as f64, move |val| {
-        let hz = (val.round() as f32).clamp(0.0, 600.0);
-        apply_voice_edit(&st_hp, move |v| v.hp = hz);
-    })
-    .bounds(Some(0.0), Some(600.0))
-    .step(10.0)
-    .precision(0);
-    let hp_txt = if voice.hp <= 0.0 {
-        "Apagado".to_string()
+fn or_off(on: bool, text: String, off: &str) -> String {
+    if on {
+        text
     } else {
-        format!("{} Hz", voice.hp.round() as i32)
-    };
-    let hp_row = Flex::row()
-        .gap(10.0)
-        .min_width(0.0)
-        .align(Align::Center)
-        .child(Box::new(num_hp))
-        .child(Box::new(RawText::new(&hp_txt, t.ink_2, 12.0)));
-    rows.push(widgets::form_row(
-        "Cortar graves",
-        Box::new(hp_row),
-        Some("Quita rumor y golpes de la mesa por debajo de esta frecuencia."),
-        t,
-    ));
+        off.to_string()
+    }
+}
 
-    // Reducción de ruido (0..40 dB)
-    let st_nr = st.clone();
-    let sl_nr = Slider::new((voice.nr / 40.0).clamp(0.0, 1.0), move |val| {
-        let nr = (val * 40.0).round();
-        apply_voice_edit(&st_nr, move |v| v.nr = nr);
-    })
-    .width("100%")
-    .min_width(0.0)
-    .flex_grow(1.0)
-    .flex_shrink(1.0);
-    let nr_lbl = if voice.nr <= 0.0 {
-        "Apagada".to_string()
-    } else {
-        format!("{} dB", voice.nr.round() as i32)
+fn knobs(st: &Rc<UiState>, voice: &Voice, t: &UpliftoTokens) -> BoxedWidget {
+    let gain_pct = st.settings.borrow().gain_pct;
+    let gate = (-voice.gate_db).clamp(0.0, 70.0);
+    let edit = |change: fn(&mut Voice, f32)| {
+        let st = st.clone();
+        move |val: f32| apply_voice_edit(&st, move |v| change(v, val))
     };
-    rows.push(widgets::form_row(
-        "Reducción de ruido",
-        Box::new(
+    let st_vol = st.clone();
+    let pairs = [
+        [
+            knob(
+                "Volumen",
+                format!("{gain_pct} %"),
+                gain_pct as f32 / 300.0,
+                "Cuánto se te escucha en la PC. Vale para todos los preajustes.",
+                move |val| set_gain(&st_vol, (val * 300.0).round() as i32),
+                t,
+            ),
+            knob(
+                "Compresor",
+                or_off(voice.comp > 0.0, format!("{:.0}", voice.comp), "Apagado"),
+                voice.comp / 10.0,
+                "Empareja el volumen: sube lo suave y baja los gritos.",
+                edit(|v, val| v.comp = (val * 10.0).round()),
+                t,
+            ),
+        ],
+        [
+            knob(
+                "Reducción de ruido",
+                or_off(voice.nr > 0.0, format!("{:.0} dB", voice.nr), "Apagada"),
+                voice.nr / 40.0,
+                "Baja el ruido constante, como un ventilador.",
+                edit(|v, val| v.nr = (val * 40.0).round()),
+                t,
+            ),
+            knob(
+                "Puerta de ruido",
+                or_off(gate > 0.0, format!("-{gate:.0} dB"), "Apagada"),
+                gate / 70.0,
+                "Silencia cuando no hablás. Más cerca de 0 dB, más estricta.",
+                edit(|v, val| {
+                    let db = (val * 70.0).round();
+                    v.gate_db = if db <= 0.0 { 0.0 } else { -db };
+                }),
+                t,
+            ),
+        ],
+        [
+            knob(
+                "Cortar graves",
+                or_off(voice.hp > 0.0, format!("{:.0} Hz", voice.hp), "Apagado"),
+                voice.hp / 600.0,
+                "Quita el rumor y los golpes en la mesa.",
+                edit(|v, val| v.hp = (val * 60.0).round() * 10.0),
+                t,
+            ),
+            knob(
+                "Ganancia del preajuste",
+                db_text(voice.gain_db),
+                (voice.gain_db + 12.0) / 24.0,
+                "Compensa un preajuste que suena más bajo o más alto que el resto.",
+                edit(|v, val| v.gain_db = ((val * 24.0 - 12.0) * 10.0).round() / 10.0),
+                t,
+            ),
+        ],
+    ];
+    let st_rn = st.clone();
+    let mut col = Flex::column().full_width().min_width(0.0).gap(16.0);
+    for [a, b] in pairs {
+        col = col.child(Box::new(
             Flex::row()
                 .full_width()
                 .min_width(0.0)
-                .gap(10.0)
-                .align(Align::Center)
-                .child(Box::new(sl_nr))
-                .child(Box::new(
-                    RawText::new(&nr_lbl, t.ink_2, 12.0)
-                        .width(62.0)
-                        .flex_shrink(0.0),
-                )),
-        ),
-        Some("Baja el ruido de fondo constante (ventilador, aire)."),
-        t,
-    ));
-
-    // Puerta de ruido (0..70 -> 0 o -v dB)
-    let gate_abs = if voice.gate_db < 0.0 {
-        (-voice.gate_db).clamp(0.0, 70.0)
-    } else {
-        0.0
-    };
-    let st_gate = st.clone();
-    let sl_gate = Slider::new((gate_abs / 70.0).clamp(0.0, 1.0), move |val| {
-        let v = (val * 70.0).round();
-        let gdb = if v <= 0.0 { 0.0 } else { -v };
-        apply_voice_edit(&st_gate, move |vc| vc.gate_db = gdb);
-    })
-    .width("100%")
-    .min_width(0.0)
-    .flex_grow(1.0)
-    .flex_shrink(1.0);
-    let gate_lbl = if gate_abs <= 0.0 {
-        "Apagada".to_string()
-    } else {
-        format!("-{} dB", gate_abs.round() as i32)
-    };
-    rows.push(widgets::form_row(
-        "Puerta de ruido",
-        Box::new(
-            Flex::row()
-                .full_width()
-                .min_width(0.0)
-                .gap(10.0)
-                .align(Align::Center)
-                .child(Box::new(sl_gate))
-                .child(Box::new(
-                    RawText::new(&gate_lbl, t.ink_2, 12.0)
-                        .width(62.0)
-                        .flex_shrink(0.0),
-                )),
-        ),
-        Some("Silencia el micrófono cuando no hablás. Cuanto más cerca de 0 dB, más corta: -30 dB es más estricta que -60 dB."),
-        t,
-    ));
-
-    // Compresor (0..10)
-    let st_comp = st.clone();
-    let sl_comp = Slider::new((voice.comp / 10.0).clamp(0.0, 1.0), move |val| {
-        let c = (val * 10.0).round();
-        apply_voice_edit(&st_comp, move |v| v.comp = c);
-    })
-    .width("100%")
-    .min_width(0.0)
-    .flex_grow(1.0)
-    .flex_shrink(1.0);
-    let comp_lbl = if voice.comp <= 0.0 {
-        "Apagado".to_string()
-    } else {
-        format!("{}", voice.comp.round() as i32)
-    };
-    rows.push(widgets::form_row(
-        "Compresor",
-        Box::new(
-            Flex::row()
-                .full_width()
-                .min_width(0.0)
-                .gap(10.0)
-                .align(Align::Center)
-                .child(Box::new(sl_comp))
-                .child(Box::new(
-                    RawText::new(&comp_lbl, t.ink_2, 12.0)
-                        .width(62.0)
-                        .flex_shrink(0.0),
-                )),
-        ),
-        Some("Parejo el volumen: sube lo suave y baja los gritos."),
-        t,
-    ));
-
-    // Ganancia (-12..+12 dB)
-    let st_gain = st.clone();
-    let sl_gain = Slider::new(((voice.gain_db + 12.0) / 24.0).clamp(0.0, 1.0), move |val| {
-        let g = ((val * 24.0 - 12.0) * 10.0).round() / 10.0;
-        apply_voice_edit(&st_gain, move |v| v.gain_db = g);
-    })
-    .width("100%")
-    .min_width(0.0)
-    .flex_grow(1.0)
-    .flex_shrink(1.0);
-    rows.push(widgets::form_row(
-        "Ganancia",
-        Box::new(
-            Flex::row()
-                .full_width()
-                .min_width(0.0)
-                .gap(10.0)
-                .align(Align::Center)
-                .child(Box::new(sl_gain))
-                .child(Box::new(
-                    RawText::new(format!("{:+.1} dB", voice.gain_db), t.ink_2, 12.0)
-                        .width(62.0)
-                        .flex_shrink(0.0),
-                )),
-        ),
-        None,
-        t,
-    ));
-
-    let st_rnnoise = st.clone();
-    rows.push(widgets::labeled_checkbox(
-        "Supresión de ruido IA (RNNoise)",
+                .gap(24.0)
+                .align(Align::Start)
+                .child(a)
+                .child(b),
+        ));
+    }
+    Box::new(col.child(widgets::labeled_checkbox(
+        "Quitar ruido con IA (RNNoise)",
         voice.rnnoise,
         true,
-        move |on| {
-            apply_voice_edit(&st_rnnoise, move |v| v.rnnoise = on);
+        move |on| apply_voice_edit(&st_rn, move |v| v.rnnoise = on),
+        t,
+    )))
+}
+
+fn equalizer(st: &Rc<UiState>, voice: &Voice, t: &UpliftoTokens) -> BoxedWidget {
+    let enabled = st.settings.borrow().voice_enabled;
+    let st_eq = st.clone();
+    let curve = widgets::eq_curve(
+        voice,
+        enabled,
+        st.eq_drag.clone(),
+        move |band, db| {
+            if st_eq.active_voice().gains[band] != db {
+                apply_voice_edit(&st_eq, move |v| v.gains[band] = db);
+            }
         },
         t,
-    ));
+    );
+    let mut bands = Flex::row().full_width().min_width(0.0).gap(4.0);
+    for (i, name) in BAND_NAMES.iter().enumerate() {
+        let st_band = st.clone();
+        bands = bands.child(Box::new(
+            Flex::column()
+                .grow(1.0)
+                .basis(0.0)
+                .min_width(0.0)
+                .align(Align::Center)
+                .gap(2.0)
+                .child(Box::new(RawText::new(*name, t.ink_2, 11.5)))
+                .child(widgets::bar_button(
+                    "",
+                    &db_text(voice.gains[i]),
+                    move || apply_voice_edit(&st_band, move |v| v.gains[i] = 0.0),
+                    t,
+                )),
+        ));
+    }
+    widgets::stack(
+        vec![
+            Box::new(
+                RawText::new("Ecualizador", t.ink, 13.0),
+            ),
+            Box::new(
+                RawText::new("Arrastrá los puntos. Tocá un número para volverlo a 0.", t.ink_3, 11.5)
+                    .width("100%")
+                    .min_width(0.0),
+            ),
+            curve,
+            Box::new(bands),
+        ],
+        8.0,
+    )
+}
+
+fn build_editor(st: &Rc<UiState>, voice: &Voice, t: &UpliftoTokens, content_w: f32) -> BoxedWidget {
+    // El panel deja 16 px a cada lado
+    let inner = content_w - 34.0;
+    let mut rows: Vec<BoxedWidget> = vec![widgets::columns(
+        vec![equalizer(st, voice, t)],
+        1.0,
+        vec![knobs(st, voice, t)],
+        1.1,
+        inner,
+    )];
+    rows.push(widgets::hrule(t));
 
     // Botones de guardar / eliminar / restablecer
     let st_save_open = st.clone();
@@ -697,7 +696,7 @@ fn build_editor(st: &Rc<UiState>, voice: &Voice, t: &UpliftoTokens) -> BoxedWidg
         t,
     ));
 
-    widgets::panel("Editar", vec![], rows, t)
+    widgets::panel("Ajustes", vec![], rows, t)
 }
 
 fn save_user_preset(st: &Rc<UiState>) {
@@ -786,4 +785,35 @@ fn play_recording(st: &Rc<UiState>, with_effects: bool) {
         ),
     );
     st.bump();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(raw: f32, fx: f32) -> ScopeBlock {
+        ScopeBlock { raw_peak: raw, raw_rms: raw, fx_peak: fx, fx_rms: fx }
+    }
+
+    #[test]
+    fn la_onda_separa_el_ruido_de_la_voz() {
+        let mut blocks = vec![block(0.01, 0.001); 80];
+        assert_eq!(wave_stats(&blocks, 1.0), None);
+        blocks.extend(vec![block(0.1, 0.1); 40]);
+        let w = wave_stats(&blocks, 1.0).unwrap();
+        assert!((w.floor_in + 40.0).abs() < 0.1 && (w.floor_out + 60.0).abs() < 0.1);
+        assert!((w.voice_out.unwrap() + 20.0).abs() < 0.1);
+        // El volumen general mueve la salida, no la entrada
+        let loud = wave_stats(&blocks, 2.0).unwrap();
+        assert!((loud.voice_out.unwrap() + 14.0).abs() < 0.1 && loud.floor_in == w.floor_in);
+        // Solo ruido parejo: no hay voz que ajustar
+        assert_eq!(wave_stats(&[block(0.01, 0.01); 120], 1.0).unwrap().voice_out, None);
+    }
+
+    #[test]
+    fn ajustar_volumen_llega_al_nivel_y_no_se_pasa() {
+        assert_eq!(suggested_gain(100, -12.0), 200);
+        assert_eq!(suggested_gain(200, 0.0), 100);
+        assert_eq!(suggested_gain(100, -40.0), 300);
+    }
 }

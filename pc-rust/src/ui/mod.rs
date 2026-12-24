@@ -133,6 +133,8 @@ pub struct UiState {
     pub ctl_wb_tint: Cell<i32>,
     pub ptt_capturing: Cell<bool>,
     pub window_visible: Cell<bool>,
+    /// Ventana de Windows, para saber si está minimizada (0 hasta encontrarla).
+    pub hwnd: Cell<isize>,
 
     // Señales reactivas de CreamUI
     /// Paso de la visita guiada, si está en marcha.
@@ -153,7 +155,8 @@ pub struct UiState {
     pub tour_state: RefCell<tour::TourState>,
     pub tour_view_h: Cell<f32>,
     pub tone_busy: Signal<bool>,
-    pub voice_filter: Signal<usize>,
+    /// Cambia cada vez que llega un tramo nuevo de onda.
+    pub wave_rev: Signal<u32>,
     pub save_preset_open: Signal<bool>,
     pub confirm_new_key: Signal<bool>,
     pub confirm_revoke: Signal<bool>,
@@ -175,6 +178,10 @@ pub struct UiState {
     pub cam_preview: RefCell<Option<(u64, ImageData)>>,
     pub preview_id: Cell<u64>,
     pub raw_mic_level: Cell<f32>,
+    /// Últimos bloques de audio, del más nuevo al más viejo, para la onda del editor de voz.
+    pub wave: RefCell<VecDeque<mic::ScopeBlock>>,
+    /// Banda del ecualizador que se está arrastrando.
+    pub eq_drag: Rc<Cell<Option<usize>>>,
     pub raw_spk_level: Cell<f32>,
     pub tick_count: Cell<u32>,
     pub rec_status: RefCell<(String, String)>,
@@ -207,10 +214,8 @@ pub struct UiState {
     pub spk_select: SelectController,
     pub voice_select: SelectController,
     pub stage_scroll: ScrollController,
-    pub voice_search: TextController,
     pub voice_save_name: TextController,
     pub latency_ctrl: TextController,
-    pub hp_ctrl: TextController,
     pub port_mic_ctrl: TextController,
     pub port_cam_ctrl: TextController,
     pub port_spk_ctrl: TextController,
@@ -554,7 +559,6 @@ impl UiState {
         let voice = self.active_voice();
         self.mic.chain().set_enabled(enabled);
         self.mic.chain().set_voice(voice.clone());
-        self.hp_ctrl.set_value(format!("{}", voice.hp.round() as i32));
         if let Some(idx) = self.all_voices().iter().position(|v| v.id == voice.id) {
             self.voice_select.select(idx);
         }
@@ -823,6 +827,23 @@ impl UiState {
         });
     }
 
+    #[cfg(windows)]
+    fn is_minimized(&self) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IsIconic};
+        let mut hwnd = self.hwnd.get();
+        if hwnd == 0 {
+            let title: Vec<u16> = "Mic Relay\0".encode_utf16().collect();
+            hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) } as isize;
+            self.hwnd.set(hwnd);
+        }
+        hwnd != 0 && unsafe { IsIconic(hwnd as _) } != 0
+    }
+
+    #[cfg(not(windows))]
+    fn is_minimized(&self) -> bool {
+        false
+    }
+
     pub fn show_window(&self) {
         self.window_visible.set(true);
         if let Some(win) = self.window.borrow().as_ref() {
@@ -1030,7 +1051,8 @@ impl UiState {
             }
         }
 
-        let on_main = self.window_visible.get();
+        // Minimizada a la barra de tareas tampoco se dibuja nada
+        let on_main = self.window_visible.get() && !self.is_minimized();
         let on_stage = on_main && self.stage.peek() == Stage::Camera;
         let mic_conn = self.mic.state() == "connected";
         let cam_conn = self.video.state() == "connected";
@@ -1044,6 +1066,27 @@ impl UiState {
         self.raw_mic_level.set(next_lvl);
         if on_stage && (next_lvl - self.mic_level.peek()).abs() > 0.005 {
             self.mic_level.set(next_lvl);
+        }
+
+        // Onda del editor de voz: se mide solo mientras está a la vista
+        let on_voice = on_main && self.stage.peek() == Stage::Voice;
+        self.mic.set_scope(on_voice && mic_conn);
+        if on_voice {
+            let blocks = self.mic.take_scope();
+            let mut wave = self.wave.borrow_mut();
+            let changed = if mic_conn {
+                !blocks.is_empty()
+            } else {
+                !std::mem::take(&mut *wave).is_empty()
+            };
+            for block in blocks {
+                wave.push_front(block);
+            }
+            wave.truncate(page_voice::WAVE_BLOCKS);
+            drop(wave);
+            if changed {
+                self.wave_rev.set(self.wave_rev.peek().wrapping_add(1));
+            }
         }
 
         // Vúmetro del parlante
@@ -1294,7 +1337,6 @@ pub fn run_gui(start_minimized: bool) {
     let port_ctl_str = initial_settings.control_port.to_string();
     let port_obs_str = initial_settings.obs_link_port.to_string();
     let lat_str = initial_settings.latency_ms.to_string();
-    let hp_str = custom_voice.hp.round().to_string();
     let theme_mode_str = initial_settings.theme.clone();
     let keep_running_flag = initial_settings.close_to_tray;
 
@@ -1392,6 +1434,7 @@ pub fn run_gui(start_minimized: bool) {
         ctl_wb_tint: Cell::new(0),
         ptt_capturing: Cell::new(false),
         window_visible: Cell::new(!start_minimized),
+        hwnd: Cell::new(0),
         tour: Signal::new((!initial_settings.has_paired).then_some(tour::Step::Ask)),
         stage: Signal::new(Stage::Camera),
         open_row: Signal::new(Some(Row::Camera)),
@@ -1407,7 +1450,7 @@ pub fn run_gui(start_minimized: bool) {
         tour_state: RefCell::new(tour::TourState::default()),
         tour_view_h: Cell::new(680.0),
         tone_busy: Signal::new(false),
-        voice_filter: Signal::new(0),
+        wave_rev: Signal::new(0),
         save_preset_open: Signal::new(false),
         confirm_new_key: Signal::new(false),
         confirm_revoke: Signal::new(false),
@@ -1425,6 +1468,8 @@ pub fn run_gui(start_minimized: bool) {
         cam_preview: RefCell::new(None),
         preview_id: Cell::new(0),
         raw_mic_level: Cell::new(0.0),
+        wave: RefCell::new(VecDeque::new()),
+        eq_drag: Rc::new(Cell::new(None)),
         raw_spk_level: Cell::new(0.0),
         tick_count: Cell::new(0),
         rec_status: RefCell::new((
@@ -1454,10 +1499,8 @@ pub fn run_gui(start_minimized: bool) {
         spk_select: SelectController::new(0),
         voice_select: SelectController::new(0),
         stage_scroll: ScrollController::new(0.0),
-        voice_search: TextController::new(""),
         voice_save_name: TextController::new(""),
         latency_ctrl: TextController::new(&lat_str),
-        hp_ctrl: TextController::new(&hp_str),
         port_mic_ctrl: TextController::new(&port_mic_str),
         port_cam_ctrl: TextController::new(&port_cam_str),
         port_spk_ctrl: TextController::new(&port_spk_str),

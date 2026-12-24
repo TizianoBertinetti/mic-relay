@@ -27,7 +27,7 @@ El celular manda audio y video por la red local. La app de PC los recibe, les ap
 | Área | Qué hace |
 |---|---|
 | Micrófono | El micrófono del celular llega a la PC por VB-Cable. Tres modos: PCM por TCP (máxima calidad), Opus por TCP (unas 10 veces menos datos) y Opus por UDP (menos demora, con ocultamiento de paquetes perdidos). Búfer adaptativo que sube la demora si la red se vuelve inestable y la baja cuando se normaliza |
-| Efectos de voz | Cadena en Rust: reducción de ruido (RNNoise), filtros, ecualizador de 5 bandas, compuerta, compresor y limitador. 10 preajustes, favoritos y propios, y grabación de prueba para comparar con y sin efectos |
+| Efectos de voz | Cadena en Rust: reducción de ruido (RNNoise), filtros, ecualizador de 5 bandas, compuerta, compresor y limitador. 10 preajustes, favoritos y propios. El editor muestra la onda antes y después de los efectos, avisa si se te escucha bajo y ajusta el volumen con un botón |
 | Atajos | Push-to-talk con la tecla que elijas y atajos globales para silenciar o cambiar de preajuste, con indicador flotante |
 | Cámara | Cualquier cámara o lente del celular, hasta 4K, en H.264, H.265 (por hardware) o JPEG. Calidad automática según la lente, la luz, la red y la temperatura del celular. Fondo desenfocado, de un color o con una imagen propia, procesado en la PC sin mandar nada afuera. Sección Pro con ISO, velocidad, compensación, balance de blancos en kelvin y color. Zoom, enfoque, bitrate, rotación y espejo desde la PC. Salida a OBS Virtual Camera (720p a 4K, hasta 60 fps) y a un enlace MJPEG local (`127.0.0.1`, apagado por defecto) |
 | Parlante | El audio de la PC suena también en el celular (captura loopback de WASAPI) |

@@ -831,6 +831,7 @@ impl CpalPlayback {
         if samples.is_empty() {
             return;
         }
+        let scope_raw = self.engine.scope_on.load(Ordering::Relaxed).then(|| samples.clone());
         let rec_active = self.engine.rec.lock().map(|r| r.active).unwrap_or(false);
         if rec_active {
             let fx = self.engine.chain.process_i16(samples, self.rate);
@@ -838,6 +839,11 @@ impl CpalPlayback {
             *samples = fx;
         } else {
             self.engine.chain.process_i16_in_place(samples, self.rate);
+        }
+        if let Some(raw) = scope_raw {
+            if let Ok(mut scope) = self.engine.scope.lock() {
+                scope.push(&raw, samples, self.rate);
+            }
         }
         if let Ok(mut jb) = self.buf.lock() {
             jb.push_i16(samples);
@@ -909,6 +915,58 @@ struct RecordingState {
     rate: u32,
 }
 
+/// Nivel de 20 ms de audio antes y después de los efectos, para dibujar la onda.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ScopeBlock {
+    pub raw_peak: f32,
+    pub raw_rms: f32,
+    pub fx_peak: f32,
+    pub fx_rms: f32,
+}
+
+/// Arma bloques parejos de 20 ms aunque los paquetes lleguen de otro tamaño.
+#[derive(Default)]
+struct Scope {
+    count: usize,
+    raw_peak: f32,
+    raw_sum: f32,
+    fx_peak: f32,
+    fx_sum: f32,
+    ready: Vec<ScopeBlock>,
+}
+
+/// Si la ventana deja de pedirlos, no se acumulan más que estos (4 s).
+const SCOPE_PENDING: usize = 200;
+
+impl Scope {
+    fn push(&mut self, raw: &[i16], fx: &[i16], rate: u32) {
+        let size = (rate as usize / 50).max(1);
+        for (&r, &f) in raw.iter().zip(fx) {
+            let (r, f) = (f32::from(r) / 32768.0, f32::from(f) / 32768.0);
+            self.raw_peak = self.raw_peak.max(r.abs());
+            self.fx_peak = self.fx_peak.max(f.abs());
+            self.raw_sum += r * r;
+            self.fx_sum += f * f;
+            self.count += 1;
+            if self.count >= size {
+                let n = self.count as f32;
+                let block = ScopeBlock {
+                    raw_peak: self.raw_peak,
+                    raw_rms: (self.raw_sum / n).sqrt(),
+                    fx_peak: self.fx_peak,
+                    fx_rms: (self.fx_sum / n).sqrt(),
+                };
+                let mut ready = std::mem::take(&mut self.ready);
+                if ready.len() >= SCOPE_PENDING {
+                    ready.remove(0);
+                }
+                ready.push(block);
+                *self = Scope { ready, ..Scope::default() };
+            }
+        }
+    }
+}
+
 type PlaybackFactory =
     Arc<dyn Fn(Arc<MicEngineInner>, &OutputDevice, u32) -> Result<Arc<dyn PlaybackBackend>, String> + Send + Sync>;
 
@@ -935,6 +993,8 @@ pub struct MicEngineInner {
     current_session: Mutex<Option<Arc<SecureSocket>>>,
     udp_bind: Mutex<Option<Arc<UdpBinding>>>,
     rec: Mutex<RecordingState>,
+    scope_on: AtomicBool,
+    scope: Mutex<Scope>,
     playback_factory: PlaybackFactory,
 }
 
@@ -1040,6 +1100,8 @@ impl MicEngine {
                     fx: Vec::new(),
                     rate: OPUS_RATE,
                 }),
+                scope_on: AtomicBool::new(false),
+                scope: Mutex::new(Scope::default()),
                 playback_factory,
             }),
             tcp_server: Mutex::new(None),
@@ -1104,6 +1166,17 @@ impl MicEngine {
             .as_ref()
             .map(|p| p.target_ms())
             .unwrap_or(0)
+    }
+
+    /// La onda del editor de voz: solo se mide mientras se está mirando.
+    pub fn set_scope(&self, on: bool) {
+        if self.inner.scope_on.swap(on, Ordering::Relaxed) != on {
+            *self.inner.scope.lock().unwrap() = Scope::default();
+        }
+    }
+
+    pub fn take_scope(&self) -> Vec<ScopeBlock> {
+        std::mem::take(&mut self.inner.scope.lock().unwrap().ready)
     }
 
     pub fn start_record(&self, seconds: f32) {
@@ -1606,6 +1679,23 @@ impl Drop for MicEngine {
 mod tests {
     use super::*;
     use crate::net_common::noop_emit;
+
+    #[test]
+    fn scope_agrupa_en_bloques_de_20_ms() {
+        let mut scope = Scope::default();
+        // Paquetes de 10 ms: recién con dos se completa un bloque
+        scope.push(&[16384; 480], &[8192; 480], 48_000);
+        assert!(scope.ready.is_empty());
+        scope.push(&[-16384; 480], &[0; 480], 48_000);
+        assert_eq!(scope.ready.len(), 1);
+        let block = scope.ready[0];
+        assert_eq!((block.raw_peak, block.fx_peak), (0.5, 0.25));
+        assert!((block.raw_rms - 0.5).abs() < 1e-3);
+        assert!(block.fx_rms < 0.25);
+
+        scope.push(&vec![0; 960 * 500], &vec![0; 960 * 500], 48_000);
+        assert_eq!(scope.ready.len(), SCOPE_PENDING);
+    }
 
     const RATE: u32 = 48_000;
     const MS_BYTES: usize = (RATE as usize * 2) / 1000;
