@@ -350,13 +350,20 @@ private fun MainScreen(darkTheme: Boolean, onToggleTheme: () -> Unit) {
 
     // La PC emparejada cambió de IP (router reiniciado, otra red): seguirla. Se espera un poco porque los
     // anuncios llegan de a uno y la IP actual puede tardar en aparecer; si algo transmite, la IP sirve.
-    LaunchedEffect(found, micState.phase, camState.phase, spkState.phase, ctlState.phase) {
-        val states = listOf(micState, camState, spkState)
-        if (states.any { it.phase == Phase.STREAMING }) return@LaunchedEffect
-        kotlinx.coroutines.delay(FOLLOW_DELAY_MS)
-        val failing = (states + ctlState).any { it.phase == Phase.RETRYING } &&
-            !withContext(Dispatchers.IO) { Pairing.answers(form.host, form.camPort.toIntOrNull() ?: 5006) }
-        val pc = Pairing.movedTo(form.host, Auth.pairedId(context), found, failing) ?: return@LaunchedEffect
+    // Mientras reintenta, la fase va y viene: por eso se mira solo si hay algo en marcha sin conectar.
+    val phases = listOf(micState.phase, camState.phase, spkState.phase, ctlState.phase)
+    val streaming = Phase.STREAMING in phases
+    val trying = !streaming && phases.any { it != Phase.IDLE }
+    LaunchedEffect(found, streaming, trying) {
+        if (streaming) return@LaunchedEffect
+        var moved: FoundPc?
+        do {
+            kotlinx.coroutines.delay(FOLLOW_DELAY_MS)
+            val cableGone = trying && Pairing.isUsb(form.host) &&
+                !withContext(Dispatchers.IO) { Pairing.answers(form.host, form.camPort.toIntOrNull()?.takeIf { it in 1..65535 } ?: 5006) }
+            moved = Pairing.movedTo(form.host, Auth.pairedId(context), found, cableGone)
+        } while (moved == null && trying)
+        val pc = moved ?: return@LaunchedEffect
         pairMessage = context.getString(if (Pairing.isUsb(form.host)) R.string.usb_to_wifi else R.string.pc_moved, pc.host)
         form.applyPc(pc)
         if (micActive) startMic()
