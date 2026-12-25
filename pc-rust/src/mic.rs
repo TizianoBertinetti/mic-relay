@@ -826,6 +826,9 @@ impl CpalPlayback {
     }
 }
 
+/// Cada cuánto se vuelve a probar la salida para escucharse.
+const MONITOR_RETRY: Duration = Duration::from_secs(3);
+
 impl CpalPlayback {
     fn push_i16_slice(&self, samples: &mut Vec<i16>) {
         if samples.is_empty() {
@@ -854,12 +857,16 @@ impl CpalPlayback {
                 Some(m) => m.rate != self.rate,
                 None => true,
             };
-            if need_open {
+            let mut failed = self.engine.monitor_failed.lock().unwrap();
+            // Abrir la salida tarda: si falló, no se insiste con cada paquete porque entrecorta el sonido
+            if need_open && failed.is_none_or(|at| at.elapsed() >= MONITOR_RETRY) {
                 if let Some(old) = guard.take() {
                     old.close();
                 }
+                *failed = Some(Instant::now());
                 if let Ok(pb) = CpalPlayback::open_default_monitor(self.engine.clone(), self.rate) {
                     *guard = Some(Arc::new(pb));
+                    *failed = None;
                 }
             }
             if let Some(mon) = guard.as_ref() {
@@ -980,6 +987,7 @@ pub struct MicEngineInner {
     stop: AtomicBool,
     monitor_enabled: AtomicBool,
     monitor_pb: Mutex<Option<Arc<CpalPlayback>>>,
+    monitor_failed: Mutex<Option<Instant>>,
     peak_bits: AtomicU32,
     bytes_rx: AtomicU64,
     bytes_t0: Mutex<Instant>,
@@ -1081,6 +1089,7 @@ impl MicEngine {
                 stop: AtomicBool::new(false),
                 monitor_enabled: AtomicBool::new(false),
                 monitor_pb: Mutex::new(None),
+                monitor_failed: Mutex::new(None),
                 peak_bits: AtomicU32::new(0.0f32.to_bits()),
                 bytes_rx: AtomicU64::new(0),
                 bytes_t0: Mutex::new(Instant::now()),
@@ -1615,6 +1624,8 @@ impl MicEngine {
                 continue;
             }
 
+            // Llegan datos aunque la salida no abra: si no, a los 10 s se cortaba el control y el celular reconectaba sin fin
+            *bind.last_rx.lock().unwrap() = Instant::now();
             let same_owner = owner.as_ref().is_some_and(|o| Arc::ptr_eq(o, &bind));
             if !same_owner {
                 close_stream(&mut playback, &mut decoder, &mut owner, &mut last_seq);
@@ -1636,7 +1647,6 @@ impl MicEngine {
                 }
             }
 
-            *bind.last_rx.lock().unwrap() = Instant::now();
             inner.bytes_rx.fetch_add(plain.len() as u64, Ordering::Relaxed);
             let seq = u16::from_be_bytes([plain[2], plain[3]]);
             let dec = decoder.as_mut().unwrap();

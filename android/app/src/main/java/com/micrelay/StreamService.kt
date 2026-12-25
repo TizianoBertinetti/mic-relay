@@ -281,22 +281,21 @@ class StreamService : Service() {
         val chosen = MicDevices.find(this, micKey)
         val bluetooth = chosen != null && MicDevices.isBluetooth(chosen)
         val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        if (bluetooth) {  // el micrófono Bluetooth solo funciona en modo comunicación
-            audio.mode = AudioManager.MODE_IN_COMMUNICATION
-            if (Build.VERSION.SDK_INT >= 31) audio.setCommunicationDevice(chosen!!)
-        }
-        val record = AudioRecord(
-            if (bluetooth) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuffer, frameBytes * 4),
-        )
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            record.release()
-            throw IOException("No se pudo abrir el micrófono")
-        }
-        // Fuerza la entrada elegida aunque haya otra conectada (p. ej. unos auriculares Bluetooth)
-        if (chosen != null) record.setPreferredDevice(chosen)
-        val encoder = if (mode != MODE_PCM_TCP) OpusEncoder() else null
+        var record: AudioRecord? = null
+        var encoder: OpusEncoder? = null
         try {
+            if (bluetooth) {  // el micrófono Bluetooth solo funciona en modo comunicación
+                audio.mode = AudioManager.MODE_IN_COMMUNICATION
+                if (Build.VERSION.SDK_INT >= 31) audio.setCommunicationDevice(chosen!!)
+            }
+            record = AudioRecord(
+                if (bluetooth) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuffer, frameBytes * 4),
+            )
+            if (record.state != AudioRecord.STATE_INITIALIZED) throw IOException("No se pudo abrir el micrófono")
+            // Fuerza la entrada elegida aunque haya otra conectada (p. ej. unos auriculares Bluetooth)
+            if (chosen != null) record.setPreferredDevice(chosen)
+            if (mode != MODE_PCM_TCP) encoder = OpusEncoder()
             record.startRecording()
             publish(session, StreamState(Phase.STREAMING, label))
             val buffer = ByteArray(frameBytes)
@@ -309,8 +308,8 @@ class StreamService : Service() {
             }
         } finally {
             encoder?.release()
-            runCatching { record.stop() }
-            record.release()
+            runCatching { record?.stop() }
+            record?.release()
             if (bluetooth) {
                 if (Build.VERSION.SDK_INT >= 31) audio.clearCommunicationDevice()
                 audio.mode = AudioManager.MODE_NORMAL

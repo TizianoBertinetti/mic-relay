@@ -149,6 +149,7 @@ impl Beacon {
                             for target in &targets {
                                 let _ = sock.send_to(&payload, (target.as_str(), port));
                             }
+                            if_socks.retain(|ip, _| ips.contains(ip));
                             for ip in ips {
                                 if !if_socks.contains_key(&ip) {
                                     if let Ok(s) = UdpSocket::bind((ip.as_str(), 0)) {

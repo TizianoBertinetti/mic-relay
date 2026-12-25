@@ -378,7 +378,18 @@ impl Settings {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let text = match fs::read_to_string(path) {
+        // Un antivirus o una copia de seguridad lo pueden tener tomado un momento
+        let mut read = fs::read_to_string(path);
+        for _ in 0..10 {
+            match &read {
+                Err(e) if !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    read = fs::read_to_string(path);
+                }
+                _ => break,
+            }
+        }
+        let text = match read {
             Ok(t) => t,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Self::default(),
             Err(_) => {

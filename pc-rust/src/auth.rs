@@ -446,7 +446,9 @@ fn read_exact_before(conn: &mut TcpStream, mut buf: &mut [u8], deadline: Instant
 
 pub fn server_handshake(conn: TcpStream, channel: &str) -> Option<Arc<SecureSocket>> {
     let key = current_key()?;
-    server_handshake_with_key(conn, channel, &key, HANDSHAKE_TIMEOUT)
+    let session = server_handshake_with_key(conn, channel, &key, HANDSHAKE_TIMEOUT)?;
+    // La clave se pudo cambiar en el medio: el celular que se quiso sacar no tiene que quedar adentro
+    (current_key() == Some(key)).then_some(session)
 }
 
 pub fn server_handshake_with_key(
