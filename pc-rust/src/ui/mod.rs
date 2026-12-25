@@ -1006,6 +1006,11 @@ impl UiState {
             EngineEvent::UpdateSent { sent, total } => phone_update::on_progress(self, sent, total),
             EngineEvent::UpdateFinished { error: None } => phone_update::on_ready(self),
             EngineEvent::UpdateFinished { error: Some(msg) } => phone_update::on_error(self, &msg),
+            EngineEvent::SnapshotSaved(Ok(path)) => {
+                self.add_log("ok", &format!("Foto guardada: {}", path.display()));
+                self.show_message("ok", "Foto guardada en Imágenes/MicRelay");
+            }
+            EngineEvent::SnapshotSaved(Err(e)) => self.show_message("warn", &e),
             EngineEvent::CamCodecRejected { reason } => {
                 self.show_message("warn", &reason);
                 self.status.borrow_mut().cam_notice = reason;

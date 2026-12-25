@@ -843,7 +843,9 @@ impl VideoEngine {
         self.inner.frozen.load(Ordering::Relaxed)
     }
 
-    pub fn save_snapshot(&self) -> Result<std::path::PathBuf, String> {
+    /// Guarda el cuadro actual en Imágenes/MicRelay y avisa con `SnapshotSaved`.
+    /// Comprimir el PNG tarda (hasta segundos en 4K), así que va en otro hilo para no trabar la ventana.
+    pub fn save_snapshot(&self) -> Result<(), String> {
         let frame = self
             .inner
             .latest
@@ -851,25 +853,12 @@ impl VideoEngine {
             .unwrap()
             .clone()
             .ok_or_else(|| "No hay señal de cámara para capturar".to_string())?;
-        let base_dir = std::env::var_os("USERPROFILE")
-            .map(|p| std::path::PathBuf::from(p).join("Pictures").join("MicRelay"))
-            .unwrap_or_else(|| crate::settings::config_dir().join("snapshots"));
-        std::fs::create_dir_all(&base_dir).map_err(|e| format!("No se pudo crear carpeta: {e}"))?;
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let path = base_dir.join(format!("MicRelay_{ts}.png"));
-        image::save_buffer_with_format(
-            &path,
-            &frame.rgb,
-            frame.width,
-            frame.height,
-            ColorType::Rgb8,
-            ImageFormat::Png,
-        )
-        .map_err(|e| format!("Error al guardar PNG: {e}"))?;
-        Ok(path)
+        let emit = self.inner.emit.clone();
+        thread::Builder::new()
+            .name("cam-photo".to_string())
+            .spawn(move || emit(EngineEvent::SnapshotSaved(write_snapshot(&frame))))
+            .map(|_| ())
+            .map_err(|e| format!("No se pudo guardar la foto: {e}"))
     }
 
     pub fn set_idle_image(&self, path: &str) -> Result<(), String> {
@@ -1514,6 +1503,28 @@ impl VideoEngine {
             let _ = stream.write_all(page);
         }
     }
+}
+
+fn write_snapshot(frame: &VideoFrame) -> Result<std::path::PathBuf, String> {
+    let base_dir = std::env::var_os("USERPROFILE")
+        .map(|p| std::path::PathBuf::from(p).join("Pictures").join("MicRelay"))
+        .unwrap_or_else(|| crate::settings::config_dir().join("snapshots"));
+    std::fs::create_dir_all(&base_dir).map_err(|e| format!("No se pudo crear carpeta: {e}"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = base_dir.join(format!("MicRelay_{ts}.png"));
+    image::save_buffer_with_format(
+        &path,
+        &frame.rgb,
+        frame.width,
+        frame.height,
+        ColorType::Rgb8,
+        ImageFormat::Png,
+    )
+    .map_err(|e| format!("Error al guardar PNG: {e}"))?;
+    Ok(path)
 }
 
 impl Drop for VideoEngine {

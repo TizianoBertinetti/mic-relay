@@ -21,6 +21,34 @@ pub const MAX_LINE: usize = 64 * 1024;
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 /// Órdenes que pueden esperar su turno: la interfaz encola y nunca escribe en el socket.
 const OUTBOX_SIZE: usize = 64;
+/// Descanso entre ajustes seguidos: arrastrar un control no le manda al teléfono más de unos 30 por segundo.
+const ADJUST_PACE: Duration = Duration::from_millis(30);
+
+/// Una orden en espera. La de un ajuste se puede reemplazar por otra más nueva mientras no salió.
+struct Order {
+    line: Mutex<Option<Vec<u8>>>,
+    adjust: bool,
+}
+
+impl Order {
+    fn new(line: Vec<u8>, adjust: bool) -> Arc<Self> {
+        Arc::new(Self {
+            line: Mutex::new(Some(line)),
+            adjust,
+        })
+    }
+
+    /// Cambia lo que espera; si ya salió, devuelve la línea para encolarla.
+    fn replace(&self, line: Vec<u8>) -> Result<(), Vec<u8>> {
+        match self.line.lock().unwrap().as_mut() {
+            Some(waiting) => {
+                *waiting = line;
+                Ok(())
+            }
+            None => Err(line),
+        }
+    }
+}
 
 struct Inner {
     state: String,
@@ -28,7 +56,9 @@ struct Inner {
     hello: Value,
     phone_state: Value,
     conn: Option<Arc<SecureSocket>>,
-    outbox: Option<SyncSender<Vec<u8>>>,
+    outbox: Option<SyncSender<Arc<Order>>>,
+    /// El último ajuste encolado, si después no se mandó otra cosa.
+    last_adjust: Option<Arc<Order>>,
     /// APK que se ofreció en esta sesión: solo entonces se atienden los pedidos del teléfono.
     update: Option<PhoneApk>,
     stop: Arc<AtomicBool>,
@@ -39,6 +69,7 @@ impl Inner {
     fn disconnected(&mut self) {
         self.conn = None;
         self.outbox = None;
+        self.last_adjust = None;
         self.update = None;
         self.peer.clear();
         self.hello = Value::Null;
@@ -69,6 +100,7 @@ impl ControlServer {
                 phone_state: Value::Null,
                 conn: None,
                 outbox: None,
+                last_adjust: None,
                 update: None,
                 stop: Arc::new(AtomicBool::new(false)),
                 emit,
@@ -147,6 +179,7 @@ impl ControlServer {
             let mut inn = self.inner.lock().unwrap();
             inn.stop.store(true, Ordering::SeqCst);
             inn.outbox = None;
+            inn.last_adjust = None;
             inn.conn.take()
         };
         if let Some(c) = prev_conn {
@@ -179,18 +212,41 @@ impl ControlServer {
 
     /// Encola una orden para el teléfono; `false` si no hay conexión o dejó de leer.
     pub fn send(&self, message: &Value) -> bool {
-        let Ok(mut payload) = serde_json::to_vec(message) else {
+        self.enqueue(message, false)
+    }
+
+    /// Como `send`, para ajustes que se mandan enteros: si el anterior todavía no salió, este lo reemplaza.
+    /// Así arrastrar un control no llena la cola.
+    pub fn send_adjust(&self, message: &Value) -> bool {
+        self.enqueue(message, true)
+    }
+
+    fn enqueue(&self, message: &Value, adjust: bool) -> bool {
+        let Ok(mut line) = serde_json::to_vec(message) else {
             return false;
         };
-        payload.push(b'\n');
-        let inn = self.inner.lock().unwrap();
-        let (Some(conn), Some(outbox)) = (&inn.conn, &inn.outbox) else {
+        line.push(b'\n');
+        let mut inn = self.inner.lock().unwrap();
+        let (Some(conn), Some(outbox)) = (inn.conn.clone(), inn.outbox.clone()) else {
             return false;
         };
-        if outbox.try_send(payload).is_err() {
+        // Otra orden en el medio corta el reemplazo: el orden en que se pidieron se respeta
+        let previous = inn.last_adjust.take().filter(|_| adjust);
+        if let Some(previous) = previous {
+            match previous.replace(line) {
+                Ok(()) => {
+                    inn.last_adjust = Some(previous);
+                    return true;
+                }
+                Err(back) => line = back,
+            }
+        }
+        let order = Order::new(line, adjust);
+        if outbox.try_send(order.clone()).is_err() {
             conn.shutdown();
             return false;
         }
+        inn.last_adjust = adjust.then_some(order);
         true
     }
 
@@ -206,17 +262,22 @@ impl ControlServer {
                 prev.shutdown();
             }
             inn.conn = Some(conn.clone());
-            let (outbox, queued) = mpsc::sync_channel::<Vec<u8>>(OUTBOX_SIZE);
+            let (outbox, queued) = mpsc::sync_channel::<Arc<Order>>(OUTBOX_SIZE);
             inn.outbox = Some(outbox);
+            inn.last_adjust = None;
             inn.update = None;
             let writer = conn.clone();
             let _ = thread::Builder::new()
                 .name("ctl-writer".to_string())
                 .spawn(move || {
-                    for payload in queued {
-                        if writer.send_all(&payload).is_err() {
+                    for order in queued {
+                        let line = order.line.lock().unwrap().take();
+                        if line.is_some_and(|line| writer.send_all(&line).is_err()) {
                             writer.shutdown();
                             break;
+                        }
+                        if order.adjust {
+                            thread::sleep(ADJUST_PACE);
                         }
                     }
                 });
@@ -352,7 +413,7 @@ impl ControlServer {
                 let Some(chunk) = apk.chunk(offset) else {
                     return;
                 };
-                let _ = outbox.try_send(format!("{chunk}\n").into_bytes());
+                let _ = outbox.try_send(Order::new(format!("{chunk}\n").into_bytes(), false));
                 emit(EngineEvent::UpdateSent {
                     sent: offset as usize,
                     total: apk.bytes.len(),
@@ -423,6 +484,39 @@ mod tests {
             }
         }
         assert!(rejected);
+        srv.stop();
+    }
+
+    #[test]
+    fn arrastrar_un_control_no_corta_y_llega_el_ultimo_valor() {
+        let _guard = auth::test_global_key_guard();
+        let key_str = auth::new_key();
+        auth::set_key(&key_str);
+        let key = auth::decode_key(&key_str).unwrap();
+        let srv = ControlServer::new(Arc::new(|_| {}));
+        let port = srv.start(0).unwrap();
+        let raw = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let phone = auth::client_handshake(raw, "ctl", &key).unwrap();
+        assert!(wait_until(|| srv.send(&json!({"cmd": "get_state"}))));
+        for zoom in 0..1000 {
+            assert!(srv.send_adjust(&json!({"cmd": "camera", "zoom": zoom})), "se cortó en {zoom}");
+        }
+        assert!(srv.send(&json!({"cmd": "otra"})));
+        assert!(srv.send_adjust(&json!({"cmd": "camera", "zoom": 5000})));
+
+        let _ = phone.set_read_timeout(Some(Duration::from_secs(3)));
+        let (mut text, mut chunk) = (String::new(), [0u8; 4096]);
+        while !text.contains("5000") {
+            let n = phone.recv(&mut chunk).expect("sigue conectado");
+            assert!(n > 0, "se cortó");
+            text.push_str(std::str::from_utf8(&chunk[..n]).unwrap());
+        }
+        let got: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let zooms: Vec<i64> = got.iter().filter_map(|m| m["zoom"].as_i64()).collect();
+        assert!(zooms.len() < 60 && zooms.is_sorted(), "{zooms:?}");
+        // La orden del medio llega después del último valor del arrastre y antes del ajuste siguiente
+        let other = got.iter().position(|m| m["cmd"] == "otra").expect("llegó");
+        assert_eq!((got[other - 1]["zoom"].as_i64(), got[other + 1]["zoom"].as_i64()), (Some(999), Some(5000)));
         srv.stop();
     }
 

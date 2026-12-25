@@ -56,6 +56,8 @@ pub enum EngineEvent {
         ok: bool,
         msg: String,
     },
+    /// Se terminó de guardar una foto de la cámara: la ruta, o por qué no se pudo.
+    SnapshotSaved(Result<std::path::PathBuf, String>),
     /// La cámara del teléfono usa un códec que esta PC no puede abrir (se le pide otro).
     CamCodecRejected {
         reason: String,

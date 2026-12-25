@@ -282,7 +282,13 @@ fn fill_sizes(st: &UiState, select_height: Option<u32>, select_fps: Option<u32>)
     st.ctl_fps_ctrl.select(fps_idx);
 }
 
-pub fn send_cmd(st: &UiState, mut msg: Value) {
+pub fn send_cmd(st: &UiState, msg: Value) {
+    let sent = st.control.send(&without_quality_fields(st, msg));
+    warn_if_offline(st, sent);
+}
+
+/// Resolución, fps y códec no viajan cuando los maneja el teléfono.
+fn without_quality_fields(st: &UiState, mut msg: Value) -> Value {
     if msg["cmd"] == "camera" && msg.get("quality").is_none() && by_itself(st) {
         if let Some(fields) = msg.as_object_mut() {
             for key in ["height", "fps", "codec"] {
@@ -290,7 +296,11 @@ pub fn send_cmd(st: &UiState, mut msg: Value) {
             }
         }
     }
-    if !st.control.send(&msg) {
+    msg
+}
+
+fn warn_if_offline(st: &UiState, sent: bool) {
+    if !sent {
         *st.ctl_result.borrow_mut() = (
             "error".to_string(),
             "× No hay un teléfono conectado al control.".to_string(),
@@ -314,7 +324,7 @@ pub fn send_cam_adv(st: &UiState) {
     let (front, height, fps, codec) = cam_params(st);
     let camera_id = st.ctl_camera_id.borrow().clone();
     let aspect = st.ctl_aspect.borrow().clone();
-    send_cmd(
+    let msg = without_quality_fields(
         st,
         json!({
             "cmd": "camera",
@@ -343,6 +353,7 @@ pub fn send_cam_adv(st: &UiState) {
             "wb_tint": st.ctl_wb_tint.get(),
         }),
     );
+    warn_if_offline(st, st.control.send_adjust(&msg));
 }
 
 fn cam_params(st: &UiState) -> (bool, u32, u32, String) {

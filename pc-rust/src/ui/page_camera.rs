@@ -105,13 +105,8 @@ pub fn stage_buttons(st: &Rc<UiState>) -> BoxedWidget {
         ButtonSize::Sm,
         "Sacar foto",
         ButtonState::Normal,
-        move || match st_snap.video.save_snapshot() {
-            Ok(path) => {
-                let msg = format!("Foto guardada: {}", path.display());
-                st_snap.add_log("ok", &msg);
-                st_snap.show_message("ok", "Foto guardada en Imágenes/MicRelay");
-            }
-            Err(e) => {
+        move || {
+            if let Err(e) = st_snap.video.save_snapshot() {
                 st_snap.show_message("warn", &e);
             }
         },
