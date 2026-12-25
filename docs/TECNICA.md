@@ -179,7 +179,7 @@ Las marcas de video son 1 = cámara frontal, 2 = cuadro clave, 4 = configuració
 
 **Anuncio.** JSON con `app`, `v`, `name`, los cuatro puertos e `id`, que es la huella de la clave (8 bytes de un SHA-256). Permite reconocer a la PC emparejada si cambia de IP, sin revelar la clave.
 
-**USB.** `net_common::setup_adb_usb` abre `adb reverse` para los cuatro puertos TCP en el equipo elegido (si hay varios, `ui/page_phone.rs` deja elegir) y el teléfono se conecta a `127.0.0.1`. `adb reverse` no lleva UDP: por cable, `StreamService.kt` pasa Opus por UDP a Opus por TCP.
+**USB.** `net_common::setup_adb_usb` abre `adb reverse` para los cuatro puertos TCP en el equipo elegido (si hay varios, `ui/page_phone.rs` deja elegir) y el teléfono se conecta a `127.0.0.1`. `adb reverse` no lleva UDP: por cable, `StreamService.kt` pasa Opus por UDP a Opus por TCP. Si sacan el cable y la PC emparejada se anuncia en la red, la app sigue por WiFi (`Pairing.movedTo`).
 
 **Actualizar la app del teléfono.** El APK va al lado del `.exe` como `MicRelay.apk` (`phone_app.rs`). El `.exe` publicado lleva su SHA-256: si la copia falta o es otra, baja la de su versión. La PC ofrece tamaño, SHA-256 y versión; el teléfono pide pedazos de 32 KiB, verifica todo y Android pide confirmación. También se puede instalar por USB eligiendo el equipo.
 

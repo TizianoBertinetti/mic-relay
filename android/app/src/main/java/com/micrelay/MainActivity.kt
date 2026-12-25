@@ -1,5 +1,7 @@
 package com.micrelay
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.micrelay.R
 import androidx.compose.ui.res.stringResource
 import android.Manifest
@@ -348,13 +350,15 @@ private fun MainScreen(darkTheme: Boolean, onToggleTheme: () -> Unit) {
 
     // La PC emparejada cambió de IP (router reiniciado, otra red): seguirla. Se espera un poco porque los
     // anuncios llegan de a uno y la IP actual puede tardar en aparecer; si algo transmite, la IP sirve.
-    LaunchedEffect(found, micState.phase, camState.phase, spkState.phase) {
+    LaunchedEffect(found, micState.phase, camState.phase, spkState.phase, ctlState.phase) {
         val states = listOf(micState, camState, spkState)
         if (states.any { it.phase == Phase.STREAMING }) return@LaunchedEffect
         kotlinx.coroutines.delay(FOLLOW_DELAY_MS)
-        val pc = Pairing.movedTo(form.host, Auth.pairedId(context), found) ?: return@LaunchedEffect
+        val failing = (states + ctlState).any { it.phase == Phase.RETRYING } &&
+            !withContext(Dispatchers.IO) { Pairing.answers(form.host, form.camPort.toIntOrNull() ?: 5006) }
+        val pc = Pairing.movedTo(form.host, Auth.pairedId(context), found, failing) ?: return@LaunchedEffect
+        pairMessage = context.getString(if (Pairing.isUsb(form.host)) R.string.usb_to_wifi else R.string.pc_moved, pc.host)
         form.applyPc(pc)
-        pairMessage = context.getString(R.string.pc_moved, pc.host)
         if (micActive) startMic()
         if (camActive) startCam()
         if (spkActive) startSpk()

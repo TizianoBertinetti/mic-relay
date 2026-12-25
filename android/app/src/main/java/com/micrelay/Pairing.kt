@@ -1,5 +1,7 @@
 package com.micrelay
 
+import java.net.InetSocketAddress
+import java.net.Socket
 import android.content.Context
 import android.net.Uri
 import com.google.mlkit.vision.barcode.common.Barcode
@@ -35,11 +37,11 @@ object Pairing {
     /**
      * Si la PC emparejada dejó de anunciarse en [currentHost] y aparece en otra IP, esa es la nueva; si no,
      * null. El anuncio no está autenticado: quien lo imite no tiene la clave y el saludo lo rechaza.
-     * Con USB (127.0.0.1) o sin PC elegida no se cambia nada.
+     * Con USB (127.0.0.1) solo se cambia si [failing]: sacaron el cable y la PC sigue en el WiFi.
      */
-    fun movedTo(currentHost: String, pairedId: String, found: List<FoundPc>): FoundPc? {
+    fun movedTo(currentHost: String, pairedId: String, found: List<FoundPc>, failing: Boolean = false): FoundPc? {
         val host = currentHost.trim()
-        if (pairedId.isEmpty() || host.isEmpty() || host.startsWith("127.")) return null
+        if (pairedId.isEmpty() || host.isEmpty() || (isUsb(host) && !failing)) return null
         val mine = found.filter { it.id == pairedId }
         if (mine.any { it.host == host }) return null
         return mine.firstOrNull { isPrivateIpv4(it.host) && !it.host.startsWith("127.") }
@@ -58,6 +60,10 @@ object Pairing {
             (b[0] == 192 && b[1] == 168) ||
             b[0] == 127
     }
+
+    /** Si algo contesta en [host]: sin el cable, `adb reverse` ya no está y la conexión se rechaza al instante. */
+    fun answers(host: String, port: Int): Boolean =
+        runCatching { Socket().use { it.connect(InetSocketAddress(host.trim(), port), 1_500) } }.isSuccess
 
     /** Por cable la PC es `127.0.0.1`: `adb reverse` lleva solo TCP. */
     fun isUsb(host: String): Boolean = host.trim().startsWith("127.")

@@ -84,6 +84,7 @@
     <string name="camera_permission">Falta permiso de cámara en Ajustes › Apps › Mic Relay.</string>
     <string name="paired_with">Emparejado con %1$s</string>
     <string name="start_denied">Android no dejó iniciar: %1$s</string>
+    <string name="usb_to_wifi">El cable no responde: sigo por WiFi con la PC en %1$s.</string>
     <string name="pc_moved">La PC cambió de IP: ahora es %1$s</string>
     <string name="pair_title">¿Usar esta PC?</string>
     <string name="pair_replacing">Atención: ya estás emparejado con otra PC y esta clave la reemplaza.</string>

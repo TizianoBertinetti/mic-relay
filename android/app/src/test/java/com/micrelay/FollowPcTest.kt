@@ -20,6 +20,12 @@ class FollowPcTest {
     }
 
     @Test
+    fun withoutTheCableItGoesOnOverWifi() {
+        val found = listOf(pc("192.168.0.9", "otra"), pc("192.168.0.20"))
+        assertEquals("192.168.0.20", Pairing.movedTo("127.0.0.1", "mia", found, failing = true)?.host)
+    }
+
+    @Test
     fun ignoresOtherPcsPublicAddressesUsbAndUnpaired() {
         assertNull(Pairing.movedTo("192.168.0.10", "mia", listOf(pc("192.168.0.20", "otra"))))
         assertNull(Pairing.movedTo("192.168.0.10", "mia", listOf(pc("8.8.8.8"), pc("127.0.0.1"))))
