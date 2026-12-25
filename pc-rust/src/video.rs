@@ -529,7 +529,8 @@ struct Inner {
     preview_on: AtomicBool,
     http_viewers: AtomicUsize,
     last_render: Mutex<Option<Instant>>,
-    idle_rgb: Mutex<Arc<Vec<u8>>>,
+    /// Ancho, alto e imagen van juntos: si no coinciden, el codificador JPEG cierra la app.
+    idle: Mutex<(u32, u32, Arc<Vec<u8>>)>,
     stop: AtomicBool,
     session_lock: Mutex<()>,
     current_session: Mutex<Option<Arc<SecureSocket>>>,
@@ -752,7 +753,7 @@ impl VideoEngine {
                 preview_on: AtomicBool::new(false),
                 http_viewers: AtomicUsize::new(0),
                 last_render: Mutex::new(None),
-                idle_rgb: Mutex::new(Arc::new(idle)),
+                idle: Mutex::new((1280, 720, Arc::new(idle))),
                 stop: AtomicBool::new(false),
                 session_lock: Mutex::new(()),
                 current_session: Mutex::new(None),
@@ -856,7 +857,7 @@ impl VideoEngine {
         std::fs::create_dir_all(&base_dir).map_err(|e| format!("No se pudo crear carpeta: {e}"))?;
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
+            .map(|d| d.as_millis())
             .unwrap_or(0);
         let path = base_dir.join(format!("MicRelay_{ts}.png"));
         image::save_buffer_with_format(
@@ -873,10 +874,10 @@ impl VideoEngine {
 
     pub fn set_idle_image(&self, path: &str) -> Result<(), String> {
         let trimmed = path.trim();
-        *self.inner.idle_image_path.lock().unwrap() = trimmed.to_string();
         let (ow, oh) = *self.inner.out_size.lock().unwrap();
         if trimmed.is_empty() {
-            *self.inner.idle_rgb.lock().unwrap() = Arc::new(make_idle_rgb(ow, oh));
+            self.inner.idle_image_path.lock().unwrap().clear();
+            *self.inner.idle.lock().unwrap() = (ow, oh, Arc::new(make_idle_rgb(ow, oh)));
             self.inner.swap_frame(|_| ());
             return Ok(());
         }
@@ -886,7 +887,8 @@ impl VideoEngine {
         let mut canvas = Vec::new();
         let fr = Framing::fit((ow as usize, oh as usize));
         Scaler::default().rgb(rgb.as_raw(), (sw as usize, sh as usize), &fr, &mut canvas);
-        *self.inner.idle_rgb.lock().unwrap() = Arc::new(canvas);
+        *self.inner.idle_image_path.lock().unwrap() = trimmed.to_string();
+        *self.inner.idle.lock().unwrap() = (ow, oh, Arc::new(canvas));
         self.inner.swap_frame(|_| ());
         Ok(())
     }
@@ -905,7 +907,7 @@ impl VideoEngine {
         *self.inner.out_size.lock().unwrap() = (w, h);
         let path = self.inner.idle_image_path.lock().unwrap().clone();
         if path.is_empty() || self.set_idle_image(&path).is_err() {
-            *self.inner.idle_rgb.lock().unwrap() = Arc::new(make_idle_rgb(w, h));
+            *self.inner.idle.lock().unwrap() = (w, h, Arc::new(make_idle_rgb(w, h)));
         }
     }
 
@@ -1355,8 +1357,10 @@ impl VideoEngine {
                     if let Some(f) = frame.filter(|f| f.width == w && f.height == h) {
                         cam.send_rgb(&f.rgb, ts_100ns);
                     } else {
-                        let idle = inner.idle_rgb.lock().unwrap().clone();
-                        cam.send_rgb(&idle, ts_100ns);
+                        let (iw, ih, idle) = inner.idle.lock().unwrap().clone();
+                        if (iw, ih) == (w, h) {
+                            cam.send_rgb(&idle, ts_100ns);
+                        }
                     }
                 }
                 String::new()
@@ -1380,23 +1384,21 @@ impl VideoEngine {
     }
 
     // --- Servidor HTTP MJPEG para OBS ---
-    pub fn set_http(&self, enabled: bool, port: u16) {
+    pub fn set_http(&self, enabled: bool, port: u16) -> Result<(), String> {
         self.http_stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.http_thread.lock().unwrap().take() {
             let _ = h.join();
         }
         if !enabled {
-            return;
+            return Ok(());
         }
         self.http_stop.store(false, Ordering::SeqCst);
         let listener = match TcpListener::bind(("127.0.0.1", port)) {
             Ok(l) => l,
             Err(exc) => {
-                self.inner.log(
-                    "error",
-                    format!("Enlace para OBS: no se pudo usar el puerto {port} ({exc})"),
-                );
-                return;
+                let error = format!("Enlace para OBS: no se pudo usar el puerto {port} ({exc})");
+                self.inner.log("error", error.clone());
+                return Err(error);
             }
         };
         let _ = listener.set_nonblocking(true);
@@ -1443,6 +1445,7 @@ impl VideoEngine {
             })
             .ok();
         *self.http_thread.lock().unwrap() = handle;
+        Ok(())
     }
 
     fn handle_http(mut stream: TcpStream, inner: Arc<Inner>, stop: Arc<AtomicBool>) {
@@ -1481,10 +1484,7 @@ impl VideoEngine {
 
                 let (w, h, rgb_arc): (u32, u32, Arc<Vec<u8>>) = match latest {
                     Some(f) => (f.width, f.height, f.rgb),
-                    None => {
-                        let (ow, oh) = *inner.out_size.lock().unwrap();
-                        (ow, oh, inner.idle_rgb.lock().unwrap().clone())
-                    }
+                    None => inner.idle.lock().unwrap().clone(),
                 };
 
                 let mut jpeg = Vec::with_capacity(64 * 1024);
@@ -1520,7 +1520,7 @@ impl Drop for VideoEngine {
     fn drop(&mut self) {
         self.stop();
         self.set_vcam(false);
-        self.set_http(false, DEFAULT_HTTP_PORT);
+        let _ = self.set_http(false, DEFAULT_HTTP_PORT);
     }
 }
 
@@ -1558,6 +1558,39 @@ mod tests {
         VideoEngine::vcam_run(&engine.inner, &stop, (1280, 720), 30, Err("en uso".to_string()));
         assert_eq!(events.lock().unwrap().last().map(String::as_str), Some("en uso"));
         assert!(!engine.vcam_running());
+    }
+
+    /// Lo que ve OBS sin señal: un JPEG del tamaño de la salida, también justo después de cambiarlo.
+    #[test]
+    fn el_enlace_para_obs_manda_la_imagen_de_espera() {
+        let engine = VideoEngine::new(crate::net_common::noop_emit());
+        for (height, size) in [(720, (1280, 720)), (1080, (1920, 1080))] {
+            engine.set_out_height(height);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            let (inner, stop) = (engine.inner.clone(), Arc::new(AtomicBool::new(false)));
+            let stop_c = stop.clone();
+            let served = thread::spawn(move || VideoEngine::handle_http(server, inner, stop_c));
+            client.write_all(b"GET /video HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            let (mut got, mut chunk) = (Vec::new(), [0u8; 16 * 1024]);
+            let find = |data: &[u8], what: &[u8]| data.windows(what.len()).position(|w| w == what);
+            let jpeg = loop {
+                let n = client.read(&mut chunk).unwrap();
+                assert!(n > 0, "cortó antes de mandar la imagen");
+                got.extend_from_slice(&chunk[..n]);
+                if let (Some(a), Some(b)) = (find(&got, &[0xFF, 0xD8]), find(&got, &[0xFF, 0xD9])) {
+                    break got[a..b + 2].to_vec();
+                }
+            };
+            assert!(got.starts_with(b"HTTP/1.1 200"));
+            let img = image::load_from_memory(&jpeg).unwrap();
+            assert_eq!((img.width(), img.height()), size);
+            stop.store(true, Ordering::SeqCst);
+            drop(client);
+            served.join().unwrap();
+        }
     }
 
     /// El aviso tiene que llegar aunque el teléfono siga mandando cuadros: sin leerlos, cerrar lo borraría.

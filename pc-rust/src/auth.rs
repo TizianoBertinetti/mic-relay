@@ -35,13 +35,15 @@ pub const FAIL_LOG_EVERY: Duration = Duration::from_secs(10);
 
 static GLOBAL_KEY: OnceLock<RwLock<Option<[u8; 32]>>> = OnceLock::new();
 static PENDING: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
-static FAILS_LOG: OnceLock<Mutex<HashMap<String, (Option<Instant>, u32)>>> = OnceLock::new();
+/// Por equipo: cuándo se avisó por última vez y cuántos intentos van desde entonces.
+type Fails = HashMap<String, (Option<Instant>, u32)>;
+static FAILS_LOG: OnceLock<Mutex<Fails>> = OnceLock::new();
 
 fn global_key_lock() -> &'static RwLock<Option<[u8; 32]>> {
     GLOBAL_KEY.get_or_init(|| RwLock::new(None))
 }
 
-fn fails_lock() -> &'static Mutex<HashMap<String, (Option<Instant>, u32)>> {
+fn fails_lock() -> &'static Mutex<Fails> {
     FAILS_LOG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

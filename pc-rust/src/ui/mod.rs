@@ -348,6 +348,10 @@ impl UiState {
             self.mic.stop();
             self.video.stop();
             self.speaker.stop();
+            // Si el teléfono sigue pidiendo el parlante, al reconectar lo volvía a prender en la PC
+            if phone::is_connected(self) {
+                phone::stop(self, "speaker");
+            }
             self.refresh_tray();
             self.bump();
         } else {
@@ -657,7 +661,7 @@ impl UiState {
         if clean_ip.is_empty() {
             return;
         }
-        let now = local_hms();
+        let now = local_day_and_time();
         {
             let mut s = self.settings.borrow_mut();
             if let Some(dev) = s.paired_devices.iter_mut().find(|d| d.ip == clean_ip) {
@@ -869,7 +873,7 @@ impl UiState {
         self.control.stop();
         self.beacon.borrow_mut().stop();
         self.video.set_vcam(false);
-        self.video.set_http(false, 5007);
+        let _ = self.video.set_http(false, 5007);
         *self.tray.borrow_mut() = None;
         if let Some(app) = self.app.borrow().as_ref() {
             app.exit();
@@ -889,6 +893,9 @@ impl UiState {
             UiMsg::Hotkey(ev) => match ev {
                 HotkeyEvent::ToggleMute => self.toggle_mute(),
                 HotkeyEvent::NextPreset => self.cycle_favorite_preset(),
+                HotkeyEvent::Taken(keys) => {
+                    self.add_log("warn", &format!("El atajo {keys} no anda: ya lo usa otro programa"));
+                }
                 HotkeyEvent::PttState(pressed) => {
                     self.mic.set_muted(!pressed);
                     self.settings.borrow_mut().muted = !pressed;
@@ -970,6 +977,10 @@ impl UiState {
                 self.refresh_tray();
                 self.bump();
             }
+            EngineEvent::ControlMics(mics) => {
+                phone::on_mics(self, &mics);
+                self.bump();
+            }
             EngineEvent::ControlHello(data) => {
                 if let Some(name) = data.get("name").and_then(|v| v.as_str()) {
                     let peer = self.control.peer();
@@ -1006,7 +1017,7 @@ impl UiState {
             }
             EngineEvent::RecordDone => {
                 self.rec_deadline.set(None);
-                let has = self.mic.recording().is_some();
+                let has = self.mic.has_recording();
                 *self.rec_status.borrow_mut() = if has {
                     ("ok".to_string(), "○ Listo: oí la grabación con y sin efectos.".to_string())
                 } else {
@@ -1045,6 +1056,13 @@ impl UiState {
                     self.handle_engine_event(EngineEvent::RecordDone);
                 }
             }
+        }
+        // El hilo que reproduce la grabación la marca al terminar
+        let played = self.playback_stop.borrow().as_ref().is_some_and(|f| f.load(Ordering::Relaxed));
+        if played {
+            *self.playback_stop.borrow_mut() = None;
+            *self.rec_status.borrow_mut() = ("ok".to_string(), "○ Listo: oí la grabación con y sin efectos.".to_string());
+            self.bump();
         }
         if let Some(dl) = self.msg_deadline.get() {
             if now >= dl {
@@ -1201,6 +1219,17 @@ impl UiState {
 }
 
 fn local_hms() -> String {
+    let (_, _, h, m, s) = local_time();
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn local_day_and_time() -> String {
+    let (day, month, h, m, _) = local_time();
+    format!("{day:02}/{month:02} {h:02}:{m:02}")
+}
+
+/// Día, mes, hora, minuto y segundo.
+fn local_time() -> (u16, u16, u16, u16, u16) {
     #[cfg(windows)]
     {
         #[repr(C)]
@@ -1230,11 +1259,11 @@ fn local_hms() -> String {
         unsafe {
             GetLocalTime(&mut st);
         }
-        format!("{:02}:{:02}:{:02}", st.hour, st.minute, st.second)
+        (st.day, st.month, st.hour, st.minute, st.second)
     }
     #[cfg(not(windows))]
     {
-        "00:00:00".to_string()
+        (0, 0, 0, 0, 0)
     }
 }
 
@@ -1320,7 +1349,7 @@ pub fn run_gui(start_minimized: bool) {
     video.set_look(initial_settings.cam_look, initial_settings.cam_sharpness);
     video.set_out_height(initial_settings.cam_out_height);
     page_camera::apply_out_fps(&video, &initial_settings);
-    let _ = page_camera::apply_background(&video, &initial_settings);
+    let background_error = page_camera::apply_background(&video, &initial_settings).err();
     if !initial_settings.cam_idle_image.is_empty() {
         let _ = video.set_idle_image(&initial_settings.cam_idle_image);
     }
@@ -1526,7 +1555,18 @@ pub fn run_gui(start_minimized: bool) {
     }
 
     let s = state.settings.borrow().clone();
-    state.video.set_http(s.obs_link_enabled, s.obs_link_port);
+    // La carpeta del programa lleva la versión: sin esto, Windows seguía abriendo la de antes
+    #[cfg(not(debug_assertions))]
+    if s.windows_startup {
+        if let Err(e) = crate::settings::set_windows_startup(true) {
+            state.add_log("warn", &format!("No se pudo actualizar el inicio con Windows ({e})"));
+        }
+    }
+    if let Some(e) = background_error {
+        state.add_log("error", &e);
+        state.show_message("error", &e);
+    }
+    let _ = state.video.set_http(s.obs_link_enabled, s.obs_link_port);
     if s.vcam_enabled {
         state.video.set_vcam(true);
     }

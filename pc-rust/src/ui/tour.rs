@@ -136,9 +136,17 @@ pub struct TourState {
 
 pub fn start(st: &UiState) {
     *st.tour_state.borrow_mut() = TourState::default();
-    *st.phone_update.borrow_mut() = Progress::Idle;
+    forget_result(st);
     st.show_stage(Stage::Camera);
     st.tour.set(Some(Step::Ask));
+}
+
+/// Olvida cómo terminó la instalación anterior, pero no una que sigue en curso.
+fn forget_result(st: &UiState) {
+    let mut progress = st.phone_update.borrow_mut();
+    if matches!(*progress, Progress::Done(_) | Progress::Failed(_)) {
+        *progress = Progress::Idle;
+    }
 }
 
 fn go(st: &UiState, step: Option<Step>) {
@@ -150,7 +158,7 @@ fn go(st: &UiState, step: Option<Step>) {
         ts.pair = (step == Some(Step::Wireless)).then(PairCode::new);
     }
     if matches!(step, Some(Step::Usb | Step::Wireless)) {
-        *st.phone_update.borrow_mut() = Progress::Idle;
+        forget_result(st);
     }
     st.tour.set(step);
     st.bump();

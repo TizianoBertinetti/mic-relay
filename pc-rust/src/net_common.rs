@@ -40,6 +40,8 @@ pub enum EngineEvent {
         detail: String,
     },
     ControlHello(Value),
+    /// Se conectó o desconectó un micrófono del teléfono: la lista nueva.
+    ControlMics(Value),
     ControlPhoneState(Value),
     /// Actualización de la app del teléfono: bytes ya pedidos y total.
     UpdateSent {
@@ -309,20 +311,16 @@ pub fn own_adb_dir() -> Option<std::path::PathBuf> {
 pub fn adb_command() -> Command {
     static FOUND: Mutex<Option<String>> = Mutex::new(None);
     let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
-    let program = found.clone().unwrap_or_else(|| {
-        let program = adb_program();
-        // Sin ninguno instalado se vuelve a buscar: puede aparecer en cualquier momento
-        if program != "adb" {
-            *found = Some(program.clone());
-        }
-        program
-    });
-    let mut cmd = hidden_command(&program);
+    // Sin ninguno instalado se vuelve a buscar: puede aparecer en cualquier momento
+    if found.is_none() {
+        *found = adb_program();
+    }
+    let mut cmd = hidden_command(found.as_deref().unwrap_or("adb"));
     cmd.current_dir(std::env::temp_dir());
     cmd
 }
 
-fn adb_program() -> String {
+fn adb_program() -> Option<String> {
     if hidden_command("adb")
         .current_dir(std::env::temp_dir())
         .arg("version")
@@ -330,7 +328,7 @@ fn adb_program() -> String {
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
-        return "adb".to_string();
+        return Some("adb".to_string());
     }
     let mut candidates = Vec::new();
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -342,12 +340,7 @@ fn adb_program() -> String {
     if let Some(own) = own_adb_dir() {
         candidates.push(own.join("platform-tools").join("adb.exe").to_string_lossy().into_owned());
     }
-    for c in candidates {
-        if std::path::Path::new(&c).exists() {
-            return c;
-        }
-    }
-    "adb".to_string()
+    candidates.into_iter().find(|c| std::path::Path::new(c).exists())
 }
 
 /// Abre los cuatro puertos por el cable del equipo `serial`. Lanza procesos: no llamar en el hilo de la UI.

@@ -34,6 +34,15 @@ class ManualColorTest {
         }
     }
 
+    /** Las cámaras traen dos calibraciones, para luz cálida (17) y de día (21): en cada punta vale solo la suya. */
+    @Test
+    fun eachCalibrationRulesAtItsOwnLight() {
+        val other = FloatArray(9) { srgb[it] * if (it < 3) 1.3f else 1f }
+        val both = SensorColor(srgb, 17, other, 21)
+        assertArrayEquals(ManualColor.gains(SensorColor(srgb, 21, srgb, 21), 2856, 0)!!, ManualColor.gains(both, 2856, 0)!!, 0.01f)
+        assertArrayEquals(ManualColor.gains(SensorColor(other, 21, other, 21), 6504, 0)!!, ManualColor.gains(both, 6504, 0)!!, 0.01f)
+    }
+
     @Test
     fun tintMovesOnlyGreen() {
         val base = ManualColor.gains(ideal, 5000, 0)!!

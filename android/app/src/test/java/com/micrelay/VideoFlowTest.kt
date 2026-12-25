@@ -73,7 +73,7 @@ class VideoFlowTest {
     }
 
     /** Un enlace que lleva [mbps] según el segundo, con un búfer de socket; pasos de 1 ms. */
-    private class Result(val delays: List<Pair<Long, Long>>, val shown: Int) {
+    private class Result(val delays: List<Pair<Long, Long>>, val shown: Int, val bitrate: Int) {
         fun p95(from: Long, to: Long) = delays.filter { it.first in from until to }.map { it.second }.sorted().let { it[it.size * 95 / 100] }
     }
 
@@ -121,7 +121,7 @@ class VideoFlowTest {
                 control.onSent(p.data.size, t * ms - p.bornNs, t * ms)
             }
         }
-        return Result(delays, delays.size)
+        return Result(delays, delays.size, control.current)
     }
 
     @Test
@@ -139,6 +139,7 @@ class VideoFlowTest {
         val r = simulate(20) { 40.0 }
 // El último puede estar todavía en camino
         assertTrue("${r.shown}", r.shown >= 20_000 / 33 - 1)
+        assertEquals(10_000_000, r.bitrate)
     }
 
     @Test

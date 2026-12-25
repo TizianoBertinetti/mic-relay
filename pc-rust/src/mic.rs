@@ -415,49 +415,11 @@ impl JitterBuffer {
         }
     }
 
-    #[cfg(test)]
-    pub fn push(&mut self, data: &[u8]) {
-        self.buf.extend(data);
-        self.trim_overflow();
-    }
-
     pub fn push_i16(&mut self, samples: &[i16]) {
         for &s in samples {
             self.buf.extend(s.to_le_bytes());
         }
         self.trim_overflow();
-    }
-
-    #[cfg(test)]
-    pub fn pull(&mut self, nbytes: usize) -> Vec<u8> {
-        let now = Instant::now();
-        if !self.primed {
-            if self.buf.len() < self.bytes_for_ms(self.target_ms) {
-                return vec![0u8; nbytes];
-            }
-            self.primed = true;
-        }
-        if self.buf.len() < nbytes {
-            let mut out: Vec<u8> = self.buf.drain(..).collect();
-            out.resize(nbytes, 0);
-            self.primed = false;
-            self.underruns += 1;
-            if self.adaptive {
-                self.target_ms = self
-                    .max_ms
-                    .min(((self.target_ms as f64 * 1.4) as u32) + 10);
-            }
-            self.last_event = now;
-            return out;
-        }
-        if self.adaptive
-            && self.target_ms > self.min_ms
-            && now.duration_since(self.last_event) > Duration::from_secs(4)
-        {
-            self.target_ms = self.min_ms.max(self.target_ms.saturating_sub(5));
-            self.last_event = now;
-        }
-        self.buf.drain(..nbytes).collect()
     }
 
     pub fn pull_into(&mut self, samples: usize, out: &mut Vec<i16>) {
@@ -1205,6 +1167,11 @@ impl MicEngine {
         r.active = false;
     }
 
+    pub fn has_recording(&self) -> bool {
+        let r = self.inner.rec.lock().unwrap();
+        !r.active && !r.raw.is_empty()
+    }
+
     pub fn recording(&self) -> Option<(Vec<i16>, Vec<i16>, u32)> {
         let r = self.inner.rec.lock().unwrap();
         if r.active || r.raw.is_empty() {
@@ -1713,7 +1680,6 @@ mod tests {
     }
 
     const RATE: u32 = 48_000;
-    const MS_BYTES: usize = (RATE as usize * 2) / 1000;
 
     #[test]
     fn test_devices_find_and_resolve() {
@@ -1754,45 +1720,47 @@ mod tests {
 
     #[test]
     fn test_jitter_buffer_behavior() {
+        let ms = |n: u32| (RATE / 1000 * n) as usize;
+        let pull = |b: &mut JitterBuffer, n: usize| {
+            let mut out = Vec::new();
+            b.pull_into(n, &mut out);
+            assert_eq!(out.len(), n);
+            out
+        };
+
+        // Hasta juntar el colchón, silencio
         let mut buf = JitterBuffer::new(RATE, 40, 300, true);
-        let chunk10 = vec![1u8; 10 * MS_BYTES];
-        buf.push(&chunk10);
-        assert_eq!(buf.pull(4), vec![0u8; 4]);
+        buf.push_i16(&vec![1; ms(10)]);
+        assert_eq!(pull(&mut buf, 2), [0, 0]);
 
-        let mut buf2 = JitterBuffer::new(RATE, 20, 300, false);
-        let data: Vec<u8> = (0..(40 * MS_BYTES)).map(|i| (i % 256) as u8).collect();
-        buf2.push(&data);
-        assert_eq!(buf2.pull(100), data[..100]);
-        assert_eq!(buf2.pull(100), data[100..200]);
+        let mut buf = JitterBuffer::new(RATE, 20, 300, false);
+        let data: Vec<i16> = (0..ms(40) as i16).collect();
+        buf.push_i16(&data);
+        assert_eq!(pull(&mut buf, 50), data[..50]);
+        assert_eq!(pull(&mut buf, 50), data[50..100]);
 
-        let mut buf3 = JitterBuffer::new(RATE, 20, 300, true);
-        buf3.push(&vec![7u8; 20 * MS_BYTES]);
-        let out = buf3.pull(30 * MS_BYTES);
-        assert_eq!(out.len(), 30 * MS_BYTES);
-        assert!(out[20 * MS_BYTES..].iter().all(|&b| b == 0));
-        assert_eq!(buf3.underruns, 1);
-        assert!(buf3.target_ms > 20);
-
-        let mut buf4 = JitterBuffer::new(RATE, 20, 300, false);
-        buf4.push(&vec![0u8; 20 * MS_BYTES]);
-        buf4.pull(30 * MS_BYTES);
-        assert_eq!(buf4.underruns, 1);
-        assert_eq!(buf4.target_ms, 20);
-
-        let mut buf5 = JitterBuffer::new(RATE, 20, 50, true);
-        for _ in 0..20 {
-            let n = buf5.bytes_for_ms(buf5.target_ms);
-            buf5.push(&vec![0u8; n]);
-            buf5.pull(10_000);
+        // Si falta audio: lo que había, silencio, y un colchón más grande solo si es adaptativo
+        for adaptive in [true, false] {
+            let mut buf = JitterBuffer::new(RATE, 20, 300, adaptive);
+            buf.push_i16(&vec![7; ms(20)]);
+            let out = pull(&mut buf, ms(30));
+            assert!(out[..ms(20)].iter().all(|&v| v == 7) && out[ms(20)..].iter().all(|&v| v == 0));
+            assert_eq!((buf.underruns, buf.target_ms > 20), (1, adaptive));
         }
-        assert_eq!(buf5.target_ms, 50);
 
-        let mut buf6 = JitterBuffer::new(RATE, 40, 300, false);
-        buf6.push(&vec![0u8; 500 * MS_BYTES]);
-        assert_eq!(buf6.len(), 40 * MS_BYTES);
+        let mut buf = JitterBuffer::new(RATE, 20, 50, true);
+        for _ in 0..20 {
+            buf.push_i16(&vec![0; ms(buf.target_ms)]);
+            pull(&mut buf, 5_000);
+        }
+        assert_eq!(buf.target_ms, 50);
 
-        let buf7 = JitterBuffer::new(44_100, 7, 300, true);
-        assert_eq!(buf7.bytes_for_ms(7) % 2, 0);
+        // Demasiado audio junto: se descarta para no acumular demora
+        let mut buf = JitterBuffer::new(RATE, 40, 300, false);
+        buf.push_i16(&vec![0; ms(500)]);
+        assert_eq!(buf.len(), ms(40) * 2);
+
+        assert_eq!(JitterBuffer::new(44_100, 7, 300, true).bytes_for_ms(7) % 2, 0);
     }
 
     #[test]
@@ -1862,6 +1830,61 @@ mod tests {
             assert!(matches!(sock.recv(&mut [0u8; 1]), Ok(0) | Err(_)), "rate={rate}");
         }
         assert!(!opened.load(Ordering::SeqCst));
+        eng.stop();
+    }
+
+    /// Un paquete perdido, uno repetido y basura de otro equipo no cortan el audio por UDP.
+    #[test]
+    fn el_audio_por_udp_aguanta_una_red_con_problemas() {
+        let _guard = auth::test_global_key_guard();
+        let key_str = auth::new_key();
+        auth::set_key(&key_str);
+        let key = auth::decode_key(&key_str).unwrap();
+        let heard = Arc::new(FakePlayback { data: Mutex::new(Vec::new()), closed: AtomicBool::new(false) });
+        let output = heard.clone();
+        let eng = MicEngine::with_factory(noop_emit(), Arc::new(move |_, _, _| Ok(output.clone())));
+        let dev = OutputDevice { index: 0, name: "CABLE Input".to_string(), api: "MME".to_string() };
+        let port = eng.start(0, Some(dev)).unwrap();
+        let conn = auth::client_handshake(std::net::TcpStream::connect(("127.0.0.1", port)).unwrap(), "mic", &key).unwrap();
+        let mut hdr = MAGIC_V2.to_vec();
+        hdr.extend_from_slice(&48_000u32.to_be_bytes());
+        hdr.extend_from_slice(&[1, 16, 2]);
+        conn.send_all(&hdr).unwrap();
+        let wait = |cond: &dyn Fn() -> bool| {
+            let t0 = Instant::now();
+            while !cond() && t0.elapsed() < Duration::from_secs(3) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            cond()
+        };
+        assert!(wait(&|| eng.mode_name() == "Opus · UDP"));
+
+        let encoder = audiopus::coder::Encoder::new(OpusSampleRate::Hz48000, OpusChannels::Mono, audiopus::Application::Voip).unwrap();
+        let mut opus = [0u8; 512];
+        let n = encoder.encode(&[1000i16; 960], &mut opus).unwrap();
+        let packet = |seq: u16| {
+            let mut plain = UDP_MAGIC.to_vec();
+            plain.extend_from_slice(&seq.to_be_bytes());
+            plain.extend_from_slice(&opus[..n]);
+            auth::udp_seal(&plain, &conn.udp_key, u64::from(seq))
+        };
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let send = |data: &[u8]| {
+            udp.send_to(data, ("127.0.0.1", port)).unwrap();
+        };
+        let frames = |count: usize| heard.data.lock().unwrap().len() == count * 960 * 2;
+        send(&packet(1));
+        assert!(wait(&|| frames(1)));
+        send(&[0u8; 6000]);
+        send(b"basura");
+        send(&packet(2));
+        send(&packet(2));
+        // Falta el 3: se rellena
+        send(&packet(4));
+        assert!(wait(&|| frames(4)), "llegaron {} bytes", heard.data.lock().unwrap().len());
+        thread::sleep(Duration::from_millis(50));
+        assert!(frames(4), "el repetido no se puede oír dos veces");
+        conn.shutdown();
         eng.stop();
     }
 

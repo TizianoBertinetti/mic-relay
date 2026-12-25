@@ -347,38 +347,38 @@ pub fn shortcuts_panel(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
 }
 
 fn apply_ports(st: &Rc<UiState>) {
-    let parse_or = |ctrl: &creamui::widgets::TextController, fallback: u16| -> Option<u16> {
-        let v = ctrl.value().trim().parse::<u16>().ok()?;
-        if (1024..=65535).contains(&v) {
-            Some(v)
-        } else {
-            let _ = fallback;
-            None
-        }
-    };
+    let parse_or = |ctrl: &creamui::widgets::TextController| ctrl.value().trim().parse::<u16>().ok().filter(|v| *v >= 1024);
 
     let cur = st.settings.borrow().clone();
-    let Some(p_mic) = parse_or(&st.port_mic_ctrl, cur.port) else {
+    let Some(p_mic) = parse_or(&st.port_mic_ctrl) else {
         st.show_message("error", "Puerto de micrófono inválido (1024-65535)");
         return;
     };
-    let Some(p_cam) = parse_or(&st.port_cam_ctrl, cur.cam_port) else {
+    let Some(p_cam) = parse_or(&st.port_cam_ctrl) else {
         st.show_message("error", "Puerto de cámara inválido (1024-65535)");
         return;
     };
-    let Some(p_spk) = parse_or(&st.port_spk_ctrl, cur.speaker_port) else {
+    let Some(p_spk) = parse_or(&st.port_spk_ctrl) else {
         st.show_message("error", "Puerto de parlante inválido (1024-65535)");
         return;
     };
-    let Some(p_ctl) = parse_or(&st.port_ctl_ctrl, cur.control_port) else {
+    let Some(p_ctl) = parse_or(&st.port_ctl_ctrl) else {
         st.show_message("error", "Puerto de control inválido (1024-65535)");
         return;
     };
-    let Some(p_obs) = parse_or(&st.port_obs_ctrl, cur.obs_link_port) else {
+    let Some(p_obs) = parse_or(&st.port_obs_ctrl) else {
         st.show_message("error", "Puerto enlace OBS inválido (1024-65535)");
         return;
     };
 
+    let mut ports = [p_mic, p_cam, p_spk, p_ctl, p_obs];
+    ports.sort_unstable();
+    if ports.windows(2).any(|w| w[0] == w[1]) {
+        st.show_message("error", "Cada función necesita su propio puerto: hay dos iguales");
+        return;
+    }
+
+    let mut problem = None;
     let ctl_changed = p_ctl != cur.control_port;
     let obs_changed = p_obs != cur.obs_link_port;
 
@@ -396,16 +396,18 @@ fn apply_ports(st: &Rc<UiState>) {
     if ctl_changed {
         st.control.stop();
         if let Err(e) = st.control.start(p_ctl) {
-            st.add_log(
-                "error",
-                &format!("Control: no se pudo abrir el puerto {p_ctl} ({e})"),
-            );
+            let error = format!("Control: no se pudo abrir el puerto {p_ctl} ({e})");
+            st.add_log("error", &error);
+            problem = Some(error);
         }
     }
     if obs_changed {
         let enabled = st.settings.borrow().obs_link_enabled;
-        st.video.set_http(enabled, p_obs);
+        problem = st.video.set_http(enabled, p_obs).err().or(problem);
     }
-    st.show_message("ok", "Puertos actualizados");
+    match problem {
+        Some(e) => st.show_message("error", &e),
+        None => st.show_message("ok", "Puertos actualizados"),
+    }
     st.bump();
 }

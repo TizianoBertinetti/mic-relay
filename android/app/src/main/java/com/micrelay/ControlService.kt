@@ -205,6 +205,8 @@ class ControlService : Service() {
 
         var last = ""
         var lastSent = 0L
+        var mics = MicDevices.list(this)
+        var lastMicsCheck = System.currentTimeMillis()
         while (session.active && alive.get()) {
             while (true) {
                 val problem = Updater.outcomes.poll() ?: break
@@ -217,6 +219,15 @@ class ControlService : Service() {
                 send(json)
                 last = text
                 lastSent = now
+            }
+            // Un auricular recién conectado tiene que aparecer también en la PC
+            if (now - lastMicsCheck > 3_000) {
+                lastMicsCheck = now
+                val current = MicDevices.list(this)
+                if (current != mics) {
+                    mics = current
+                    send(JSONObject().put("evt", "mics").put("mics", micsJson(current)))
+                }
             }
             Thread.sleep(300)
         }
@@ -290,11 +301,11 @@ class ControlService : Service() {
             .put("version", version)
             .put("caps", JSONObject().put("back", lens(false)).put("front", lens(true)))
             .put("cameras", camerasJson)
-            .put(
-                "mics",
-                JSONArray(MicDevices.list(this).map { JSONObject().put("key", it.key).put("label", it.label) }),
-            )
+            .put("mics", micsJson(MicDevices.list(this)))
     }
+
+    private fun micsJson(mics: List<MicOption>) =
+        JSONArray(mics.map { JSONObject().put("key", it.key).put("label", it.label) })
 
     private fun stateJson(): JSONObject {
         val prefs = Prefs.of(this)

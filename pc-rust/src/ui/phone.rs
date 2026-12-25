@@ -73,20 +73,19 @@ pub fn on_hello(st: &UiState, data: Value) {
     }
     *st.ctl_cameras.borrow_mut() = cams;
 
-    let mut keys = vec![String::new()];
-    if let Some(mics) = data.get("mics").and_then(|v| v.as_array()) {
-        for m in mics {
-            keys.push(
-                m.get("key")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-            );
-        }
-    }
-    *st.ctl_mic_keys.borrow_mut() = keys;
-    st.ctl_mic_ctrl.select(0);
+    st.ctl_mic_keys.borrow_mut().clear();
+    on_mics(st, &data["mics"]);
     fill_sizes(st, None, None);
+}
+
+/// Lista de micrófonos del teléfono. El elegido sigue elegido si todavía está; si no, Automático.
+pub fn on_mics(st: &UiState, mics: &Value) {
+    let mut keys = vec![String::new()];
+    keys.extend(mics.as_array().into_iter().flatten().map(|m| m["key"].as_str().unwrap_or("").to_string()));
+    let chosen = st.ctl_mic_keys.borrow().get(st.ctl_mic_ctrl.peek_selected()).cloned().unwrap_or_default();
+    let idx = keys.iter().position(|k| *k == chosen).unwrap_or(0);
+    *st.ctl_mic_keys.borrow_mut() = keys;
+    st.ctl_mic_ctrl.select(idx);
 }
 
 /// El teléfono tiene el parlante iniciado (conectado o tratando de conectarse).

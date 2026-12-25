@@ -133,8 +133,9 @@ pub fn apply_background(video: &video::VideoEngine, s: &Settings) -> Result<(), 
         "image" if !s.cam_bg_image.trim().is_empty() => match image::open(s.cam_bg_image.trim()) {
             Ok(img) => Backdrop::Image(Arc::new(img)),
             Err(e) => {
-                video.set_background(Backdrop::Original);
-                return Err(format!("No se pudo abrir la imagen: {e}"));
+                // Quien elige una imagen quiere tapar lo que hay atrás: sin ella se desenfoca, no se muestra
+                video.set_background(Backdrop::Blur);
+                return Err(format!("No se pudo abrir la imagen de fondo, se desenfoca: {e}"));
             }
         },
         _ => Backdrop::Original,
@@ -410,7 +411,9 @@ pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
             let port = st_link.settings.borrow().obs_link_port;
             st_link.settings.borrow_mut().obs_link_enabled = enabled;
             st_link.schedule_save();
-            st_link.video.set_http(enabled, port);
+            if let Err(e) = st_link.video.set_http(enabled, port) {
+                st_link.show_message("error", &e);
+            }
             st_link.bump();
         },
         t,
@@ -431,7 +434,7 @@ pub fn more(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
         "Aplicar",
         ButtonState::Normal,
         move || {
-            let path = st_idle_apply.cam_idle_path_ctrl.value();
+            let path = st_idle_apply.cam_idle_path_ctrl.value().trim().trim_matches('"').to_string();
             match st_idle_apply.video.set_idle_image(&path) {
                 Ok(()) => {
                     st_idle_apply.settings.borrow_mut().cam_idle_image = path;

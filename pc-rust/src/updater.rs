@@ -138,12 +138,16 @@ fn fetch(version: &str, name: &str, dir: &Path) -> Result<PathBuf, String> {
 fn fetch_checked(version: &str, name: &str, dir: &Path) -> Result<PathBuf, String> {
     let sums = fetch(version, "SHA256SUMS.txt", dir)?;
     let file = fetch(version, name, dir)?;
-    let want = fs::read_to_string(sums).ok().and_then(|s| find_sha256(&s, name));
-    let got = fs::read(&file).ok().map(|data| sha256_hex(&data));
-    if want.is_none() || want != got {
+    if !matches_sums(&sums, &file, name) {
         return Err("la descarga no coincide con su SHA-256: no se instala.".to_string());
     }
     Ok(file)
+}
+
+fn matches_sums(sums: &Path, file: &Path, name: &str) -> bool {
+    let want = fs::read_to_string(sums).ok().and_then(|s| find_sha256(&s, name));
+    let got = fs::read(file).ok().map(|data| sha256_hex(&data));
+    want.is_some() && want == got
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -203,7 +207,9 @@ struct WorkDir(PathBuf);
 
 impl WorkDir {
     fn beside(file: &Path) -> Result<Self, String> {
-        let path = file.with_file_name(".micrelay-update");
+        // Una por destino: la app de la PC y la del celular se pueden actualizar a la vez
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let path = file.with_file_name(format!(".micrelay-{name}.tmp"));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir(&path).map_err(|_| NO_WRITE.to_string())?;
         Ok(Self(path))
@@ -233,6 +239,21 @@ pub fn system32(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solo_se_acepta_el_archivo_con_su_suma() {
+        let dir = std::env::temp_dir().join(format!("micrelay-sumas-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (sums, file) = (dir.join("SHA256SUMS.txt"), dir.join("app.exe"));
+        fs::write(&file, b"programa").unwrap();
+        fs::write(&sums, format!("{}  app.exe\n", sha256_hex(b"programa"))).unwrap();
+        assert!(matches_sums(&sums, &file, "app.exe"));
+        assert!(!matches_sums(&sums, &file, "otra.exe"));
+        assert!(!matches_sums(&dir.join("no-esta.txt"), &file, "app.exe"));
+        fs::write(&file, b"programa cambiado").unwrap();
+        assert!(!matches_sums(&sums, &file, "app.exe"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// Carpeta propia de cada prueba, que se borra al terminar.
     struct Dir(PathBuf);
@@ -337,6 +358,6 @@ mod tests {
         assert_ne!(d.read(NOTICES), "viejo");
         fs::remove_file(d.0.join(APK)).unwrap();
         download_apk("9.9.9", &d.0.join(APK)).unwrap();
-        assert!(d.0.join(APK).exists() && !d.0.join(".micrelay-update").exists());
+        assert!(d.0.join(APK).exists() && fs::read_dir(&d.0).unwrap().flatten().all(|f| !f.file_name().to_string_lossy().starts_with(".micrelay-")));
     }
 }

@@ -238,7 +238,7 @@ fn effects_checkbox(st: &Rc<UiState>, enabled: bool, t: &UpliftoTokens) -> Boxed
 /// Grabar 5 segundos y compararlos con y sin efectos, o escucharse en vivo.
 fn test_row(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
     let is_rec = st.mic.is_recording();
-    let has_rec = st.mic.recording().is_some();
+    let has_rec = st.mic.has_recording();
     let (rec_st, rec_txt) = st.rec_status.borrow().clone();
 
     let st_rec = st.clone();
@@ -692,7 +692,7 @@ fn build_editor(st: &Rc<UiState>, voice: &Voice, t: &UpliftoTokens, content_w: f
     }
 
     rows.push(widgets::note_text(
-        "Al mover cualquier control, el preajuste activo se copia a «Custom» y se edita ahí. Con «Guardar como preajuste» lo conservás con tu nombre.",
+        "Al mover un control de un preajuste incluido, se copia a «Custom» y se edita ahí. Los tuyos se cambian directamente. Con «Guardar como preajuste» lo conservás con tu nombre.",
         t,
     ));
 
@@ -712,7 +712,16 @@ fn save_user_preset(st: &Rc<UiState>) {
         .collect::<String>()
         .trim_matches('_')
         .to_string();
-    let vid = format!("user_{slug}");
+    // «Voz 1» y «Voz-1» dan el mismo identificador: el que ya existe con otro nombre no se pisa
+    let vid = {
+        let users = st.user_voices.borrow();
+        let base = format!("user_{slug}");
+        let same = clean_name.to_lowercase();
+        (1..)
+            .map(|n| if n == 1 { base.clone() } else { format!("{base}_{n}") })
+            .find(|id| users.iter().find(|v| v.id == *id).is_none_or(|v| v.name.to_lowercase() == same))
+            .unwrap_or(base)
+    };
 
     let mut voice = st.active_voice();
     voice.id = vid.clone();
@@ -773,7 +782,8 @@ fn play_recording(st: &Rc<UiState>, with_effects: bool) {
     thread::Builder::new()
         .name("voice-test-play".to_string())
         .spawn(move || {
-            let _ = mic::play_pcm_default(pcm_arc, rate, stop_flag);
+            let _ = mic::play_pcm_default(pcm_arc, rate, stop_flag.clone());
+            stop_flag.store(true, Ordering::Relaxed);
         })
         .ok();
 

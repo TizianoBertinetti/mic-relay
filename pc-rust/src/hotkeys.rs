@@ -11,6 +11,8 @@ pub enum HotkeyEvent {
     NextPreset,
     PttState(bool),
     PttCaptured(Option<String>),
+    /// Otro programa ya usa esa combinación.
+    Taken(&'static str),
 }
 
 #[derive(Default)]
@@ -438,8 +440,11 @@ fn run_win32_loop(
             let want_hk = hotkey_mute_enabled.load(Ordering::Relaxed);
             if want_hk && !hk_registered {
                 let mods = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
-                let _ = RegisterHotKey(null_mut(), ID_HK_MUTE, mods, 0x4D); // Ctrl+Shift+M
-                let _ = RegisterHotKey(null_mut(), ID_HK_PRESET, mods, 0x50); // Ctrl+Shift+P
+                for (id, key, name) in [(ID_HK_MUTE, 0x4D, "Ctrl+Shift+M"), (ID_HK_PRESET, 0x50, "Ctrl+Shift+P")] {
+                    if RegisterHotKey(null_mut(), id, mods, key) == 0 {
+                        on_event(HotkeyEvent::Taken(name));
+                    }
+                }
                 hk_registered = true;
             } else if !want_hk && hk_registered {
                 let _ = UnregisterHotKey(null_mut(), ID_HK_MUTE);

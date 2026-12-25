@@ -254,7 +254,7 @@ private fun MainScreen(darkTheme: Boolean, onToggleTheme: () -> Unit) {
                 Text(
                     (if (replacing) stringResource(R.string.pair_replacing) + " " else "") +
                         stringResource(R.string.pair_body, pc.name, pc.host, Auth.fingerprint(pc.key).take(8)),
-                    color = if (replacing) c.shu else c.ink2,
+                    color = if (replacing) c.shuText else c.ink2,
                 )
             },
             confirmButton = {

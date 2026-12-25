@@ -75,9 +75,12 @@ fn run_headless(port: u16, device_hint: Option<String>, latency: u32, gain: f32)
     let devices = list_outputs();
     let device = if let Some(ref hint_raw) = device_hint {
         let hint = hint_raw.to_lowercase();
+        // Primero el índice exacto: un número también puede ser parte del nombre de otra salida
         let found = devices
-            .into_iter()
-            .find(|d| d.index.to_string() == *hint_raw || d.name.to_lowercase().contains(&hint));
+            .iter()
+            .find(|d| d.index.to_string() == *hint_raw)
+            .or_else(|| devices.iter().find(|d| d.name.to_lowercase().contains(&hint)))
+            .cloned();
         match found {
             Some(d) => d,
             None => {

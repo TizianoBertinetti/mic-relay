@@ -705,6 +705,7 @@ pub(crate) mod tests {
         assert!(!want.is_empty());
         assert_eq!(got.len(), want.len());
         assert!(got == want, "la imagen de la GPU no coincide");
+        assert!(gpu.on_gpu(), "se pasó al procesador: no se comparó nada");
     }
 
     /// El color viaja marcado en el video: sin respetarlo, los rojos salen naranjas.
@@ -724,6 +725,7 @@ pub(crate) mod tests {
                 let mut out = YuvFrame::default();
                 let got = access_units(stream).iter().filter(|u| dec.decode(u, &mut out).unwrap()).count();
                 assert!(got > 0);
+                assert_eq!(dec.on_gpu(), mode == "gpu");
                 assert_eq!(out.color, YuvColor { bt709, full_range }, "{mode}");
                 let mut canvas = Vec::new();
                 Scaler::default().yuv(&out, &Framing::fit((320, 180)), &mut canvas);

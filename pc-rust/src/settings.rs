@@ -529,7 +529,11 @@ impl Settings {
         copy.pair_key = protect_secret(&self.pair_key);
         let json = serde_json::to_string_pretty(&copy).map_err(io::Error::other)?;
         let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json.as_bytes())?;
+        // Los datos tienen que estar en el disco antes del cambio de nombre: si se corta la luz, quedaba vacío
+        let mut file = fs::File::create(&tmp)?;
+        io::Write::write_all(&mut file, json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
         fs::rename(&tmp, path)?;
         Ok(())
     }

@@ -312,6 +312,17 @@ impl ControlServer {
                 });
                 emit(EngineEvent::ControlHello(msg.clone()));
             }
+            "mics" => {
+                let emit = {
+                    let mut inn = inner.lock().unwrap();
+                    if !inn.hello.is_object() {
+                        return;
+                    }
+                    inn.hello["mics"] = msg["mics"].clone();
+                    inn.emit.clone()
+                };
+                emit(EngineEvent::ControlMics(msg["mics"].clone()));
+            }
             "state" => {
                 let emit = {
                     let mut inn = inner.lock().unwrap();

@@ -14,6 +14,10 @@ pub const BAND_FREQS: [f32; 5] = [80.0, 250.0, 1000.0, 3500.0, 8000.0];
 pub const BAND_Q: [f32; 5] = [0.8, 1.0, 1.0, 1.0, 0.8];
 pub const BAND_NAMES: [&str; 5] = ["Graves", "Cuerpo", "Medios", "Presencia", "Brillo"];
 pub const GAIN_LIMIT: f32 = 12.0;
+/// Piso de ruido con el que se arranca: -45 dB.
+const NR_FLOOR_START: f64 = 0.005_623;
+/// El nivel típico de un ruido parejo está un poco arriba de su mínimo.
+const NR_FLOOR_BIAS: f64 = 1.25;
 pub const CUSTOM_ID: &str = "custom";
 
 fn default_id() -> String {
@@ -311,6 +315,9 @@ struct DspState {
     nr_max_atten: f64,
     nr_env: f64,
     nr_floor: f64,
+    nr_low: f64,
+    nr_low_prev: f64,
+    nr_count: u32,
     nr_gain: f64,
     nr_attack: f64,
     nr_release: f64,
@@ -386,8 +393,11 @@ impl DspState {
             rn_out: VecDeque::with_capacity(DenoiseState::FRAME_SIZE * 2),
             nr_enabled,
             nr_max_atten,
-            nr_env: 0.0,
-            nr_floor: 10f64.powf(-45.0 / 20.0),
+            nr_env: NR_FLOOR_START,
+            nr_floor: NR_FLOOR_START,
+            nr_low: NR_FLOOR_START,
+            nr_low_prev: NR_FLOOR_START,
+            nr_count: 0,
             nr_gain: 1.0,
             nr_attack: Self::coeff(5.0, r),
             nr_release: Self::coeff(80.0, r),
@@ -409,6 +419,21 @@ impl DspState {
         }
     }
 
+    /// Mover un control rearma la cadena con el audio andando: lo que ya venía midiendo sigue, así no se oye un salto.
+    fn continue_from(&mut self, old: DspState) {
+        if self.filters.len() == old.filters.len() {
+            for (new, old) in self.filters.iter_mut().zip(&old.filters) {
+                (new.z1, new.z2) = (old.z1, old.z2);
+            }
+        }
+        if self.rn_state.is_some() && old.rn_state.is_some() {
+            (self.rn_state, self.rn_in, self.rn_out) = (old.rn_state, old.rn_in, old.rn_out);
+        }
+        (self.nr_env, self.nr_floor, self.nr_gain) = (old.nr_env, old.nr_floor, old.nr_gain);
+        (self.nr_low, self.nr_low_prev, self.nr_count) = (old.nr_low, old.nr_low_prev, old.nr_count);
+        (self.gate_env, self.gate_gain, self.comp_env) = (old.gate_env, old.gate_gain, old.comp_env);
+    }
+
     #[inline]
     fn process_sample(&mut self, sample: i16) -> i16 {
         let mut x = sample as f64 / 32768.0;
@@ -425,12 +450,16 @@ impl DspState {
                 self.nr_release
             };
             self.nr_env = c * self.nr_env + (1.0 - c) * abs_x;
-            // Estimador lento de piso de ruido (~ -45 dB base, sube suavemente si hay piso estable)
-            if self.nr_env < self.nr_floor {
-                self.nr_floor = 0.999 * self.nr_floor + 0.001 * self.nr_env.max(1e-4);
-            } else {
-                self.nr_floor = 0.99995 * self.nr_floor + 0.00005 * self.nr_env.min(0.05);
+            // El piso es lo más bajo que se oyó en los últimos 2 a 4 s: una vocal larga no cuenta como ruido
+            self.nr_low = self.nr_low.min(self.nr_env);
+            self.nr_count += 1;
+            if self.nr_count >= self.rate * 2 {
+                self.nr_low_prev = self.nr_low;
+                self.nr_low = self.nr_env;
+                self.nr_count = 0;
             }
+            let lowest = self.nr_low.min(self.nr_low_prev) * NR_FLOOR_BIAS;
+            self.nr_floor = 0.999 * self.nr_floor + 0.001 * lowest.clamp(1e-4, 0.05);
             let snr = (self.nr_env / self.nr_floor.max(1e-5)).clamp(0.0, 10.0);
             let target_g = if snr <= 1.2 {
                 self.nr_max_atten
@@ -505,6 +534,8 @@ struct ChainInner {
     enabled: bool,
     voice: Voice,
     dsp: Option<DspState>,
+    /// La cadena de antes del último cambio, hasta que llegue audio.
+    previous: Option<DspState>,
 }
 
 /// Aplica una `Voice` a bloques de PCM 16-bit mono. Seguro entre hilos.
@@ -526,6 +557,7 @@ impl VoiceChain {
                 enabled: true,
                 voice: default,
                 dsp: None,
+                previous: None,
             }),
         }
     }
@@ -539,7 +571,9 @@ impl VoiceChain {
     pub fn set_voice(&self, voice: Voice) {
         if let Ok(mut g) = self.inner.lock() {
             g.voice = voice;
-            g.dsp = None;
+            if let Some(old) = g.dsp.take() {
+                g.previous = Some(old);
+            }
         }
     }
 
@@ -558,7 +592,11 @@ impl VoiceChain {
             None => true,
         };
         if needs_rebuild {
-            g.dsp = Some(DspState::build(&g.voice, rate));
+            let mut dsp = DspState::build(&g.voice, rate);
+            if let Some(old) = g.previous.take().filter(|old| old.rate == rate) {
+                dsp.continue_from(old);
+            }
+            g.dsp = Some(dsp);
         }
         let dsp = g.dsp.as_mut().unwrap();
         if let Some(rn) = dsp.rn_state.as_mut() {
@@ -667,6 +705,36 @@ mod tests {
         v_hp.hp = 300.0;
         let hp_resp = response_db(&v_hp, &[50.0, 5000.0]);
         assert!(hp_resp[0] < -20.0 && hp_resp[1].abs() < 0.1);
+    }
+
+    /// Cuánto baja o sube la cadena una señal, en dB, entre dos momentos en segundos.
+    fn change_db(voice: Voice, input: &[i16], from: f64, to: f64) -> f64 {
+        let chain = VoiceChain::new();
+        chain.set_voice(voice);
+        let out = chain.process_i16(input, RATE);
+        let part = (from * RATE as f64) as usize..(to * RATE as f64) as usize;
+        20.0 * (rms(&out[part.clone()]) / rms(&input[part])).log10()
+    }
+
+    #[test]
+    fn la_reduccion_baja_el_ruido_y_no_la_voz_sostenida() {
+        let mut voice = custom_default();
+        voice.nr = 8.0;
+        let mut seed = 1u32;
+        let noise: Vec<i16> = (0..RATE * 8)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((seed >> 16) as f64 / 65536.0 * 600.0 - 300.0) as i16
+            })
+            .collect();
+        let quieter = change_db(voice.clone(), &noise, 6.0, 8.0);
+        assert!(quieter < -5.0, "el ruido parejo tiene que bajar: {quieter:.1} dB");
+
+        // Un segundo de ruido y dos de una nota: la nota sale entera
+        let mut held = noise[..RATE as usize].to_vec();
+        held.extend(tone(220.0, 2.0, 0.03));
+        let kept = change_db(voice, &held, 1.5, 3.0);
+        assert!(kept > -1.0, "la voz sostenida no puede bajar: {kept:.1} dB");
     }
 
     #[test]

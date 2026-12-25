@@ -390,6 +390,7 @@ impl SpeakerEngine {
 
             let silence = vec![0u8; chunk_bytes];
             let wait_dur = Duration::from_millis((CHUNK_MS as u64) * 2);
+            let mut checked = Instant::now();
 
             while !inner.stop.load(Ordering::SeqCst) && !session_done.load(Ordering::SeqCst) {
                 // Comprobar si esta sesión sigue siendo la activa
@@ -405,6 +406,14 @@ impl SpeakerEngine {
 
                 if let Some(e) = lost.lock().ok().and_then(|mut g| g.take()) {
                     return Err(format!("se perdió la salida capturada: {e}"));
+                }
+                // La captura queda atada a la salida que había al empezar: si cambió la predeterminada, se reabre
+                if dev_name != wanted && checked.elapsed() >= Duration::from_secs(2) {
+                    checked = Instant::now();
+                    let now = cpal::default_host().default_output_device().and_then(|d| d.name().ok());
+                    if now.is_some_and(|n| n != dev_name) {
+                        return Err("cambió la salida de Windows".to_string());
+                    }
                 }
 
                 let chunk = {
