@@ -195,6 +195,8 @@ mod imp {
         pts_100ns: i64,
         out_buf_size: u32,
         provides_samples: bool,
+        /// Memoria para el próximo cuadro cuando el decodificador no trae la suya: pedirla de nuevo son 3 MB por vuelta.
+        spare_output: Option<IMFSample>,
     }
 
     impl MfVideoDecoder {
@@ -292,6 +294,7 @@ mod imp {
                     pts_100ns: 0,
                     out_buf_size: 0,
                     provides_samples: false,
+                    spare_output: None,
                 };
                 dec.configure_nv12_output()?;
 
@@ -395,6 +398,7 @@ mod imp {
             self.out_buf_size = info.cbSize;
             // MFT_OUTPUT_STREAM_PROVIDES_SAMPLES = 0x100, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES = 0x200
             self.provides_samples = (info.dwFlags & 0x300) != 0;
+            self.spare_output = None;
             Ok(())
         }
 
@@ -455,7 +459,14 @@ mod imp {
         /// `false` si hace falta más entrada. Un cambio de formato no trae imagen: se vuelve a pedir.
         unsafe fn drain_one(&mut self, out: &mut YuvFrame) -> Result<bool, String> {
             for _ in 0..4 {
-                let own = if self.provides_samples { None } else { Some(self.output_sample()?) };
+                let own = if self.provides_samples {
+                    None
+                } else {
+                    Some(match self.spare_output.take() {
+                        Some(sample) => sample,
+                        None => self.output_sample()?,
+                    })
+                };
                 let mut out_data = [MFT_OUTPUT_DATA_BUFFER {
                     dwStreamID: 0,
                     pSample: std::mem::ManuallyDrop::new(own),
@@ -473,14 +484,27 @@ mod imp {
                     Ok(()) => {
                         let Some(sample) = returned_sample else { return Ok(false) };
                         self.copy_frame(&sample, out)?;
+                        self.keep_output(sample);
                         return Ok(true);
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => self.configure_nv12_output()?,
-                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(false),
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                        if let Some(sample) = returned_sample {
+                            self.keep_output(sample);
+                        }
+                        return Ok(false);
+                    }
                     Err(e) => return Err(format!("ProcessOutput: {e}")),
                 }
             }
             Ok(false)
+        }
+
+        /// Guarda la memoria para el próximo cuadro, vacía. Si es del decodificador, se devuelve.
+        unsafe fn keep_output(&mut self, sample: IMFSample) {
+            let emptied = !self.provides_samples
+                && sample.GetBufferByIndex(0).and_then(|b| b.SetCurrentLength(0)).is_ok();
+            self.spare_output = emptied.then_some(sample);
         }
 
         unsafe fn output_sample(&self) -> Result<IMFSample, String> {

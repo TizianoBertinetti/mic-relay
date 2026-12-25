@@ -149,6 +149,8 @@ class VideoService : LifecycleService() {
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private var cameraProvider: ProcessCameraProvider? = null
     private var boundCamera: Camera? = null
+    private val applied = AppliedControls()
+    private val zoomQueue = LatestWins<Zoom> { zoom, done -> sendZoom(zoom, done) }
 
     // Ajustes de la sesión
     private var cameraId = ""
@@ -563,6 +565,9 @@ class VideoService : LifecycleService() {
                     analysis.setAnalyzer(analysisExecutor, ::onJpegFrame)
                     boundCamera = provider.bindToLifecycle(this, camera, analysis)
                 }
+                // Una cámara recién abierta no tiene ninguno de los ajustes
+                applied.clear()
+                zoomQueue.reset()
                 applyCameraControls()
                 cameraRetryMs = CAMERA_RETRY_MIN_MS
             } catch (e: Exception) {
@@ -582,20 +587,29 @@ class VideoService : LifecycleService() {
         }
     }
 
-    private fun applyCameraControls() {
-        val cam = boundCamera ?: return
-        runCatching {
-            if (zoomRatioExact > 0f) {
+    private fun sendZoom(zoom: Zoom, done: () -> Unit) {
+        val cam = boundCamera ?: return done()
+        val sent = runCatching {
+            if (zoom.exact > 0f) {
                 val zs = cam.cameraInfo.zoomState.value
                 val minZ = zs?.minZoomRatio ?: 1f
                 val maxZ = zs?.maxZoomRatio ?: 4f
-                cam.cameraControl.setZoomRatio(zoomRatioExact.coerceIn(minZ, maxZ))
+                cam.cameraControl.setZoomRatio(zoom.exact.coerceIn(minZ, maxZ))
             } else {
-                cam.cameraControl.setLinearZoom(zoomRatio.coerceIn(0f, 1f))
+                cam.cameraControl.setLinearZoom(zoom.linear.coerceIn(0f, 1f))
             }
-        }
+        }.getOrNull() ?: return done()
+        // Avisa cuando la cámara ya entrega cuadros con ese zoom, o si lo descartó
+        sent.addListener({ done() }, ContextCompat.getMainExecutor(this))
+    }
+
+    /** Le manda a la cámara solo lo que cambió: cada pedido ocupa cuadros, y repetirlos atrasa al zoom que se arrastra. */
+    private fun applyCameraControls() {
+        val cam = boundCamera ?: return
+        val zoom = Zoom(zoomRatioExact, zoomRatio)
+        if (applied.changed("zoom", zoom)) zoomQueue.offer(zoom)
         runCatching {
-            if (cam.cameraInfo.hasFlashUnit()) {
+            if (cam.cameraInfo.hasFlashUnit() && applied.changed("torch", torchEnabled)) {
                 cam.cameraControl.enableTorch(torchEnabled)
             }
         }
@@ -605,7 +619,8 @@ class VideoService : LifecycleService() {
                 val exp = cam.cameraInfo.exposureState
                 if (exp.isExposureCompensationSupported) {
                     val r = exp.exposureCompensationRange
-                    cam.cameraControl.setExposureCompensationIndex(evIndex.coerceIn(r.lower, r.upper))
+                    val index = evIndex.coerceIn(r.lower, r.upper)
+                    if (applied.changed("ev", index)) cam.cameraControl.setExposureCompensationIndex(index)
                 }
             }
         }
@@ -663,7 +678,7 @@ class VideoService : LifecycleService() {
                         CaptureRequest.COLOR_CORRECTION_GAINS, RggbChannelVector(white[0], white[1], white[1], white[2]),
                     )
             }
-            if (byHand) {
+            val exposure = if (byHand) {
                 val (iso, shutter) = CameraTiming.manualExposure(
                     manualIso, manualShutterNs, light, activeFps, manual.iso, manual.shutterNs, antibandingMode,
                 )
@@ -673,23 +688,29 @@ class VideoService : LifecycleService() {
                     .setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, shutter)
                     // Sin exposición automática el rango de fps no rige: el ritmo sale de acá
                     .setCaptureRequestOption(CaptureRequest.SENSOR_FRAME_DURATION, 1_000_000_000L / activeFps)
+                listOf(iso, shutter, activeFps)
             } else {
                 builder
                     .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                     .setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, aeLockEnabled)
+                listOf(aeLockEnabled)
             }
 
-            if (focusMode == "manual" && minFocusDist > 0f) {
+            val focus = if (focusMode == "manual" && minFocusDist > 0f) focusDist.coerceIn(0f, 1f) * minFocusDist else null
+            if (focus != null) {
                 builder
                     .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-                    .setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focusDist.coerceIn(0f, 1f) * minFocusDist)
+                    .setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
             } else {
                 builder.setCaptureRequestOption(
                     CaptureRequest.CONTROL_AF_MODE,
                     CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
                 )
             }
-            Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(builder.build())
+            val options = listOf(awb, awbLocked, stab, ois, ab, nr, edge, white?.toList(), transform, exposure, focus)
+            if (applied.changed("options", options)) {
+                Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(builder.build())
+            }
         }
     }
 
