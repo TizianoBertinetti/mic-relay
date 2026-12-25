@@ -1605,7 +1605,12 @@ impl MicEngine {
                     }
                     continue;
                 }
-                Err(_) => break,
+                // Un datagrama más grande que el búfer (WSAEMSGSIZE), de cualquier equipo, no puede cortar el audio
+                Err(e) if e.raw_os_error() == Some(10040) => continue,
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
             };
 
             let Some(bind) = inner.udp_bind.lock().unwrap().clone() else {

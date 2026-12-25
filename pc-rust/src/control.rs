@@ -36,6 +36,15 @@ struct Inner {
 }
 
 impl Inner {
+    fn disconnected(&mut self) {
+        self.conn = None;
+        self.outbox = None;
+        self.update = None;
+        self.peer.clear();
+        self.hello = Value::Null;
+        self.phone_state = Value::Null;
+    }
+
     fn set_state(&mut self, state: &str, detail: &str) {
         self.state = state.to_string();
         (self.emit)(EngineEvent::ControlState {
@@ -151,14 +160,13 @@ impl ControlServer {
         inn.set_state("stopped", "");
     }
 
+    /// Echa al teléfono. El estado se limpia acá: en Windows, cerrar el socket no despierta enseguida a `read_loop`.
     pub fn drop_sessions(&self) {
-        let conn = {
-            let mut inn = self.inner.lock().unwrap();
-            inn.outbox = None;
-            inn.conn.take()
-        };
-        if let Some(c) = conn {
+        let mut inn = self.inner.lock().unwrap();
+        if let Some(c) = inn.conn.take() {
             c.shutdown();
+            inn.disconnected();
+            inn.set_state("listening", "");
         }
     }
 
@@ -255,7 +263,10 @@ impl ControlServer {
                     buffer.clear();
                     break;
                 };
-                Self::handle(&inner, &msg, &peer);
+                let active = inner.lock().unwrap().conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn));
+                if active {
+                    Self::handle(&inner, &msg, &peer);
+                }
             }
         }
 
@@ -266,11 +277,7 @@ impl ControlServer {
             .as_ref()
             .is_some_and(|c| Arc::ptr_eq(c, &conn));
         if was_active {
-            inn.conn = None;
-            inn.outbox = None;
-            inn.peer.clear();
-            inn.hello = Value::Null;
-            inn.phone_state = Value::Null;
+            inn.disconnected();
             if !stop_flag.load(Ordering::SeqCst) {
                 inn.set_state("listening", "");
                 let emit = inn.emit.clone();
@@ -405,6 +412,25 @@ mod tests {
             }
         }
         assert!(rejected);
+        srv.stop();
+    }
+
+    #[test]
+    fn echar_al_telefono_lo_muestra_desconectado() {
+        let _guard = auth::test_global_key_guard();
+        let key_str = auth::new_key();
+        auth::set_key(&key_str);
+        let key = auth::decode_key(&key_str).unwrap();
+        let srv = ControlServer::new(Arc::new(|_| {}));
+        let port = srv.start(0).unwrap();
+        let raw = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let phone = auth::client_handshake(raw, "ctl", &key).unwrap();
+        phone.send_all(b"{\"evt\":\"hello\",\"name\":\"P\"}\n").unwrap();
+        assert!(wait_until(|| srv.state() == "connected"));
+
+        srv.drop_sessions();
+        assert!(wait_until(|| srv.state() == "listening"));
+        assert_eq!((srv.peer(), srv.hello()), (String::new(), Value::Null));
         srv.stop();
     }
 

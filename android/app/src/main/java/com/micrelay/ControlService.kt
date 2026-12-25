@@ -44,6 +44,8 @@ class ControlService : Service() {
         const val ACTION_START = "com.micrelay.CTL_START"
         const val ACTION_STOP = "com.micrelay.CTL_STOP"
         const val EXTRA_HOST = "host"
+        /** La persona lo apagó desde la notificación: no se vuelve a prender solo al abrir la app. */
+        const val EXTRA_FORGET = "forget"
         const val EXTRA_PORT = "port"
 
         private const val CHANNEL_ID = "ctl"
@@ -63,6 +65,7 @@ class ControlService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            if (intent.getBooleanExtra(EXTRA_FORGET, false)) Prefs.of(this).edit().putBoolean(Prefs.REMOTE, false).apply()
             stopLoop()
             stopSelf()
             return START_NOT_STICKY
@@ -110,7 +113,7 @@ class ControlService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val stop = PendingIntent.getService(
-            this, 4, Intent(this, ControlService::class.java).setAction(ACTION_STOP),
+            this, 4, Intent(this, ControlService::class.java).setAction(ACTION_STOP).putExtra(EXTRA_FORGET, true),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -474,7 +477,7 @@ class ControlService : Service() {
                 val intent = Intent(this, VideoService::class.java)
                     .setAction(VideoService.ACTION_START)
                     .putExtra(VideoService.EXTRA_HOST, host)
-                    .putExtra(VideoService.EXTRA_PORT, prefs.getString(Prefs.CAM_PORT, "5006")?.toIntOrNull() ?: 5006)
+                    .putExtra(VideoService.EXTRA_PORT, Prefs.port(prefs.getString(Prefs.CAM_PORT, null), 5006))
                     .putExtra(VideoService.EXTRA_CAMERA_ID, prefs.getString(Prefs.CAMERA_ID, "") ?: "")
                     .putExtra(VideoService.EXTRA_ASPECT, prefs.getString(Prefs.ASPECT, "16:9") ?: "16:9")
                     .putExtra(VideoService.EXTRA_FRONT, prefs.getBoolean(Prefs.FRONT, false))
@@ -511,7 +514,7 @@ class ControlService : Service() {
                 val intent = Intent(this, StreamService::class.java)
                     .setAction(StreamService.ACTION_START)
                     .putExtra(StreamService.EXTRA_HOST, host)
-                    .putExtra(StreamService.EXTRA_PORT, prefs.getString(Prefs.MIC_PORT, "5005")?.toIntOrNull() ?: 5005)
+                    .putExtra(StreamService.EXTRA_PORT, Prefs.port(prefs.getString(Prefs.MIC_PORT, null), 5005))
                     .putExtra(StreamService.EXTRA_MIC, prefs.getString(Prefs.MIC_KEY, "") ?: "")
                     .putExtra(
                         StreamService.EXTRA_MODE,
@@ -529,7 +532,7 @@ class ControlService : Service() {
                 val intent = Intent(this, SpeakerService::class.java)
                     .setAction(SpeakerService.ACTION_START)
                     .putExtra(SpeakerService.EXTRA_HOST, host)
-                    .putExtra(SpeakerService.EXTRA_PORT, prefs.getString(Prefs.SPK_PORT, "5008")?.toIntOrNull() ?: 5008)
+                    .putExtra(SpeakerService.EXTRA_PORT, Prefs.port(prefs.getString(Prefs.SPK_PORT, null), 5008))
                 launch(intent, running, "el parlante")
             }
             else -> result(false, "Orden desconocida")

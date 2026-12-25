@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -286,7 +287,7 @@ class StreamService : Service() {
         try {
             if (bluetooth) {  // el micrófono Bluetooth solo funciona en modo comunicación
                 audio.mode = AudioManager.MODE_IN_COMMUNICATION
-                if (Build.VERSION.SDK_INT >= 31) audio.setCommunicationDevice(chosen!!)
+                openBluetooth(audio, chosen!!)
             }
             record = AudioRecord(
                 if (bluetooth) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
@@ -311,9 +312,28 @@ class StreamService : Service() {
             runCatching { record?.stop() }
             record?.release()
             if (bluetooth) {
-                if (Build.VERSION.SDK_INT >= 31) audio.clearCommunicationDevice()
+                if (Build.VERSION.SDK_INT >= 31) {
+                    audio.clearCommunicationDevice()
+                } else {
+                    @Suppress("DEPRECATION")
+                    audio.stopBluetoothSco()
+                }
                 audio.mode = AudioManager.MODE_NORMAL
             }
+        }
+    }
+
+    /** Android pide acá la salida del mismo auricular, no la entrada que eligió la persona. */
+    private fun openBluetooth(audio: AudioManager, mic: AudioDeviceInfo) {
+        if (Build.VERSION.SDK_INT < 31) {
+            @Suppress("DEPRECATION")
+            audio.startBluetoothSco()
+            return
+        }
+        val same = audio.availableCommunicationDevices.filter { it.type == mic.type }
+        val device = same.firstOrNull { it.address == mic.address } ?: same.firstOrNull()
+        if (device == null || !audio.setCommunicationDevice(device)) {
+            throw IOException("No se pudo activar el micrófono Bluetooth")
         }
     }
 

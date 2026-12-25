@@ -12,7 +12,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 
-/** Mismos vectores que pc/auth.py: si cambian de un lado, falla acá. */
+/** Mismos vectores que pc-rust/src/auth.rs: si cambian de un lado, falla acá. */
 class AuthTest {
     private val keyText = "q".repeat(43)
     private val key = Auth.decodeKey(keyText)!!

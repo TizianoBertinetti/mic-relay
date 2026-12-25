@@ -455,7 +455,12 @@ class VideoService : LifecycleService() {
             val focus = if (minFocusDist > 0f) (result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f) / minFocusDist else 0f
             live = Live(iso, exposure, focus.coerceIn(0f, 1f))
             result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let {
-                if (result.get(CaptureResult.CONTROL_AWB_MODE) != CaptureResult.CONTROL_AWB_MODE_OFF) colorTransform = it
+                if (result.get(CaptureResult.CONTROL_AWB_MODE) != CaptureResult.CONTROL_AWB_MODE_OFF) {
+                    val first = colorTransform == null
+                    colorTransform = it
+                    // El balance a mano necesita esta matriz, que recién llega con los primeros cuadros
+                    if (first && wbMode == "manual") main.post { applyCameraControls() }
+                }
             }
             // A mano, lo que junta la cámara no dice cuánta luz hay
             if (result.get(CaptureResult.CONTROL_AE_MODE) == CaptureResult.CONTROL_AE_MODE_OFF) return
@@ -551,9 +556,9 @@ class VideoService : LifecycleService() {
                     val builder = ImageAnalysis.Builder()
                         .setResolutionSelector(selector)
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                    range?.let {
-                        Camera2Interop.Extender(builder).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
-                    }
+                    val interop = Camera2Interop.Extender(builder)
+                    range?.let { interop.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+                    interop.setSessionCaptureCallback(lightMeter)
                     val analysis = builder.build()
                     analysis.setAnalyzer(analysisExecutor, ::onJpegFrame)
                     boundCamera = provider.bindToLifecycle(this, camera, analysis)
@@ -825,7 +830,8 @@ class VideoService : LifecycleService() {
                 }
             }
         } catch (e: IllegalStateException) {
-            // el codificador se detuvo: salir
+            // Si lo detuvimos nosotros, salir. Si falló solo, rearmar la cámara con un codificador nuevo
+            if (encRunning && c === encoder) main.post { if (running && c === encoder) cameraFailed(e) }
         }
     }
 

@@ -39,7 +39,7 @@ internal fun SettingsTab(
             FormRow(stringResource(R.string.pc_ip)) {
                 MicField(
                     value = host,
-                    onChange = { host = it.filter { ch -> ch.isDigit() || ch == '.' || ch == '-' || ch.isLetter() } },
+                    onChange = { host = it.filter { ch -> ch.isDigit() || ch == '.' || ch == '-' || ch.isLetter() }; save() },
                     placeholder = "192.168.0.64",
                     enabled = !busy,
                     keyboardType = KeyboardType.Uri,

@@ -12,6 +12,9 @@ object Prefs {
 
     fun of(context: Context): SharedPreferences = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
+    /** Un puerto guardado que no sirve haría caer el servicio: se usa el de siempre. */
+    fun port(saved: String?, default: Int): Int = saved?.toIntOrNull()?.takeIf { it in 1..65535 } ?: default
+
     const val HOST = "host"
     const val MIC_PORT = "port"
     const val CAM_PORT = "cam_port"

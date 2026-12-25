@@ -71,11 +71,15 @@ import com.micrelay.ui.StatusBadge
 
 private const val FOLLOW_DELAY_MS = 5_000L
 
+private fun hasPermission(context: Context, permission: String) =
+    ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        Pairing.parse(intent?.data)?.let { Pairing.requests.value = it }
+        // Al rotar se vuelve a entrar acá con el mismo enlace, que ya se atendió
+        if (savedInstanceState == null) Pairing.parse(intent?.data)?.let { Pairing.requests.value = it }
         setContent {
             val prefs = remember { Prefs.of(this) }
             val sysDark = isSystemInDarkTheme()
@@ -358,14 +362,14 @@ private fun MainScreen(darkTheme: Boolean, onToggleTheme: () -> Unit) {
 
     val micPermissions = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { granted ->
-        if (granted[Manifest.permission.RECORD_AUDIO] == true) startMic()
+    ) {
+        if (hasPermission(context, Manifest.permission.RECORD_AUDIO)) startMic()
         else pairMessage = context.getString(R.string.mic_permission)
     }
     val camPermissions = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { granted ->
-        if (granted[Manifest.permission.CAMERA] == true) startCam()
+    ) {
+        if (hasPermission(context, Manifest.permission.CAMERA)) startCam()
         else pairMessage = context.getString(R.string.camera_permission)
     }
     val spkPermissions = rememberLauncherForActivityResult(
@@ -377,9 +381,7 @@ private fun MainScreen(darkTheme: Boolean, onToggleTheme: () -> Unit) {
             add(permission)
             if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        val missing = needed.filter {
-            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
-        }
+        val missing = needed.filterNot { hasPermission(context, it) }
         if (missing.isEmpty()) start() else launcher.launch(missing.toTypedArray())
     }
 

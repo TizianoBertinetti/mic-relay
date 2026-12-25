@@ -35,13 +35,13 @@ pub const FAIL_LOG_EVERY: Duration = Duration::from_secs(10);
 
 static GLOBAL_KEY: OnceLock<RwLock<Option<[u8; 32]>>> = OnceLock::new();
 static PENDING: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
-static FAILS_LOG: OnceLock<Mutex<HashMap<String, (Instant, u32)>>> = OnceLock::new();
+static FAILS_LOG: OnceLock<Mutex<HashMap<String, (Option<Instant>, u32)>>> = OnceLock::new();
 
 fn global_key_lock() -> &'static RwLock<Option<[u8; 32]>> {
     GLOBAL_KEY.get_or_init(|| RwLock::new(None))
 }
 
-fn fails_lock() -> &'static Mutex<HashMap<String, (Instant, u32)>> {
+fn fails_lock() -> &'static Mutex<HashMap<String, (Option<Instant>, u32)>> {
     FAILS_LOG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -624,16 +624,16 @@ where
         let mut map = fails_lock().lock().unwrap();
         let entry = map
             .entry(peer.to_string())
-            .or_insert_with(|| (now - Duration::from_secs(3600), 0));
+            .or_insert((None, 0));
         entry.1 += 1;
-        if now.duration_since(entry.0) < FAIL_LOG_EVERY {
+        if entry.0.is_some_and(|t| now.duration_since(t) < FAIL_LOG_EVERY) {
             return;
         }
         let count = entry.1;
-        entry.0 = now;
+        entry.0 = Some(now);
         entry.1 = 0;
         if map.len() > 256 {
-            map.retain(|_, (t, _)| now.duration_since(*t) <= FAIL_LOG_EVERY);
+            map.retain(|_, (t, _)| t.is_some_and(|t| now.duration_since(t) <= FAIL_LOG_EVERY));
         }
         if count == 1 {
             peer.to_string()
@@ -713,18 +713,39 @@ mod tests {
     }
 
     #[test]
+    fn un_saludo_fallido_se_avisa_una_vez_y_despues_se_agrupa() {
+        let mut avisos = Vec::new();
+        note_fail("203.0.113.7", |m| avisos.push(m));
+        note_fail("203.0.113.7", |m| avisos.push(m));
+        assert_eq!(avisos, ["203.0.113.7"]);
+    }
+
+    #[test]
     fn test_known_vectors_cross_platform() {
-        // Matches Python pc/tests/conftest.py TEST_KEY = base64.urlsafe_b64encode(b"\xaa" * 32)
+        // Los mismos valores están en AuthTest.kt: si cambia un solo lado, el celular y la PC dejan de entenderse
         let key_b64 = URL_SAFE_NO_PAD.encode([0xAAu8; 32]);
         let key = decode_key(&key_b64).unwrap();
         let nonce_pc: Vec<u8> = (0u8..16).collect();
         let nonce_phone: Vec<u8> = (16u8..32).collect();
 
-        // Check self-consistent HMAC derivation and SecureSocket framing
-        let r_phone = response(&key, "phone", "mic", &nonce_pc, &nonce_phone);
-        let r_pc = response(&key, "pc", "mic", &nonce_pc, &nonce_phone);
-        assert_ne!(r_phone, r_pc);
-        assert_eq!(hex(&r_phone).len(), 64);
+        assert_eq!(
+            hex(&response(&key, "phone", "mic", &nonce_pc, &nonce_phone)),
+            "b120c09f791a8c91ce303470c76df61eccb22a4bfbc8a44026261c9802edec62"
+        );
+        assert_eq!(
+            hex(&response(&key, "pc", "mic", &nonce_pc, &nonce_phone)),
+            "6a587c069b06b4d658b8ca537db9574140dfd50fa61ef0d77e61da81b399d64a"
+        );
+        assert_eq!(
+            hex(&session_key(&key, "cam", "phone", &nonce_pc, &nonce_phone)),
+            "558ea7a51473a42a8594c24f075ac10f9a6b27341d9bc3c6999cd0c4c005cc29"
+        );
+        let udp = udp_key(&key, &nonce_pc, &nonce_phone);
+        assert_eq!(hex(&udp), "ea6efbfa529a104c897f98442d7468f91e27aaf06651881b8c5e868d101bb94e");
+        assert_eq!(
+            hex(&udp_seal(b"MU\x00\x01opus", &udp, 7)),
+            "0000000000000000000000078576dcbaa0ec27a4d4d387ecb187d1c0d60b9d27a2fc1009"
+        );
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
