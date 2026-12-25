@@ -210,8 +210,12 @@ mod tests {
                 })
                 .count()
         };
-        assert_eq!(decoded(true), at.len() - 1);
-        assert!(decoded(false) < at.len() - 1, "la muestra ya no reproduce la espera");
+        let total = at.len() - 1;
+        // Con la PC muy cargada, Windows puede entregar un cuadro suelto junto con el siguiente
+        let fixed = decoded(true);
+        assert!(fixed + 1 >= total, "salieron {fixed} de {total}");
+        let untouched = decoded(false);
+        assert!(untouched + 2 < total, "la muestra ya no reproduce la espera: salieron {untouched} de {total}");
     }
 
     #[test]

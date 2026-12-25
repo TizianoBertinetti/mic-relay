@@ -387,17 +387,6 @@ pub fn clear_adb_usb() {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_only_own_tunnels_are_removed() {
-        assert!(own_tunnels().is_empty());
-        assert_eq!(remove_args("ABC", 5005), ["-s", "ABC", "reverse", "--remove", "tcp:5005"]);
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct NetDiagnostic {
     pub profile: String,
@@ -447,4 +436,15 @@ pub fn diagnose_network() -> NetDiagnostic {
         }
     }
     NetDiagnostic::default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_only_own_tunnels_are_removed() {
+        assert!(own_tunnels().is_empty());
+        assert_eq!(remove_args("ABC", 5005), ["-s", "ABC", "reverse", "--remove", "tcp:5005"]);
+    }
 }
