@@ -7,6 +7,7 @@ use creamui::widgets::layout::Flex;
 use creamui::widgets::{Button, ButtonSize, ButtonState, ButtonVariant, Select};
 
 use crate::speaker;
+use crate::ui::phone;
 use crate::ui::theme::UpliftoTokens;
 use crate::ui::widgets;
 use crate::ui::UiState;
@@ -46,6 +47,9 @@ pub fn basic(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
                 }
             } else {
                 st_chk.speaker.stop();
+                if phone::is_connected(&st_chk) {
+                    phone::stop(&st_chk, "speaker");
+                }
             }
             st_chk.refresh_tray();
             st_chk.bump();

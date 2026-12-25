@@ -19,8 +19,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.DataInputStream
 import java.io.IOException
+import java.net.ConnectException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 
 /**
  * Usa el teléfono como parlante de la PC: se conecta a la PC y reproduce el audio que ella captura.
@@ -122,8 +124,11 @@ class SpeakerService : Service() {
     private fun playLoop(session: Session, locks: SessionLocks, host: String, port: Int) {
         var backoffMs = 1_000L
         val target = "$host:$port"
+        var failed = false
         while (session.active) {
-            publish(session, StreamState(Phase.CONNECTING, target))
+            // Al reintentar queda a la vista el motivo: con «Conectando» de por medio no se llegaba a leer
+            if (!failed) publish(session, StreamState(Phase.CONNECTING, target))
+            failed = true
             var connected = false
             try {
                 session.using(Socket()) { socket ->
@@ -137,7 +142,8 @@ class SpeakerService : Service() {
                     play(session, DataInputStream(link.input), target)
                 }
             } catch (e: IOException) {
-                publish(session, StreamState(Phase.RETRYING, Errors.human(e)))
+                val off = !connected && (e is ConnectException || e is SocketTimeoutException)
+                publish(session, StreamState(Phase.RETRYING, if (off) getString(R.string.speaker_off_on_pc) else Errors.human(e)))
                 // Sin la clave del QR no tiene sentido reintentar: se para y la app pide escanearlo
                 if (e is Auth.NotPaired) {
                     stopSelf()

@@ -251,26 +251,20 @@ impl SpeakerEngine {
 
     fn find_loopback_device(wanted: &str) -> Result<(cpal::Device, String), String> {
         let host = cpal::default_host();
-        if wanted.is_empty() {
-            let dev = host
-                .default_output_device()
-                .ok_or_else(|| "No encontré la salida predeterminada de Windows.".to_string())?;
-            let name = dev.name().unwrap_or_else(|_| "Predeterminada".to_string());
-            return Ok((dev, name));
-        }
-        let devs = host
-            .output_devices()
-            .map_err(|e| format!("Error al listar salidas: {e}"))?;
-        for d in devs {
-            if let Ok(name) = d.name() {
-                if name == wanted {
-                    return Ok((d, name));
-                }
+        if !wanted.is_empty() {
+            let mut devs = host
+                .output_devices()
+                .map_err(|e| format!("Error al listar salidas: {e}"))?;
+            if let Some(dev) = devs.find(|d| d.name().is_ok_and(|n| n == wanted)) {
+                return Ok((dev, wanted.to_string()));
             }
         }
-        Err(format!(
-            "No encontré la salida «{wanted}» para capturar su audio."
-        ))
+        // La elegida puede no estar más (monitor desconectado, driver nuevo): la predeterminada sirve igual
+        let dev = host
+            .default_output_device()
+            .ok_or_else(|| "No encontré la salida predeterminada de Windows.".to_string())?;
+        let name = dev.name().unwrap_or_else(|_| "Predeterminada".to_string());
+        Ok((dev, name))
     }
 
     fn session_loop(inner: Arc<Inner>, conn: Arc<SecureSocket>, addr: SocketAddr) {
@@ -284,6 +278,12 @@ impl SpeakerEngine {
 
             let wanted = inner.source.lock().unwrap().clone();
             let (dev, dev_name) = Self::find_loopback_device(&wanted)?;
+            if !wanted.is_empty() && dev_name != wanted {
+                inner.log(
+                    "warn",
+                    format!("Parlante: no está la salida «{wanted}»; uso la predeterminada, «{dev_name}»"),
+                );
+            }
             let cfg = dev
                 .default_output_config()
                 .map_err(|e| format!("Error al consultar formato loopback: {e}"))?;

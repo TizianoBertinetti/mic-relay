@@ -89,9 +89,24 @@ pub fn on_hello(st: &UiState, data: Value) {
     fill_sizes(st, None, None);
 }
 
+/// El teléfono tiene el parlante iniciado (conectado o tratando de conectarse).
+fn speaker_wanted(phone_state: &Value) -> bool {
+    matches!(phone_state["spk"]["phase"].as_str(), Some(p) if !p.is_empty() && p != "IDLE")
+}
+
 pub fn on_phone_state(st: &UiState, data: Value) {
     let cfg = data.get("cfg").cloned().unwrap_or(Value::Null);
+    let speaker_before = speaker_wanted(&st.ctl_phone_state.borrow());
+    let speaker_now = speaker_wanted(&data);
     *st.ctl_phone_state.borrow_mut() = data;
+    // «Iniciar parlante» en el teléfono alcanza: si la PC no lo tenía abierto, el teléfono se quedaba
+    // en «Conectando». Solo al pedirlo, así apagarlo en la PC no lo vuelve a prender.
+    if speaker_now && !speaker_before && st.speaker.state() == "stopped" {
+        st.settings.borrow_mut().speaker_enabled = true;
+        st.schedule_save();
+        st.start_speaker();
+        st.refresh_tray();
+    }
 
     if cfg != *st.ctl_cfg.borrow() && cfg.is_object() {
         *st.ctl_cfg.borrow_mut() = cfg.clone();
@@ -1190,6 +1205,13 @@ pub fn missing_note(t: &UpliftoTokens) -> BoxedWidget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn el_telefono_pide_el_parlante() {
+        let phase = |p: &str| speaker_wanted(&json!({"spk": {"phase": p}}));
+        assert!(phase("CONNECTING") && phase("RETRYING"));
+        assert!(!phase("IDLE") && !phase("") && !speaker_wanted(&Value::Null));
+    }
 
     #[test]
     fn bateria_con_y_sin_temperatura() {
