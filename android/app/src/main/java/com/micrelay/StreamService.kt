@@ -183,6 +183,7 @@ class StreamService : Service() {
                     session.using(Socket()) { control ->
                         control.keepAlive = true
                         control.connect(InetSocketAddress(host, port), 4_000)
+                        DeadPeer.watch(control)
                         val link = Auth.handshake(control, "mic", key)
                         link.output.write(header(CODEC_OPUS_UDP))
                         link.output.flush()
@@ -223,6 +224,7 @@ class StreamService : Service() {
                         socket.keepAlive = true
                         socket.sendBufferSize = 32 * 1024 // acota la latencia si el WiFi se atasca
                         socket.connect(InetSocketAddress(host, port), 4_000)
+                        DeadPeer.watch(socket)
                         val link = Auth.handshake(socket, "mic", key)
                         connected = true
                         locks.update(true)

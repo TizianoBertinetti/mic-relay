@@ -206,7 +206,7 @@ Cada función es un servicio en primer plano. `Session.kt` garantiza una sola se
 
 | Falla | Respuesta |
 |---|---|
-| Se corta la red | El teléfono reintenta con espera de 1 a 5 s |
+| Se corta la red | El teléfono da por muerta la conexión si la PC no confirma datos en 10 s, y reintenta con espera de 1 a 5 s |
 | La PC no recibe datos durante 10 s | Da la sesión por muerta |
 | La clave no coincide | El servicio se detiene y pide emparejar de nuevo |
 | Desaparece la salida de audio | `audio_recovery.rs` intenta reabrirla cada segundo |

@@ -1012,6 +1012,7 @@ class VideoService : LifecycleService() {
                     // Unos 100 ms de video: más grande solo junta cuadros que van a llegar tarde
                     socket.sendBufferSize = (bitrate.target / 80).coerceIn(128 * 1024, 256 * 1024)
                     socket.connect(InetSocketAddress(host, port), 4_000)
+                    DeadPeer.watch(socket)
                     val link = Auth.handshake(socket, "cam", Auth.key(this))
                     val out = link.output
                     val s = Sink(socket, out, codec)

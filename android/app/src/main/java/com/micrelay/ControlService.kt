@@ -138,6 +138,7 @@ class ControlService : Service() {
                     socket.tcpNoDelay = true
                     socket.keepAlive = true
                     socket.connect(InetSocketAddress(host, port), 4_000)
+                    DeadPeer.watch(socket)
                     val link = Auth.handshake(socket, "ctl", Auth.key(this))
                     connected = true
                     publish(session, StreamState(Phase.STREAMING, "$host:$port"))
