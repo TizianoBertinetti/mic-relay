@@ -1,18 +1,17 @@
 //! Control del teléfono desde la PC: estado que informa, comandos y los controles que usan
 //! las páginas de Cámara y Micrófono.
 
-use std::rc::Rc;
-
-use creamui::core::{BoxedWidget, Styled};
-use creamui::widgets::layout::{Align, Flex};
-use creamui::widgets::raw::RawText;
-use creamui::widgets::{
-    Button, ButtonSize, ButtonState, ButtonVariant, SegmentedControl, Select, Slider,
-};
 use serde_json::{json, Value};
 
-use crate::ui::theme::UpliftoTokens;
-use crate::ui::{page_camera, page_pro, widgets, UiState};
+use crate::ui::UiState;
+
+mod camera;
+mod panel;
+
+pub use camera::camera_rows;
+pub use panel::{
+    build_panel, mic_input_row, mic_mode_row, missing_note, quality_rows, white_balance_row,
+};
 
 const MAX_JPEG_HEIGHT: u32 = 1440;
 /// Desde esta temperatura se avisa y se ofrece bajar la calidad.
@@ -108,135 +107,138 @@ pub fn on_phone_state(st: &UiState, data: Value) {
     }
 
     if cfg != *st.ctl_cfg.borrow() && cfg.is_object() {
-        *st.ctl_cfg.borrow_mut() = cfg.clone();
-        let front = cfg.get("front").and_then(|v| v.as_bool()).unwrap_or(false);
-        st.ctl_lens_front.set(front);
-        if let Some(cid) = cfg.get("camera_id").and_then(|v| v.as_str()) {
-            if !cid.is_empty() {
-                *st.ctl_camera_id.borrow_mut() = cid.to_string();
-                let cams = st.ctl_cameras.borrow();
-                if let Some(pos) = cams
-                    .iter()
-                    .position(|c| c.get("id").and_then(|v| v.as_str()) == Some(cid))
-                {
-                    st.ctl_cam_ctrl.select(pos);
-                }
-            }
-        }
-
-        if let Some(asp) = cfg.get("aspect").and_then(|v| v.as_str()) {
-            *st.ctl_aspect.borrow_mut() = if asp == "4:3" { "4:3" } else { "16:9" }.to_string();
-        }
-        let codec = cfg
-            .get("codec")
-            .and_then(|v| v.as_str())
-            .unwrap_or("h264")
-            .to_string();
-        *st.ctl_codec.borrow_mut() = codec;
-
-        let mode = cfg
-            .get("audio_mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("pcm")
-            .to_string();
-        *st.ctl_audio_mode.borrow_mut() = mode;
-
-        let sel_h = cfg
-            .get("height")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32);
-        let sel_f = cfg.get("fps").and_then(|v| v.as_u64()).map(|v| v as u32);
-        fill_sizes(st, sel_h, sel_f);
-
-        let mic_key = cfg
-            .get("mic_key")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let idx = st
-            .ctl_mic_keys
-            .borrow()
-            .iter()
-            .position(|k| k == mic_key)
-            .unwrap_or(0);
-        st.ctl_mic_ctrl.select(idx);
-
-        if let Some(z) = cfg.get("zoom").and_then(|v| v.as_f64()) {
-            st.ctl_zoom.set((z as f32).clamp(0.0, 1.0));
-        }
-        if let Some(t) = cfg.get("torch").and_then(|v| v.as_bool()) {
-            st.ctl_torch.set(t);
-        }
-        if let Some(ae) = cfg.get("ae_lock").and_then(|v| v.as_bool()) {
-            st.ctl_ae_lock.set(ae);
-        }
-        if let Some(ev) = cfg.get("ev").and_then(|v| v.as_i64()) {
-            st.ctl_ev.set(ev as i32);
-        }
-        if let Some(wb) = cfg.get("wb").and_then(|v| v.as_str()) {
-            *st.ctl_wb.borrow_mut() = wb.to_string();
-        }
-        if let Some(stab) = cfg.get("stab").and_then(|v| v.as_bool()) {
-            st.ctl_stab.set(stab);
-        }
-        if let Some(bp) = cfg.get("bitrate_profile").and_then(|v| v.as_str()) {
-            *st.ctl_bitrate_profile.borrow_mut() = bp.to_string();
-        }
-        if let Some(fm) = cfg.get("focus_mode").and_then(|v| v.as_str()) {
-            *st.ctl_focus_mode.borrow_mut() = fm.to_string();
-        }
-        if let Some(fd) = cfg.get("focus_dist").and_then(|v| v.as_f64()) {
-            st.ctl_focus_dist.set((fd as f32).clamp(0.0, 1.0));
-        }
-        if let Some(ab) = cfg.get("antibanding").and_then(|v| v.as_str()) {
-            *st.ctl_antibanding.borrow_mut() = ab.to_string();
-        }
-        if let Some(nr) = cfg.get("nr_mode").and_then(|v| v.as_str()) {
-            *st.ctl_nr_mode.borrow_mut() = nr.to_string();
-        }
-        if let Some(iso) = cfg.get("iso").and_then(|v| v.as_i64()) {
-            st.ctl_iso.set(iso as i32);
-        }
-        let number = |key: &str, default: i64| cfg.get(key).and_then(|v| v.as_i64()).unwrap_or(default);
-        st.ctl_shutter_us.set(number("shutter_us", 0));
-        st.ctl_wb_k.set(number("wb_k", 5000) as i32);
-        st.ctl_wb_tint.set(number("wb_tint", 0) as i32);
-        st.ctl_awb_lock.set(cfg.get("awb_lock").and_then(|v| v.as_bool()).unwrap_or(false));
-        if let Some(bs) = cfg.get("black_screen").and_then(|v| v.as_bool()) {
-            st.ctl_black_screen.set(bs);
-        }
+        apply_cfg(st, cfg);
     }
 }
 
-fn fill_sizes(st: &UiState, select_height: Option<u32>, select_fps: Option<u32>) {
-    let lens_caps = active_camera_caps(st);
-    let codec = st.ctl_codec.borrow().clone();
-    let is_43 = st.ctl_aspect.borrow().as_str() == "4:3";
-    let sizes_arr = if is_43 {
-        lens_caps
-            .get("sizes_4_3")
-            .and_then(|v| v.as_array())
-            .filter(|a| !a.is_empty())
-            .or_else(|| lens_caps.get("sizes").and_then(|v| v.as_array()))
-    } else {
-        lens_caps.get("sizes").and_then(|v| v.as_array())
-    };
-
-    let mut sizes: Vec<(u32, u32, u32)> = Vec::new();
-    if let Some(arr) = sizes_arr {
-        for item in arr {
-            if let Some(nums) = item.as_array() {
-                if nums.len() >= 3 {
-                    let w = nums[0].as_u64().unwrap_or(0) as u32;
-                    let h = nums[1].as_u64().unwrap_or(0) as u32;
-                    let max_fps = nums[2].as_u64().unwrap_or(30) as u32;
-                    if codec != "jpeg" || h <= MAX_JPEG_HEIGHT {
-                        sizes.push((w, h, max_fps));
-                    }
-                }
+fn apply_cfg(st: &UiState, cfg: Value) {
+    *st.ctl_cfg.borrow_mut() = cfg.clone();
+    let front = cfg.get("front").and_then(|v| v.as_bool()).unwrap_or(false);
+    st.ctl_lens_front.set(front);
+    if let Some(cid) = cfg.get("camera_id").and_then(|v| v.as_str()) {
+        if !cid.is_empty() {
+            *st.ctl_camera_id.borrow_mut() = cid.to_string();
+            let cams = st.ctl_cameras.borrow();
+            if let Some(pos) = cams
+                .iter()
+                .position(|c| c.get("id").and_then(|v| v.as_str()) == Some(cid))
+            {
+                st.ctl_cam_ctrl.select(pos);
             }
         }
     }
 
+    if let Some(asp) = cfg.get("aspect").and_then(|v| v.as_str()) {
+        *st.ctl_aspect.borrow_mut() = if asp == "4:3" { "4:3" } else { "16:9" }.to_string();
+    }
+    let codec = cfg
+        .get("codec")
+        .and_then(|v| v.as_str())
+        .unwrap_or("h264")
+        .to_string();
+    *st.ctl_codec.borrow_mut() = codec;
+
+    let mode = cfg
+        .get("audio_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("pcm")
+        .to_string();
+    *st.ctl_audio_mode.borrow_mut() = mode;
+
+    let sel_h = cfg
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+    let sel_f = cfg.get("fps").and_then(|v| v.as_u64()).map(|v| v as u32);
+    fill_sizes(st, sel_h, sel_f);
+
+    let mic_key = cfg.get("mic_key").and_then(|v| v.as_str()).unwrap_or("");
+    let idx = st
+        .ctl_mic_keys
+        .borrow()
+        .iter()
+        .position(|k| k == mic_key)
+        .unwrap_or(0);
+    st.ctl_mic_ctrl.select(idx);
+
+    apply_cam_controls_cfg(st, &cfg);
+}
+
+fn apply_cam_controls_cfg(st: &UiState, cfg: &Value) {
+    if let Some(z) = cfg.get("zoom").and_then(|v| v.as_f64()) {
+        st.ctl_zoom.set((z as f32).clamp(0.0, 1.0));
+    }
+    if let Some(t) = cfg.get("torch").and_then(|v| v.as_bool()) {
+        st.ctl_torch.set(t);
+    }
+    if let Some(ae) = cfg.get("ae_lock").and_then(|v| v.as_bool()) {
+        st.ctl_ae_lock.set(ae);
+    }
+    if let Some(ev) = cfg.get("ev").and_then(|v| v.as_i64()) {
+        st.ctl_ev.set(ev as i32);
+    }
+    if let Some(wb) = cfg.get("wb").and_then(|v| v.as_str()) {
+        *st.ctl_wb.borrow_mut() = wb.to_string();
+    }
+    if let Some(stab) = cfg.get("stab").and_then(|v| v.as_bool()) {
+        st.ctl_stab.set(stab);
+    }
+    if let Some(bp) = cfg.get("bitrate_profile").and_then(|v| v.as_str()) {
+        *st.ctl_bitrate_profile.borrow_mut() = bp.to_string();
+    }
+    if let Some(fm) = cfg.get("focus_mode").and_then(|v| v.as_str()) {
+        *st.ctl_focus_mode.borrow_mut() = fm.to_string();
+    }
+    if let Some(fd) = cfg.get("focus_dist").and_then(|v| v.as_f64()) {
+        st.ctl_focus_dist.set((fd as f32).clamp(0.0, 1.0));
+    }
+    if let Some(ab) = cfg.get("antibanding").and_then(|v| v.as_str()) {
+        *st.ctl_antibanding.borrow_mut() = ab.to_string();
+    }
+    if let Some(nr) = cfg.get("nr_mode").and_then(|v| v.as_str()) {
+        *st.ctl_nr_mode.borrow_mut() = nr.to_string();
+    }
+    if let Some(iso) = cfg.get("iso").and_then(|v| v.as_i64()) {
+        st.ctl_iso.set(iso as i32);
+    }
+    let number = |key: &str, default: i64| cfg.get(key).and_then(|v| v.as_i64()).unwrap_or(default);
+    st.ctl_shutter_us.set(number("shutter_us", 0));
+    st.ctl_wb_k.set(number("wb_k", 5000) as i32);
+    st.ctl_wb_tint.set(number("wb_tint", 0) as i32);
+    st.ctl_awb_lock
+        .set(cfg.get("awb_lock").and_then(|v| v.as_bool()).unwrap_or(false));
+    if let Some(bs) = cfg.get("black_screen").and_then(|v| v.as_bool()) {
+        st.ctl_black_screen.set(bs);
+    }
+}
+
+/// Resoluciones que ofrece el lente elegido con el formato y el códec actuales:
+/// (ancho, alto, cuadros/s máximos).
+fn offered_sizes(st: &UiState) -> Vec<(u32, u32, u32)> {
+    let lens_caps = active_camera_caps(st);
+    let list = |name: &str| {
+        lens_caps
+            .get(name)
+            .and_then(|v| v.as_array())
+            .filter(|a| !a.is_empty())
+    };
+    let is_43 = st.ctl_aspect.borrow().as_str() == "4:3";
+    let is_jpeg = st.ctl_codec.borrow().as_str() == "jpeg";
+    let sizes = if is_43 { list("sizes_4_3") } else { None }.or_else(|| list("sizes"));
+    let number = |v: &Value, default: u64| v.as_u64().unwrap_or(default) as u32;
+    sizes
+        .into_iter()
+        .flatten()
+        .filter_map(|item| match item.as_array()?.as_slice() {
+            [w, h, fps, ..] => Some((number(w, 0), number(h, 0), number(fps, 30))),
+            _ => None,
+        })
+        .filter(|(_, h, _)| !is_jpeg || *h <= MAX_JPEG_HEIGHT)
+        .collect()
+}
+
+fn fill_sizes(st: &UiState, select_height: Option<u32>, select_fps: Option<u32>) {
+    let sizes = offered_sizes(st);
     let cur_h = select_height.or_else(|| {
         let heights = st.ctl_res_heights.borrow();
         heights.get(st.ctl_res_ctrl.peek_selected()).copied()
@@ -257,6 +259,7 @@ fn fill_sizes(st: &UiState, select_height: Option<u32>, select_fps: Option<u32>)
         .map(|s| s.2)
         .unwrap_or(30);
 
+    let lens_caps = active_camera_caps(st);
     let mut fps_vals = Vec::new();
     if let Some(arr) = lens_caps.get("fps").and_then(|v| v.as_array()) {
         for v in arr {
@@ -305,35 +308,6 @@ pub fn quality(st: &UiState) -> Option<String> {
 /// Quien maneja la calidad es el celular: la resolución, los fps y el códec de la PC no valen.
 fn by_itself(st: &UiState) -> bool {
     quality(st).is_some_and(|q| q != "manual")
-}
-
-/// Fila «Calidad» y lo que el celular eligió. None con una app del celular anterior.
-pub fn quality_rows(st: &Rc<UiState>, t: &UpliftoTokens) -> Option<Vec<BoxedWidget>> {
-    let current = quality(st)?;
-    const MODES: [&str; 3] = ["auto", "sharp", "manual"];
-    let st_q = st.clone();
-    let pick = SegmentedControl::new(MODES.iter().position(|m| *m == current).unwrap_or(0), move |idx| {
-        let mode = MODES[idx.min(2)];
-        if let Some(cfg) = st_q.ctl_cfg.borrow_mut().as_object_mut() {
-            cfg.insert("quality".to_string(), json!(mode));
-        }
-        if mode != "manual" {
-            page_camera::use_auto_output(&st_q);
-        }
-        send_cmd(&st_q, json!({"cmd": "camera", "action": "set", "quality": mode}));
-        st_q.bump();
-    })
-    .option("Automático")
-    .option("Más nitidez")
-    .option("Manual");
-    let chosen = st.ctl_phone_state.borrow().get("cam_auto").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let hint = match current.as_str() {
-        "manual" => None,
-        _ if chosen.is_empty() => None,
-        "sharp" => Some(format!("Ahora: {chosen}.")),
-        _ => Some(format!("Recomendado. Ahora: {chosen}.")),
-    };
-    Some(vec![widgets::form_row("Calidad", Box::new(pick), hint.as_deref(), t)])
 }
 
 pub fn send_cam_adv(st: &UiState) {
@@ -474,731 +448,6 @@ pub fn start_speaker(st: &UiState) {
 
 pub fn stop(st: &UiState, cmd: &str) {
     send_cmd(st, json!({"cmd": cmd, "action": "stop"}));
-}
-
-/// Panel «Control desde la PC»: datos del teléfono, batería y pantalla negra.
-pub fn build_panel(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
-    let connected = is_connected(st);
-    let name = phone_name(st);
-    let pstate = st.ctl_phone_state.borrow().clone();
-
-    let badge = if connected {
-        widgets::status_badge(&format!("Conectado: {name}"), "ok", t)
-    } else {
-        widgets::status_badge("Sin teléfono", "idle", t)
-    };
-
-    let phone_lbl = if connected {
-        let visible = pstate
-            .get("visible")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let vis_txt = if visible { "abierta" } else { "en segundo plano" };
-        format!("{name} · {} · app {vis_txt}", st.control.peer())
-    } else {
-        "Ningún teléfono conectado al control.".to_string()
-    };
-
-    let (res_st, res_txt) = st.ctl_result.borrow().clone();
-
-    let mut phone_children: Vec<BoxedWidget> = vec![Box::new(
-        RawText::new(&phone_lbl, t.ink, 12.5)
-            .width("100%")
-            .min_width(0.0),
-    )];
-
-    // La batería está siempre arriba; acá solo aparece la salida si se recalienta
-    let hot = pstate
-        .get("battery")
-        .and_then(|b| b.get("temp_c"))
-        .and_then(|v| v.as_f64())
-        .filter(|c| connected && !by_itself(st) && *c >= HOT_C);
-    if let Some(c) = hot {
-        let st_cool = st.clone();
-        phone_children.push(widgets::status_text(
-            "warn",
-            &format!("△ El teléfono está a {c:.0} °C."),
-            t,
-        ));
-        phone_children.push(Box::new(Flex::row().child(Box::new(Button::styled(
-            ButtonVariant::Secondary,
-            ButtonSize::Sm,
-            "Bajar a 1080p 30fps",
-            ButtonState::Normal,
-            move || {
-                send_cmd(
-                    &st_cool,
-                    json!({
-                        "cmd": "camera",
-                        "action": "set",
-                        "quality": "manual",
-                        "height": 1080,
-                        "fps": 30,
-                        "bitrate_profile": "eco"
-                    }),
-                );
-            },
-        )))));
-    }
-
-    let st_blk = st.clone();
-    phone_children.push(widgets::labeled_checkbox(
-        "Modo pantalla negra / ahorro OLED en el teléfono",
-        st.ctl_black_screen.get(),
-        connected,
-        move |on| {
-            st_blk.ctl_black_screen.set(on);
-            if connected {
-                send_cmd(
-                    &st_blk,
-                    json!({"cmd": "display", "action": "set", "black_screen": on}),
-                );
-            }
-            st_blk.bump();
-        },
-        t,
-    ));
-
-    if !connected {
-        phone_children.push(widgets::note_text(
-            "En la app del celular tocá «Activar control remoto». Para iniciar algo desde cero, la app tiene que estar abierta.",
-            t,
-        ));
-    }
-    if !res_txt.is_empty() {
-        phone_children.push(widgets::status_text(&res_st, &res_txt, t));
-    }
-
-    widgets::section("Control desde la PC", vec![badge], phone_children, t)
-}
-
-/// Controles de la cámara del teléfono, ya armados como filas de formulario.
-pub struct CameraRows {
-    pub lens: BoxedWidget,
-    pub aspect: BoxedWidget,
-    pub resolution: BoxedWidget,
-    pub fps: BoxedWidget,
-    pub codec: BoxedWidget,
-    pub bitrate: BoxedWidget,
-    pub quick_zoom: BoxedWidget,
-    pub zoom: BoxedWidget,
-    pub focus: BoxedWidget,
-    pub focus_dist: Option<BoxedWidget>,
-    pub antibanding: BoxedWidget,
-    pub noise: BoxedWidget,
-    pub torch: BoxedWidget,
-    pub stabilization: BoxedWidget,
-}
-
-pub fn camera_rows(st: &Rc<UiState>, t: &UpliftoTokens) -> CameraRows {
-    let connected = is_connected(st);
-    let lens_front = st.ctl_lens_front.get();
-    let cameras_list = st.ctl_cameras.borrow().clone();
-    let lens_ctrl: BoxedWidget = if !cameras_list.is_empty() {
-        let cam_labels: Vec<String> = cameras_list
-            .iter()
-            .map(|c| {
-                c.get("label")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Cámara")
-                    .to_string()
-            })
-            .collect();
-        let cam_refs: Vec<&str> = cam_labels.iter().map(|s| s.as_str()).collect();
-        let st_lens = st.clone();
-        Box::new(
-            Select::controlled(&cam_refs, st.ctl_cam_ctrl.clone())
-                .on_select(move |idx| {
-                    if !connected {
-                        return;
-                    }
-                    let chosen = st_lens.ctl_cameras.borrow().get(idx).cloned();
-                    if let Some(c) = chosen {
-                        let cid = c.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let front = c.get("front").and_then(|v| v.as_bool()).unwrap_or(false);
-                        *st_lens.ctl_camera_id.borrow_mut() = cid.clone();
-                        st_lens.ctl_lens_front.set(front);
-                        fill_sizes(&st_lens, None, None);
-                        let (f, h, fps, codec) = cam_params(&st_lens);
-                        send_cmd(
-                            &st_lens,
-                            json!({
-                                "cmd": "camera",
-                                "action": "set",
-                                "camera_id": cid,
-                                "front": f,
-                                "height": h,
-                                "fps": fps,
-                                "codec": codec,
-                            }),
-                        );
-                        st_lens.bump();
-                    }
-                })
-                .width("100%")
-                .min_width(0.0)
-                .flex_grow(1.0)
-                .flex_shrink(1.0),
-        )
-    } else {
-        let st_lens = st.clone();
-        Box::new(
-            SegmentedControl::new(if lens_front { 1 } else { 0 }, move |idx| {
-                if !connected {
-                    return;
-                }
-                st_lens.ctl_lens_front.set(idx == 1);
-                fill_sizes(&st_lens, None, None);
-                let (f, h, fps, c) = cam_params(&st_lens);
-                send_cmd(
-                    &st_lens,
-                    json!({"cmd": "camera", "action": "set", "front": f, "height": h, "fps": fps, "codec": c}),
-                );
-                st_lens.bump();
-            })
-            .option("Trasera")
-            .option("Frontal"),
-        )
-    };
-
-    let lens_caps = active_camera_caps(st);
-    let aspect_cur = st.ctl_aspect.borrow().clone();
-    let st_asp = st.clone();
-    let seg_aspect = SegmentedControl::new(if aspect_cur == "4:3" { 1 } else { 0 }, move |idx| {
-        if !connected {
-            return;
-        }
-        let next = if idx == 1 { "4:3" } else { "16:9" };
-        *st_asp.ctl_aspect.borrow_mut() = next.to_string();
-        fill_sizes(&st_asp, None, None);
-        let (f, h, fps, c) = cam_params(&st_asp);
-        let cid = st_asp.ctl_camera_id.borrow().clone();
-        send_cmd(
-            &st_asp,
-            json!({"cmd": "camera", "action": "set", "camera_id": cid, "aspect": next, "front": f, "height": h, "fps": fps, "codec": c}),
-        );
-        st_asp.bump();
-    })
-    .option("16:9")
-    .option("4:3");
-
-    let codec = st.ctl_codec.borrow().clone();
-    let mut res_labels = Vec::new();
-    let sizes_arr = if aspect_cur == "4:3" {
-        lens_caps
-            .get("sizes_4_3")
-            .and_then(|v| v.as_array())
-            .filter(|a| !a.is_empty())
-            .or_else(|| lens_caps.get("sizes").and_then(|v| v.as_array()))
-    } else {
-        lens_caps.get("sizes").and_then(|v| v.as_array())
-    };
-    if let Some(arr) = sizes_arr {
-        for item in arr {
-            if let Some(nums) = item.as_array() {
-                if nums.len() >= 2 {
-                    let w = nums[0].as_u64().unwrap_or(0) as u32;
-                    let h = nums[1].as_u64().unwrap_or(0) as u32;
-                    if codec != "jpeg" || h <= MAX_JPEG_HEIGHT {
-                        let mp = (w as f64 * h as f64) / 1_000_000.0;
-                        res_labels.push(format!("{h}p  ({w}×{h} · {mp:.1} MP)"));
-                    }
-                }
-            }
-        }
-    }
-    if res_labels.is_empty() {
-        res_labels.push("720p".to_string());
-    }
-    let res_refs: Vec<&str> = res_labels.iter().map(|s| s.as_str()).collect();
-    let st_res = st.clone();
-    let sel_res = Select::controlled(&res_refs, st.ctl_res_ctrl.clone())
-        .on_select(move |_| {
-            if !connected {
-                return;
-            }
-            let (f, h, fps, c) = cam_params(&st_res);
-            send_cmd(
-                &st_res,
-                json!({"cmd": "camera", "action": "set", "front": f, "height": h, "fps": fps, "codec": c}),
-            );
-        })
-        .width("100%")
-        .min_width(0.0)
-        .flex_grow(1.0)
-        .flex_shrink(1.0);
-
-    let fps_labels: Vec<String> = {
-        let vals = st.ctl_fps_vals.borrow();
-        if vals.is_empty() {
-            vec!["30 fps".to_string()]
-        } else {
-            vals.iter().map(|f| format!("{f} fps")).collect()
-        }
-    };
-    let fps_refs: Vec<&str> = fps_labels.iter().map(|s| s.as_str()).collect();
-    let st_fps = st.clone();
-    let sel_fps = Select::controlled(&fps_refs, st.ctl_fps_ctrl.clone())
-        .on_select(move |_| {
-            if !connected {
-                return;
-            }
-            let (f, h, fps, c) = cam_params(&st_fps);
-            send_cmd(
-                &st_fps,
-                json!({"cmd": "camera", "action": "set", "front": f, "height": h, "fps": fps, "codec": c}),
-            );
-        })
-        .width("100%")
-        .min_width(0.0)
-        .flex_grow(1.0)
-        .flex_shrink(1.0);
-
-    let codec_idx = match codec.as_str() {
-        "hevc" => 1,
-        "jpeg" => 2,
-        _ => 0,
-    };
-    let st_codec = st.clone();
-    let seg_codec = SegmentedControl::new(codec_idx, move |idx| {
-        if !connected {
-            return;
-        }
-        st_codec.status.borrow_mut().cam_notice.clear();
-        *st_codec.ctl_codec.borrow_mut() = match idx {
-            1 => "hevc",
-            2 => "jpeg",
-            _ => "h264",
-        }
-        .to_string();
-        fill_sizes(&st_codec, None, None);
-        let (f, h, fps, c) = cam_params(&st_codec);
-        send_cmd(
-            &st_codec,
-            json!({
-                "cmd": "camera",
-                "action": "set",
-                "front": f,
-                "height": h,
-                "fps": fps,
-                "codec": c,
-                "bitrate_profile": st_codec.ctl_bitrate_profile.borrow().as_str()
-            }),
-        );
-        st_codec.bump();
-    })
-    .option("H.264")
-    .option("H.265")
-    .option("JPEG");
-
-    let bp_cur = st.ctl_bitrate_profile.borrow().clone();
-    let bp_idx = match bp_cur.as_str() {
-        "eco" => 0,
-        "high" => 2,
-        _ => 1,
-    };
-    let st_bp = st.clone();
-    let seg_bitrate = widgets::choices(
-        &["Ahorro", "Equilibrado", "Alta"],
-        Some(bp_idx),
-        move |idx| {
-        if !connected {
-            return;
-        }
-        let next = match idx {
-            0 => "eco",
-            2 => "high",
-            _ => "balanced",
-        };
-        *st_bp.ctl_bitrate_profile.borrow_mut() = next.to_string();
-        send_cam_adv(&st_bp);
-        st_bp.bump();
-    },
-        t,
-    );
-
-    let has_flash = lens_caps
-        .get("has_flash")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(!st.ctl_lens_front.get());
-
-    let zoom_range = lens_caps.get("zoom_range").and_then(|v| v.as_array());
-    let min_zoom = zoom_range
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_f64())
-        .unwrap_or(1.0);
-    let max_zoom = zoom_range
-        .and_then(|a| a.get(1))
-        .and_then(|v| v.as_f64())
-        .unwrap_or(4.0);
-
-    // El deslizador va parejo en ángulo de visión, como lo entiende el teléfono
-    let place = move |ratio: f64| ((1.0 / min_zoom - 1.0 / ratio) / (1.0 / min_zoom - 1.0 / max_zoom).max(1e-6)).clamp(0.0, 1.0) as f32;
-    let zoom_val = st.ctl_zoom.get();
-    let zoom_ratio = 1.0 / (1.0 / min_zoom - f64::from(zoom_val) * (1.0 / min_zoom - 1.0 / max_zoom));
-    let st_zoom = st.clone();
-    let sl_zoom = Slider::new(zoom_val.clamp(0.0, 1.0), move |v| {
-        st_zoom.ctl_zoom.set(v);
-        if connected {
-            send_cam_adv(&st_zoom);
-        }
-        st_zoom.bump();
-    })
-    .width("100%")
-    .min_width(0.0)
-    .flex_grow(1.0)
-    .flex_shrink(1.0);
-    let zoom_row = Flex::row()
-        .full_width()
-        .min_width(0.0)
-        .gap(10.0)
-        .align(Align::Center)
-        .child(Box::new(sl_zoom))
-        .child(Box::new(
-            RawText::new(format!("{zoom_ratio:.1}×").replace('.', ","), t.ink_2, 12.0)
-                .width(48.0)
-                .flex_shrink(0.0),
-        ));
-
-    let st_torch = st.clone();
-    let chk_torch = widgets::labeled_checkbox(
-        "Linterna / Flash",
-        st.ctl_torch.get(),
-        connected && has_flash,
-        move |on| {
-            st_torch.ctl_torch.set(on);
-            if connected {
-                send_cam_adv(&st_torch);
-            }
-            st_torch.bump();
-        },
-        t,
-    );
-
-    let mut quick_zoom_row = Flex::row().full_width().min_width(0.0).gap(6.0);
-    let mut ratios: Vec<(f64, &str)> = Vec::new();
-    if min_zoom <= 0.85 {
-        ratios.push((min_zoom.max(0.5), "0.5×"));
-    }
-    ratios.push((1.0, "1×"));
-    if max_zoom >= 2.0 {
-        ratios.push((2.0, "2×"));
-    }
-    if max_zoom >= 3.0 {
-        ratios.push((3.0, "3×"));
-    }
-    for (r, lbl) in ratios {
-        let st_qr = st.clone();
-        quick_zoom_row = quick_zoom_row.child(Box::new(
-            Button::styled(
-                ButtonVariant::Secondary,
-                ButtonSize::Sm,
-                lbl,
-                ButtonState::Normal,
-                move || {
-                    if connected {
-                        st_qr.ctl_zoom.set(place(r));
-                        send_cam_adv(&st_qr);
-                        st_qr.bump();
-                    }
-                },
-            )
-            .disabled(!connected),
-        ));
-    }
-
-    // Enfoque (Auto / Manual + Reenfocar + Distancia manual)
-    let focus_mode_cur = st.ctl_focus_mode.borrow().clone();
-    let focus_idx = if focus_mode_cur == "manual" { 1 } else { 0 };
-    let st_fm = st.clone();
-    let seg_focus = SegmentedControl::new(focus_idx, move |idx| {
-        if !connected {
-            return;
-        }
-        if idx == 1 {
-            // Se parte de donde estaba el automático
-            if let Some(now) = page_pro::live(&st_fm) {
-                st_fm.ctl_focus_dist.set(now.focus);
-            }
-        }
-        *st_fm.ctl_focus_mode.borrow_mut() = if idx == 1 { "manual" } else { "auto" }.to_string();
-        send_cam_adv(&st_fm);
-        st_fm.bump();
-    })
-    .option("Auto")
-    .option("Manual");
-
-    let st_refocus = st.clone();
-    let btn_refocus = Button::styled(
-        ButtonVariant::Secondary,
-        ButtonSize::Sm,
-        "Reenfocar",
-        ButtonState::Normal,
-        move || {
-            if connected {
-                send_cmd(&st_refocus, json!({"cmd": "camera", "action": "refocus"}));
-            }
-        },
-    )
-    .disabled(!connected);
-
-    let focus_row = Flex::row()
-        .full_width()
-        .min_width(0.0)
-        .gap(8.0)
-        .align(Align::Center)
-        .child(Box::new(seg_focus))
-        .child(Box::new(btn_refocus));
-
-    let focus_dist = st.ctl_focus_dist.get();
-    let st_fd = st.clone();
-    let sl_focus = Slider::new(focus_dist.clamp(0.0, 1.0), move |v| {
-        st_fd.ctl_focus_dist.set(v);
-        *st_fd.ctl_focus_mode.borrow_mut() = "manual".to_string();
-        if connected {
-            send_cam_adv(&st_fd);
-        }
-        st_fd.bump();
-    })
-    .width("100%")
-    .min_width(0.0)
-    .flex_grow(1.0)
-    .flex_shrink(1.0);
-    let focus_dist_row = Flex::row()
-        .full_width()
-        .min_width(0.0)
-        .gap(10.0)
-        .align(Align::Center)
-        .child(Box::new(sl_focus))
-        .child(Box::new(
-            RawText::new(page_pro::focus_text(focus_dist, lens_caps.get("min_focus_dist").and_then(|v| v.as_f64()).unwrap_or(10.0)), t.ink_2, 12.0)
-                .width(48.0)
-                .flex_shrink(0.0),
-        ));
-
-    // Anti-parpadeo (50 Hz Argentina / 60 Hz)
-    let ab_cur = st.ctl_antibanding.borrow().clone();
-    let ab_idx = match ab_cur.as_str() {
-        "50hz" => 1,
-        "60hz" => 2,
-        "off" => 3,
-        _ => 0,
-    };
-    let st_ab = st.clone();
-    let seg_ab = widgets::choices(
-        &["Auto", "50 Hz", "60 Hz", "Apagado"],
-        Some(ab_idx),
-        move |idx| {
-        if !connected {
-            return;
-        }
-        let next = match idx {
-            1 => "50hz",
-            2 => "60hz",
-            3 => "off",
-            _ => "auto",
-        };
-        *st_ab.ctl_antibanding.borrow_mut() = next.to_string();
-        send_cam_adv(&st_ab);
-        st_ab.bump();
-    },
-        t,
-    );
-
-    // Reducción de ruido de cámara
-    let nr_cur = st.ctl_nr_mode.borrow().clone();
-    let nr_idx = match nr_cur.as_str() {
-        "hq" => 1,
-        "off" => 2,
-        _ => 0,
-    };
-    let st_nr = st.clone();
-    let seg_nr = widgets::choices(
-        &["Rápida", "Alta", "Apagado"],
-        Some(nr_idx),
-        move |idx| {
-        if !connected {
-            return;
-        }
-        let next = match idx {
-            1 => "hq",
-            2 => "off",
-            _ => "auto",
-        };
-        *st_nr.ctl_nr_mode.borrow_mut() = next.to_string();
-        send_cam_adv(&st_nr);
-        st_nr.bump();
-    },
-        t,
-    );
-
-    let st_stab = st.clone();
-    let chk_stab = widgets::labeled_checkbox(
-        "Estabilización de video (EIS/OIS)",
-        st.ctl_stab.get(),
-        connected,
-        move |on| {
-            st_stab.ctl_stab.set(on);
-            if connected {
-                send_cam_adv(&st_stab);
-            }
-            st_stab.bump();
-        },
-        t,
-    );
-
-    CameraRows {
-        lens: widgets::form_row("Lente", lens_ctrl, None, t),
-        aspect: widgets::form_row("Formato", Box::new(seg_aspect), None, t),
-        resolution: widgets::form_row("Resolución", Box::new(sel_res), None, t),
-        fps: widgets::form_row("Cuadros/s", Box::new(sel_fps), None, t),
-        codec: widgets::form_row("Códec", Box::new(seg_codec), None, t),
-        bitrate: widgets::form_row("Bitrate", seg_bitrate, None, t),
-        quick_zoom: widgets::form_row("Zoom rápido", Box::new(quick_zoom_row), None, t),
-        zoom: widgets::form_row("Zoom", Box::new(zoom_row), None, t),
-        focus: widgets::form_row("Enfoque", Box::new(focus_row), None, t),
-        focus_dist: (focus_mode_cur == "manual")
-            .then(|| widgets::form_row("Distancia", Box::new(focus_dist_row), None, t)),
-        antibanding: widgets::form_row("Anti-parpadeo", seg_ab, None, t),
-        noise: widgets::form_row("Red. ruido", seg_nr, None, t),
-        torch: chk_torch,
-        stabilization: chk_stab,
-    }
-}
-
-/// Balance de blancos del teléfono; `can_mix` agrega el manual, en kelvin.
-pub fn white_balance_row(st: &Rc<UiState>, can_mix: bool, t: &UpliftoTokens) -> BoxedWidget {
-    const MODES: [(&str, &str); 7] = [
-        ("auto", "Auto"),
-        ("daylight", "Día"),
-        ("cloudy", "Nublado"),
-        ("incandescent", "Tungsteno"),
-        ("fluorescent", "Fluorescente"),
-        ("shade", "Sombra"),
-        ("manual", "Manual"),
-    ];
-    let offered = &MODES[..if can_mix { 7 } else { 6 }];
-    let current = offered.iter().position(|m| m.0 == *st.ctl_wb.borrow()).unwrap_or(0);
-    let pick = |first: usize, modes: &[(&str, &str)]| {
-        let labels: Vec<&str> = modes.iter().map(|m| m.1).collect();
-        let st_wb = st.clone();
-        let on_select = move |idx: usize| {
-            *st_wb.ctl_wb.borrow_mut() = MODES[first + idx].0.to_string();
-            send_cam_adv(&st_wb);
-            st_wb.bump();
-        };
-        let row = widgets::choices(&labels, current.checked_sub(first).filter(|i| *i < modes.len()), on_select, t);
-        Box::new(Flex::row().full_width().min_width(0.0).child(row)) as BoxedWidget
-    };
-    // En dos renglones a propósito: si los parte la ventana, el de abajo sale cortado
-    let (top, bottom) = offered.split_at(4);
-    let both = Flex::column().grow(1.0).basis(0.0).min_width(0.0).height(68.0).gap(6.0).child(pick(0, top)).child(pick(4, bottom));
-    widgets::form_row("Bal. blancos", Box::new(both), None, t)
-}
-
-pub fn mic_input_row(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
-    mic_rows(st, t).0
-}
-
-pub fn mic_mode_row(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
-    mic_rows(st, t).1
-}
-
-/// Entrada y modo de envío del micrófono del teléfono.
-fn mic_rows(st: &Rc<UiState>, t: &UpliftoTokens) -> (BoxedWidget, BoxedWidget) {
-    let connected = is_connected(st);
-    let hello = st.control.hello();
-    let audio_mode = st.ctl_audio_mode.borrow().clone();
-    let by_usb = st.control.peer().starts_with("127.");
-    let mode_idx = match audio_mode.as_str() {
-        "opus" => 1,
-        "udp" => 2,
-        _ => 0,
-    };
-    let st_mode = st.clone();
-    let seg_mode = SegmentedControl::new(mode_idx, move |idx| {
-        if !connected {
-            return;
-        }
-        let m = match idx {
-            1 => "opus",
-            2 => "udp",
-            _ => "pcm",
-        };
-        *st_mode.ctl_audio_mode.borrow_mut() = m.to_string();
-        let mic_key = st_mode
-            .ctl_mic_keys
-            .borrow()
-            .get(st_mode.ctl_mic_ctrl.peek_selected())
-            .cloned()
-            .unwrap_or_default();
-        send_cmd(
-            &st_mode,
-            json!({"cmd": "mic", "action": "set", "mode": m, "mic": mic_key}),
-        );
-        st_mode.bump();
-    })
-    .option("PCM · TCP")
-    .option("Opus · TCP")
-    .option("Opus · UDP");
-
-    let mut mic_labels = vec!["Automático".to_string()];
-    if let Some(mics) = hello.get("mics").and_then(|v| v.as_array()) {
-        for m in mics {
-            mic_labels.push(
-                m.get("label")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?")
-                    .to_string(),
-            );
-        }
-    }
-    let mic_refs: Vec<&str> = mic_labels.iter().map(|s| s.as_str()).collect();
-    let st_micsel = st.clone();
-    let sel_mic = Select::controlled(&mic_refs, st.ctl_mic_ctrl.clone())
-        .on_select(move |idx| {
-            if !connected {
-                return;
-            }
-            let mic_key = st_micsel
-                .ctl_mic_keys
-                .borrow()
-                .get(idx)
-                .cloned()
-                .unwrap_or_default();
-            let mode = st_micsel.ctl_audio_mode.borrow().clone();
-            send_cmd(
-                &st_micsel,
-                json!({"cmd": "mic", "action": "set", "mode": mode, "mic": mic_key}),
-            );
-        })
-        .width("100%")
-        .min_width(0.0)
-        .flex_grow(1.0)
-        .flex_shrink(1.0);
-
-    (
-        widgets::form_row("Entrada", Box::new(sel_mic), None, t),
-        widgets::form_row(
-            "Envío",
-            Box::new(seg_mode),
-            Some(if by_usb && audio_mode == "udp" {
-                "Por USB no hay UDP: el teléfono manda Opus por TCP."
-            } else {
-                "PCM: máxima calidad. Opus TCP: ~10 veces menos datos. Opus UDP: menor demora (solo por WiFi)."
-            }),
-            t,
-        ),
-    )
-}
-
-/// Lo que se muestra en lugar de los controles cuando el teléfono no dejó que la PC lo maneje.
-pub fn missing_note(t: &UpliftoTokens) -> BoxedWidget {
-    widgets::status_text(
-        "warn",
-        "△ Para manejarlo desde acá, abrí la app en el teléfono y tocá «Activar control remoto».",
-        t,
-    )
 }
 
 #[cfg(test)]
