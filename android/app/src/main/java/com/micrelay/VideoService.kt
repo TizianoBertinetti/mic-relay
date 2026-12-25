@@ -117,6 +117,8 @@ class VideoService : LifecycleService() {
         /** Sin PC durante este tiempo se suelta la cámara: grabar para nadie gasta batería y calienta. */
         private const val PARK_AFTER_NS = 30_000_000_000L
 
+        private const val CAMERA_RETRY_MIN_MS = 2_000L
+        private const val CAMERA_RETRY_MAX_MS = 10_000L
         private val _state = MutableStateFlow(StreamState())
         val state: StateFlow<StreamState> = _state
 
@@ -383,6 +385,8 @@ class VideoService : LifecycleService() {
 
     private fun stopStreaming() {
         running = false
+        main.removeCallbacks(retryCamera)
+        cameraRetryMs = CAMERA_RETRY_MIN_MS
         runner.stop() // cierra el socket y suelta los locks sin esperar al hilo
         sink?.let {
             it.alive = false
@@ -473,11 +477,28 @@ class VideoService : LifecycleService() {
         bindCamera()
     }
 
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private val retryCamera = Runnable { if (running && !parked) bindCamera() }
+    private var cameraRetryMs = CAMERA_RETRY_MIN_MS
+
+    /** Otra app puede tener la cámara: se vuelve a probar sola, cada vez más espaciado. */
+    private fun cameraFailed(e: Exception) {
+        _state.value = StreamState(Phase.RETRYING, e.message ?: "No se pudo abrir la cámara")
+        main.removeCallbacks(retryCamera)
+        main.postDelayed(retryCamera, cameraRetryMs)
+        cameraRetryMs = (cameraRetryMs * 2).coerceAtMost(CAMERA_RETRY_MAX_MS)
+    }
+
     private fun bindCamera() {
+        main.removeCallbacks(retryCamera)
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
             if (!running || parked) return@addListener
-            val provider = future.get()
+            val provider = try {
+                future.get()
+            } catch (e: Exception) {
+                return@addListener cameraFailed(e)
+            }
             guard.restarted()
             cameraProvider = provider
             val is43 = aspect == "4:3"
@@ -538,8 +559,9 @@ class VideoService : LifecycleService() {
                     boundCamera = provider.bindToLifecycle(this, camera, analysis)
                 }
                 applyCameraControls()
+                cameraRetryMs = CAMERA_RETRY_MIN_MS
             } catch (e: Exception) {
-                _state.value = StreamState(Phase.RETRYING, e.message ?: "No se pudo abrir la cámara")
+                cameraFailed(e)
             }
         }, ContextCompat.getMainExecutor(this))
     }

@@ -285,7 +285,9 @@ impl UiState {
         if let Ok(mut bs) = self.beacon_settings.lock() {
             *bs = s.clone();
         }
-        let _ = s.save();
+        if let Err(e) = s.save() {
+            self.show_message("error", &format!("No se pudieron guardar los ajustes: {e}"));
+        }
     }
 
     pub fn show_message(&self, level: &str, text: &str) {

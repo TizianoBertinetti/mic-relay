@@ -500,6 +500,8 @@ struct Inner {
     ptz_smooth: Mutex<(f32, f32, f32)>, // (zoom, pan_x, pan_y) interpolados
     look: Mutex<(Look, Grader)>,
     background: Mutex<Background>,
+    /// Copia para la ventana: el hilo del video tiene tomado `background` mientras compone cada cuadro.
+    background_status: Mutex<Option<background::Status>>,
     /// Porcentaje de la imagen sin detalle por exceso de luz.
     clipped_pct: AtomicU32,
     sharpness: AtomicI32,
@@ -727,6 +729,7 @@ impl VideoEngine {
                 ptz_smooth: Mutex::new((100.0, 0.0, 0.0)),
                 look: Mutex::new(Default::default()),
                 background: Mutex::new(Background::default()),
+                background_status: Mutex::new(None),
                 clipped_pct: AtomicU32::new(0),
                 sharpness: AtomicI32::new(0),
                 paused: AtomicBool::new(false),
@@ -806,7 +809,11 @@ impl VideoEngine {
 
     /// None con el fondo original.
     pub fn background_status(&self) -> Option<background::Status> {
-        self.inner.background.lock().unwrap().status()
+        let mut last = self.inner.background_status.lock().unwrap();
+        if let Ok(background) = self.inner.background.try_lock() {
+            *last = background.status();
+        }
+        last.clone()
     }
 
     pub fn clipped_pct(&self) -> u32 {

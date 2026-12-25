@@ -339,13 +339,20 @@ class ControlService : Service() {
             .put("visible", AppState.visible)
     }
 
+    @Volatile private var plannedAuto: Pair<String, String>? = null
+
     /** Lo que eligió el modo automático, o lo que va a elegir al arrancar; vacío en manual. */
     private fun autoText(prefs: SharedPreferences): String {
         val mode = savedQuality(prefs)
         if (mode == AutoQuality.MANUAL) return ""
         return VideoService.autoText.ifEmpty {
-            val caps = CameraCaps.queryById(this, prefs.getString(Prefs.CAMERA_ID, "") ?: "", prefs.getBoolean(Prefs.FRONT, false))
-            describe(autoPick(mode, caps, prefs.getString(Prefs.ASPECT, "16:9") ?: "16:9"))
+            val id = prefs.getString(Prefs.CAMERA_ID, "") ?: ""
+            val front = prefs.getBoolean(Prefs.FRONT, false)
+            val aspect = prefs.getString(Prefs.ASPECT, "16:9") ?: "16:9"
+            // Se pregunta tres veces por segundo: solo se recalcula si cambió algo
+            val key = "$mode|$id|$front|$aspect"
+            plannedAuto?.takeIf { it.first == key }?.second
+                ?: describe(autoPick(mode, CameraCaps.queryById(this, id, front), aspect)).also { plannedAuto = key to it }
         }
     }
 

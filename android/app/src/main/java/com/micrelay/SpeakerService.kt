@@ -217,7 +217,7 @@ class SpeakerService : Service() {
                     }
                 }
                 input.readFully(chunk)  // bloques completos: no se desalinean los canales
-                track.write(chunk, 0, chunk.size)
+                if (track.write(chunk, 0, chunk.size) < 0) throw IOException("Se cortó la salida de audio")
             }
         } finally {
             runCatching { track.stop() }

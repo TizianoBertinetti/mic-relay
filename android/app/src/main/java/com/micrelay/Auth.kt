@@ -106,6 +106,8 @@ object Auth {
         text
     } catch (e: java.io.IOException) {
         text
+    } catch (e: RuntimeException) { // ProviderException: así falla el Keystore de algunos teléfonos
+        text
     }
 
     private fun unseal(stored: String): String? {
@@ -117,7 +119,7 @@ object Auth {
             String(cipher.doFinal(raw, 12, raw.size - 12))
         } catch (e: java.security.GeneralSecurityException) {
             null
-        } catch (e: IllegalArgumentException) {
+        } catch (e: RuntimeException) { // base64 roto o ProviderException
             null
         } catch (e: java.io.IOException) {
             null
