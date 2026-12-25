@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -137,6 +137,11 @@ pub fn local_ips() -> Vec<String> {
         }
     }
 
+    best_first(ips, primary).into_iter().map(|ip| ip.to_string()).collect()
+}
+
+/// Las direcciones a las que puede llegar un teléfono, con la más probable adelante.
+fn best_first(ips: BTreeSet<Ipv4Addr>, primary: Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
     let mut list: Vec<Ipv4Addr> = ips
         .into_iter()
         .filter(|ip| !is_loopback_or_link_local(*ip))
@@ -154,8 +159,7 @@ pub fn local_ips() -> Vec<String> {
         };
         (tier, ip.octets())
     });
-
-    list.into_iter().map(|ip| ip.to_string()).collect()
+    list
 }
 
 fn is_loopback_or_link_local(ip: Ipv4Addr) -> bool {
@@ -235,7 +239,6 @@ impl TcpChannelServer {
     {
         let listener = TcpListener::bind(("0.0.0.0", port))?;
         let local_port = listener.local_addr()?.port();
-        listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let on_ok = Arc::new(on_ok);
@@ -244,27 +247,25 @@ impl TcpChannelServer {
         let handle = thread::Builder::new()
             .name(format!("accept-{channel}"))
             .spawn(move || {
-                while !stop_flag.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((stream, addr)) => {
-                            let _ = stream.set_nonblocking(false);
-                            let ok_cb = on_ok.clone();
-                            let fail_cb = on_fail.clone();
-                            auth::accept_async(
-                                stream,
-                                addr,
-                                channel,
-                                move |sec, a| ok_cb(sec, a),
-                                move |peer| fail_cb(peer),
-                            );
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(25));
-                        }
-                        Err(_) => {
-                            thread::sleep(Duration::from_millis(25));
-                        }
+                // Espera sin consumir nada; `stop` la corta con una conexión propia
+                loop {
+                    let accepted = listener.accept();
+                    if stop_flag.load(Ordering::Acquire) {
+                        return;
                     }
+                    let Ok((stream, addr)) = accepted else {
+                        thread::sleep(Duration::from_millis(25));
+                        continue;
+                    };
+                    let ok_cb = on_ok.clone();
+                    let fail_cb = on_fail.clone();
+                    auth::accept_async(
+                        stream,
+                        addr,
+                        channel,
+                        move |sec, a| ok_cb(sec, a),
+                        move |peer| fail_cb(peer),
+                    );
                 }
             })?;
 
@@ -276,9 +277,14 @@ impl TcpChannelServer {
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        self.stop.store(true, Ordering::Release);
+        let own = SocketAddr::from((Ipv4Addr::LOCALHOST, self.local_port));
+        // Si algo bloquea hasta la conexión con uno mismo, no se cuelga el cierre
+        if TcpStream::connect_timeout(&own, Duration::from_secs(1)).is_ok() || handle.is_finished() {
+            let _ = handle.join();
         }
     }
 }
@@ -436,6 +442,54 @@ pub fn diagnose_network() -> NetDiagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn la_direccion_mas_probable_va_adelante() {
+        let ip = |text: &str| text.parse::<Ipv4Addr>().unwrap();
+        let all = ["192.168.56.1", "8.8.4.4", "172.32.0.1", "172.16.0.9", "172.31.0.9", "10.0.0.5", "192.168.0.7", "192.169.0.1", "169.254.3.3", "169.253.0.1", "127.0.0.1"];
+        let sorted = |primary: Option<&str>| {
+            best_first(all.iter().map(|t| ip(t)).collect(), primary.map(ip)).iter().map(Ipv4Addr::to_string).collect::<Vec<_>>()
+        };
+        let private = ["10.0.0.5", "172.16.0.9", "172.31.0.9", "192.168.0.7"];
+        let public = ["8.8.4.4", "169.253.0.1", "172.32.0.1", "192.169.0.1"];
+        assert_eq!(sorted(None), [&private[..], &public, &["192.168.56.1"]].concat());
+        // La que usa Windows para salir gana siempre, aunque parezca virtual
+        assert_eq!(sorted(Some("192.168.56.1")), [&["192.168.56.1"][..], &private, &public].concat());
+    }
+
+    #[test]
+    fn el_qr_lleva_los_datos_escritos_para_una_direccion() {
+        assert_eq!(
+            pairing_uri("10.0.0.5", "PC de Ñandú & co.", 1, 2, 3, 4, "a-b_c="),
+            "micrelay://pair?host=10.0.0.5&name=PC+de+%C3%91and%C3%BA+%26+co.&mic=1&cam=2&spk=3&ctl=4&key=a-b_c%3D"
+        );
+    }
+
+    #[test]
+    fn un_puerto_ocupado_se_distingue_de_otro_error() {
+        let taken = TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let error = TcpChannelServer::bind_and_start(port, "ctl", |_, _| {}, |_| {}).err().unwrap();
+        assert!(port_busy_error("control", port, &error).contains("ocupado por otro programa"));
+        assert!(port_busy_error("control", port, &io::ErrorKind::Other.into()).contains("no se pudo abrir"));
+    }
+
+    #[test]
+    fn el_servidor_atiende_y_cierra_enseguida() {
+        let (tell, heard) = std::sync::mpsc::channel();
+        let mut server = TcpChannelServer::bind_and_start(0, "ctl", |_, _| {}, move |peer| tell.send(peer).unwrap()).unwrap();
+        let port = server.local_port;
+        // Alguien que se conecta y corta: el saludo falla y se avisa
+        drop(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap());
+        assert!(heard.recv_timeout(Duration::from_secs(5)).unwrap().starts_with("127.0.0.1"));
+        let start = std::time::Instant::now();
+        server.stop();
+        server.stop();
+        assert!(start.elapsed() < Duration::from_millis(500), "tardó {:?}", start.elapsed());
+        assert!(heard.try_recv().is_err(), "cerrar no cuenta como un intento fallido");
+        // El puerto queda libre para volver a abrirlo
+        TcpChannelServer::bind_and_start(port, "ctl", |_, _| {}, |_| {}).unwrap();
+    }
 
     #[test]
     fn test_only_own_tunnels_are_removed() {

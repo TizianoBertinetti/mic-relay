@@ -218,6 +218,135 @@ mod tests {
         assert!(untouched + 2 < total, "la muestra ya no reproduce la espera: salieron {untouched} de {total}");
     }
 
+    /// Bits escritos como texto: una segunda implementación, a propósito distinta de la de arriba.
+    fn ue(v: u32) -> String {
+        let code = format!("{:b}", v + 1);
+        "0".repeat(code.len() - 1) + &code
+    }
+
+    fn nal(bits: &str) -> Vec<u8> {
+        let mut bits = bits.to_string() + "1";
+        while bits.len() % 8 != 0 {
+            bits.push('0');
+        }
+        let mut out = vec![0x67];
+        for i in (0..bits.len()).step_by(8) {
+            let byte = u8::from_str_radix(&bits[i..i + 8], 2).unwrap();
+            if out.len() > 2 && out.ends_with(&[0, 0]) && byte <= 3 {
+                out.push(3);
+            }
+            out.push(byte);
+        }
+        out
+    }
+
+    struct Made {
+        /// Hasta la marca de VUI, sin incluirla.
+        head: String,
+        /// La VUI sin su última marca, si la tiene.
+        vui: Option<String>,
+        ref_frames: u32,
+    }
+
+    /// Una cabecera válida con todo lo opcional al azar.
+    fn made(rng: &mut rand::rngs::StdRng, order_type: u32) -> Made {
+        use rand::Rng;
+        let ref_frames = rng.gen_range(0..17);
+        let flag = |r: &mut rand::rngs::StdRng| r.gen_bool(0.5);
+        let raw = |r: &mut rand::rngs::StdRng, n: usize| (0..n).map(|_| if r.gen_bool(0.3) { '1' } else { '0' }).collect::<String>();
+        let any = |r: &mut rand::rngs::StdRng| ue(if r.gen_bool(0.1) { r.gen_range(0..1 << 31) } else { r.gen_range(0..300) });
+        let profile = [66u8, 77, 88, 100, 110, 122, 244][rng.gen_range(0..7)];
+        let mut head = format!("{profile:08b}{}{}", raw(rng, 16), any(rng));
+        if profile >= 100 {
+            let chroma = rng.gen_range(0..4);
+            head += &ue(chroma);
+            if chroma == 3 {
+                head += &raw(rng, 1);
+            }
+            head += &format!("{}{}{}0", any(rng), any(rng), raw(rng, 1));
+        }
+        head += &format!("{}{}", any(rng), ue(order_type));
+        if order_type == 0 {
+            head += &any(rng);
+        }
+        head += &format!("{}{}{}{}", ue(ref_frames), raw(rng, 1), any(rng), any(rng));
+        head += &if flag(rng) { "1".to_string() } else { "0".to_string() + &raw(rng, 1) };
+        head += &raw(rng, 1);
+        head += &if flag(rng) { format!("1{}{}{}{}", any(rng), any(rng), any(rng), any(rng)) } else { "0".to_string() };
+        let vui = flag(rng).then(|| {
+            let mut v = String::new();
+            v += &match rng.gen_range(0..3) {
+                0 => "0".to_string(),
+                1 => format!("1{:08b}", rng.gen_range(0..255u8)),
+                _ => format!("111111111{}", raw(rng, 32)),
+            };
+            v += &if flag(rng) { "1".to_string() + &raw(rng, 1) } else { "0".to_string() };
+            v += &match rng.gen_range(0..3) {
+                0 => "0".to_string(),
+                1 => format!("1{}0", raw(rng, 4)),
+                _ => format!("1{}1{}", raw(rng, 4), raw(rng, 24)),
+            };
+            v += &if flag(rng) { format!("1{}{}", any(rng), any(rng)) } else { "0".to_string() };
+            v += &if flag(rng) { "1".to_string() + &raw(rng, 65) } else { "0".to_string() };
+            let mut timing = false;
+            for _ in 0..2 {
+                if flag(rng) {
+                    timing = true;
+                    let count = rng.gen_range(0..32);
+                    v += &format!("1{}{}", ue(count), raw(rng, 8));
+                    for _ in 0..=count {
+                        v += &format!("{}{}{}", any(rng), any(rng), raw(rng, 1));
+                    }
+                    v += &raw(rng, 20);
+                } else {
+                    v.push('0');
+                }
+            }
+            v + &raw(rng, if timing { 2 } else { 1 })
+        });
+        Made { head, vui, ref_frames }
+    }
+
+    #[test]
+    fn a_cualquier_cabecera_valida_le_agrega_solo_lo_que_falta() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(264);
+        for case in 0..4_000 {
+            let Made { head, vui, ref_frames } = made(&mut rng, 0);
+            let before = format!("{head}{}", vui.as_ref().map_or("0".to_string(), |v| format!("1{v}0")));
+            let limits: String = [2, 1, 16, 16, 0, ref_frames].map(ue).concat();
+            let after = format!("{head}1{}11{limits}", vui.clone().unwrap_or_else(|| "0".repeat(8)));
+            // Alrededor hay otros bloques, que tienen que quedar iguales
+            let (start, end) = (&[0u8, 0, 0, 1, 9, 0x10, 0, 0, 0, 1][..], &[0u8, 0, 1, 0x68, 0xCE, 0, 0, 1, 0x65, 7][..]);
+            let packet = |bits: &str| [start, &nal(bits), end].concat();
+            let done = declare_no_reordering(&packet(&before)).unwrap_or_else(|| panic!("caso {case}: no la entendió"));
+            assert!(done == packet(&after), "caso {case}:\n{before}\n{after}");
+            assert!(declare_no_reordering(&done).is_none(), "caso {case}: ya estaba completa");
+            // Cortada en cualquier lado no puede romper nada
+            let whole = nal(&before);
+            let cut = rng.gen_range(0..whole.len());
+            let _ = declare_no_reordering(&[&[0, 0, 1], &whole[..cut]].concat());
+        }
+    }
+
+    #[test]
+    fn lo_que_no_corresponde_tocar_queda_igual() {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(9);
+        let Made { head, .. } = made(&mut rng, 0);
+        let sps = |bits: &str| [&[0u8, 0, 1][..], &nal(bits)].concat();
+        assert!(declare_no_reordering(&sps(&format!("{head}0"))).is_some());
+        let other = format!("{:08b}{}", 118, &head[8..]);
+        assert!(declare_no_reordering(&sps(&format!("{other}0"))).is_none(), "un perfil desconocido");
+        for order_type in [1, 2, 3] {
+            let Made { head, .. } = made(&mut rng, order_type);
+            assert!(declare_no_reordering(&sps(&format!("{head}0"))).is_none(), "tipo de orden {order_type}");
+        }
+        // Una cabecera después de la imagen es de otro cuadro
+        let late = [&[0, 0, 1, 0x65, 9][..], &sps(&format!("{head}0"))].concat();
+        assert!(declare_no_reordering(&late).is_none());
+    }
+
     #[test]
     fn no_toca_lo_que_ya_esta_bien_ni_lo_que_no_entiende() {
         assert!(declare_no_reordering(include_bytes!("../testdata/rojo_320x180.h264")).is_none());

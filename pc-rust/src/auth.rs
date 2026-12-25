@@ -714,6 +714,162 @@ mod tests {
         assert!(!window.accept(100));
     }
 
+    /// Contra el modelo más simple: recordar todos los números y mirar si está repetido o quedó muy atrás.
+    #[test]
+    fn la_ventana_decide_igual_que_recordar_todo() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(21);
+        for size in [1usize, 8, 63, 64, 65, 128, 200] {
+            let mut window = ReplayWindow::new(size);
+            let mut seen = std::collections::HashSet::new();
+            let mut top = 1_000u64;
+            for step in 0..6_000 {
+                let counter = match rng.gen_range(0..10) {
+                    0 => top + rng.gen_range(0..size as u64 * 2),
+                    1..=4 => top + rng.gen_range(0..4),
+                    _ => top.saturating_sub(rng.gen_range(0..size as u64 + 3)),
+                };
+                let expected = (counter > top || step == 0 || top - counter < size as u64) && !seen.contains(&counter);
+                assert_eq!(window.accept(counter), expected, "ventana {size}, paso {step}, número {counter}, tope {top}");
+                seen.insert(counter);
+                top = if step == 0 { counter } else { top.max(counter) };
+            }
+        }
+    }
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (client, listener.accept().unwrap().0)
+    }
+
+    /// Lo que [`SecureSocket`] escribe en el cable para esos datos.
+    fn wire(records: &[&[u8]]) -> Vec<u8> {
+        let (client, mut server) = pair();
+        let sender = SecureSocket::new(client, [7; 32], [0; 32], [0; 32]).unwrap();
+        records.iter().for_each(|r| sender.send_all(r).unwrap());
+        drop(sender);
+        let mut out = Vec::new();
+        server.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    fn receiver() -> (TcpStream, SecureSocket) {
+        let (client, server) = pair();
+        (client, SecureSocket::new(server, [0; 32], [7; 32], [0; 32]).unwrap())
+    }
+
+    #[test]
+    fn lo_cifrado_llega_entero_aunque_venga_en_pedazos() {
+        let bytes = wire(&[b"hola", b"", b"celular"]);
+        let (mut client, socket) = receiver();
+        client.set_nodelay(true).unwrap();
+        let drip = std::thread::spawn(move || {
+            for part in bytes.chunks(3) {
+                client.write_all(part).unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let mut got = [0u8; 11];
+        socket.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"holacelular");
+        drip.join().unwrap();
+        assert_eq!(socket.recv(&mut got).unwrap(), 0, "cerrar entre dos registros es un final normal");
+        assert_eq!(socket.recv(&mut []).unwrap(), 0);
+    }
+
+    /// Se lee de a poco mientras entran más datos: el orden no se mezcla.
+    #[test]
+    fn leer_de_a_poco_no_mezcla_los_datos() {
+        let (client, server) = pair();
+        let sender = SecureSocket::new(client, [7; 32], [0; 32], [0; 32]).unwrap();
+        let socket = SecureSocket::new(server, [0; 32], [7; 32], [0; 32]).unwrap();
+        let data: Vec<u8> = (0..400_000u32).map(|i| (i * 31 % 253) as u8).collect();
+        let (mut sent, mut got) = (0, Vec::new());
+        let mut buf = vec![0u8; 21_001];
+        while got.len() < data.len() {
+            if sent < data.len() {
+                let end = (sent + 23_456).min(data.len());
+                sender.send_all(&data[sent..end]).unwrap();
+                sent = end;
+            }
+            let n = socket.recv(&mut buf).unwrap();
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert!(got == data, "los datos llegaron cambiados");
+    }
+
+    #[test]
+    fn un_registro_cortado_alterado_o_repetido_da_error() {
+        let bytes = wire(&[b"hola"]);
+        let kind = |sent: &[u8]| {
+            let (mut client, socket) = receiver();
+            client.write_all(sent).unwrap();
+            drop(client);
+            let mut buf = [0u8; 64];
+            loop {
+                match socket.recv(&mut buf) {
+                    Ok(0) => return None,
+                    Ok(_) => {}
+                    Err(e) => return Some(e.kind()),
+                }
+            }
+        };
+        assert_eq!(kind(&bytes), None);
+        assert_eq!(kind(&bytes[..bytes.len() - 1]), Some(io::ErrorKind::UnexpectedEof));
+        assert_eq!(kind(&bytes[..2]), Some(io::ErrorKind::UnexpectedEof));
+        let mut altered = bytes.clone();
+        altered[6] ^= 1;
+        assert_eq!(kind(&altered), Some(io::ErrorKind::InvalidData));
+        assert_eq!(kind(&[&bytes[..], &bytes[..]].concat()), Some(io::ErrorKind::InvalidData), "cada registro vale una sola vez");
+        for length in [GCM_TAG_SIZE as u32 - 1, (MAX_RECORD + GCM_TAG_SIZE) as u32 + 1, u32::MAX] {
+            assert_eq!(kind(&length.to_be_bytes()), Some(io::ErrorKind::InvalidData));
+        }
+    }
+
+    #[test]
+    fn los_plazos_y_el_cierre_llegan_a_la_conexion() {
+        let (client, socket) = receiver();
+        let wait = Some(Duration::from_millis(50));
+        socket.set_read_timeout(wait).unwrap();
+        socket.set_write_timeout(wait).unwrap();
+        socket.set_nodelay(true).unwrap();
+        assert_eq!((socket.sock.read_timeout().unwrap(), socket.sock.write_timeout().unwrap()), (wait, wait));
+        assert!(socket.sock.nodelay().unwrap());
+        assert!(matches!(socket.recv(&mut [0; 4]).unwrap_err().kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock));
+        socket.shutdown();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!((&client).read(&mut [0; 4]).unwrap(), 0);
+    }
+
+    #[test]
+    fn si_la_clave_cambia_durante_el_saludo_no_entra() {
+        let _guard = test_global_key_guard();
+        let key = test_key_32();
+        let text = URL_SAFE_NO_PAD.encode(key);
+        let attempt = |change: bool| {
+            set_key(&text);
+            let (client, server) = pair();
+            let phone = std::thread::spawn(move || {
+                let mut head = [0u8; 1];
+                client.peek(&mut head).unwrap();
+                // La PC ya eligió la clave: ahora se cambia
+                if change {
+                    set_key(&new_key());
+                }
+                client_handshake(client, "ctl", &key)
+            });
+            let session = server_handshake(server, "ctl");
+            let _ = phone.join().unwrap();
+            session.is_some()
+        };
+        assert!(attempt(false));
+        assert!(!attempt(true));
+        set_key("");
+        assert_eq!(current_key(), None);
+        assert!(server_handshake(pair().1, "ctl").is_none(), "sin clave no hay saludo");
+    }
+
     #[test]
     fn un_saludo_fallido_se_avisa_una_vez_y_despues_se_agrupa() {
         let mut avisos = Vec::new();

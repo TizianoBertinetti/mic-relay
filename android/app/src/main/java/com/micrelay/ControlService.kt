@@ -398,156 +398,165 @@ class ControlService : Service() {
                 }
                 result(true, if (AppState.blackScreen.value) "Pantalla negra activada" else "Pantalla restaurada")
             }
-            "camera" -> {
-                if (action == "stop") return stop(VideoService::class.java, VideoService.ACTION_STOP, "la cámara")
-                if (action == "refocus") {
-                    if (VideoService.state.value.phase != Phase.IDLE) {
-                        startService(Intent(this, VideoService::class.java).setAction(VideoService.ACTION_REFOCUS))
-                    }
-                    return result(true, "Reenfocando cámara")
-                }
-                val hasStreamChange = cmd.has("camera_id") || cmd.has("aspect") || cmd.has("front") || cmd.has("height") || cmd.has("fps") || cmd.has("codec") || cmd.has("quality")
-                val prevCamId = prefs.getString(Prefs.CAMERA_ID, "") ?: ""
-                val prevAspect = prefs.getString(Prefs.ASPECT, "16:9") ?: "16:9"
-                val prevFront = prefs.getBoolean(Prefs.FRONT, false)
-                val prevHeight = prefs.getInt(Prefs.HEIGHT, 720)
-                val prevFps = prefs.getInt(Prefs.FPS, 30)
-                val prevCodec = prefs.getString(Prefs.CODEC, "h264")
-                val prevQuality = savedQuality(prefs)
-                val edit = prefs.edit()
-                if (cmd.has("camera_id")) edit.putString(Prefs.CAMERA_ID, cmd.getString("camera_id"))
-                if (cmd.has("aspect")) edit.putString(Prefs.ASPECT, if (cmd.getString("aspect") == "4:3") "4:3" else "16:9")
-                if (cmd.has("front")) edit.putBoolean(Prefs.FRONT, cmd.getBoolean("front"))
-                if (cmd.has("height")) edit.putInt(Prefs.HEIGHT, cmd.getInt("height"))
-                if (cmd.has("fps")) edit.putInt(Prefs.FPS, cmd.getInt("fps"))
-                if (cmd.has("codec")) edit.putString(Prefs.CODEC, cmd.getString("codec"))
-                // Una PC anterior no conoce «quality»: si cambia algo de esto, quiere manejarlo a mano
-                val byHand = cmd.has("height") && cmd.getInt("height") != prevHeight ||
-                    cmd.has("fps") && cmd.getInt("fps") != prevFps || cmd.has("codec") && cmd.getString("codec") != prevCodec
-                val quality = if (cmd.has("quality")) cmd.getString("quality") else if (byHand) AutoQuality.MANUAL else prevQuality
-                edit.putString(Prefs.CAM_QUALITY, quality)
-                if (cmd.has("zoom")) edit.putFloat(Prefs.CAM_ZOOM, cmd.getDouble("zoom").toFloat().coerceIn(0f, 1f))
-                if (cmd.has("torch")) edit.putBoolean(Prefs.CAM_TORCH, cmd.getBoolean("torch"))
-                if (cmd.has("ae_lock")) edit.putBoolean(Prefs.CAM_AE_LOCK, cmd.getBoolean("ae_lock"))
-                if (cmd.has("ev")) edit.putInt(Prefs.CAM_EV, cmd.getInt("ev").coerceIn(-60, 60))
-                if (cmd.has("wb")) edit.putString(Prefs.CAM_WB, cmd.getString("wb"))
-                if (cmd.has("stab")) edit.putBoolean(Prefs.CAM_STAB, cmd.getBoolean("stab"))
-                if (cmd.has("bitrate_profile")) edit.putString(Prefs.CAM_BITRATE_PROFILE, cmd.getString("bitrate_profile"))
-                if (cmd.has("focus_mode")) edit.putString(Prefs.CAM_FOCUS_MODE, cmd.getString("focus_mode"))
-                if (cmd.has("focus_dist")) edit.putFloat(Prefs.CAM_FOCUS_DIST, cmd.getDouble("focus_dist").toFloat().coerceIn(0f, 1f))
-                if (cmd.has("antibanding")) edit.putString(Prefs.CAM_ANTIBANDING, cmd.getString("antibanding"))
-                if (cmd.has("nr_mode")) edit.putString(Prefs.CAM_NR_MODE, cmd.getString("nr_mode"))
-                if (cmd.has("iso")) edit.putInt(Prefs.CAM_ISO, cmd.getInt("iso").coerceIn(0, 102_400))
-                if (cmd.has("shutter_us")) edit.putLong(Prefs.CAM_SHUTTER_US, cmd.getLong("shutter_us"))
-                if (cmd.has("awb_lock")) edit.putBoolean(Prefs.CAM_AWB_LOCK, cmd.getBoolean("awb_lock"))
-                if (cmd.has("wb_k")) edit.putInt(Prefs.CAM_WB_K, cmd.getInt("wb_k"))
-                if (cmd.has("wb_tint")) edit.putInt(Prefs.CAM_WB_TINT, cmd.getInt("wb_tint").coerceIn(-100, 100))
-                edit.apply()
-                val running = VideoService.state.value.phase != Phase.IDLE
-                if (action == "set" && !running) return result(true, "Ajustes guardados")
-                val streamChanged = hasStreamChange && (
-                    (prefs.getString(Prefs.CAMERA_ID, "") ?: "") != prevCamId ||
-                    (prefs.getString(Prefs.ASPECT, "16:9") ?: "16:9") != prevAspect ||
-                    prefs.getBoolean(Prefs.FRONT, false) != prevFront ||
-                    prefs.getInt(Prefs.HEIGHT, 720) != prevHeight ||
-                    prefs.getInt(Prefs.FPS, 30) != prevFps ||
-                    prefs.getString(Prefs.CODEC, "h264") != prevCodec ||
-                    quality != prevQuality
-                )
-                if (action == "set" && running && !streamChanged) {
-                    val adj = Intent(this, VideoService::class.java)
-                        .setAction(VideoService.ACTION_ADJUST)
-                        .putExtra(VideoService.EXTRA_TORCH, prefs.getBoolean(Prefs.CAM_TORCH, false))
-                        .putExtra(VideoService.EXTRA_AE_LOCK, prefs.getBoolean(Prefs.CAM_AE_LOCK, false))
-                        .putExtra(VideoService.EXTRA_EV, prefs.getInt(Prefs.CAM_EV, 0))
-                        .putExtra(VideoService.EXTRA_WB, prefs.getString(Prefs.CAM_WB, "auto"))
-                        .putExtra(VideoService.EXTRA_STAB, prefs.getBoolean(Prefs.CAM_STAB, true))
-                        .putExtra(VideoService.EXTRA_BITRATE_PROFILE, prefs.getString(Prefs.CAM_BITRATE_PROFILE, "balanced"))
-                        .putExtra(VideoService.EXTRA_FOCUS_MODE, prefs.getString(Prefs.CAM_FOCUS_MODE, "auto"))
-                        .putExtra(VideoService.EXTRA_FOCUS_DIST, prefs.getFloat(Prefs.CAM_FOCUS_DIST, 0f))
-                        .putExtra(VideoService.EXTRA_ANTIBANDING, prefs.getString(Prefs.CAM_ANTIBANDING, "auto"))
-                        .putExtra(VideoService.EXTRA_NR_MODE, prefs.getString(Prefs.CAM_NR_MODE, "auto"))
-                        .putExtra(VideoService.EXTRA_ISO, prefs.getInt(Prefs.CAM_ISO, 0))
-                        .putExtra(VideoService.EXTRA_SHUTTER_US, prefs.getLong(Prefs.CAM_SHUTTER_US, 0))
-                        .putExtra(VideoService.EXTRA_AWB_LOCK, prefs.getBoolean(Prefs.CAM_AWB_LOCK, false))
-                        .putExtra(VideoService.EXTRA_WB_K, prefs.getInt(Prefs.CAM_WB_K, 5000))
-                        .putExtra(VideoService.EXTRA_WB_TINT, prefs.getInt(Prefs.CAM_WB_TINT, 0))
-                    if (cmd.has("zoom_ratio")) {
-                        adj.putExtra(VideoService.EXTRA_ZOOM_RATIO, cmd.getDouble("zoom_ratio").toFloat())
-                    } else if (cmd.has("zoom")) {
-                        adj.putExtra(VideoService.EXTRA_ZOOM, prefs.getFloat(Prefs.CAM_ZOOM, 0f))
-                    }
-                    startService(adj)
-                    return result(true, "Controles aplicados")
-                }
-                val codecCode = when (prefs.getString(Prefs.CODEC, "h264")) {
-                    "jpeg" -> VideoService.CODEC_JPEG
-                    "hevc" -> VideoService.CODEC_HEVC
-                    else -> VideoService.CODEC_H264
-                }
-                val intent = Intent(this, VideoService::class.java)
-                    .setAction(VideoService.ACTION_START)
-                    .putExtra(VideoService.EXTRA_HOST, host)
-                    .putExtra(VideoService.EXTRA_PORT, Prefs.port(prefs.getString(Prefs.CAM_PORT, null), 5006))
-                    .putExtra(VideoService.EXTRA_CAMERA_ID, prefs.getString(Prefs.CAMERA_ID, "") ?: "")
-                    .putExtra(VideoService.EXTRA_ASPECT, prefs.getString(Prefs.ASPECT, "16:9") ?: "16:9")
-                    .putExtra(VideoService.EXTRA_FRONT, prefs.getBoolean(Prefs.FRONT, false))
-                    .putExtra(VideoService.EXTRA_QUALITY, quality)
-                    .putExtra(VideoService.EXTRA_HEIGHT, prefs.getInt(Prefs.HEIGHT, 720))
-                    .putExtra(VideoService.EXTRA_FPS, prefs.getInt(Prefs.FPS, 30))
-                    .putExtra(VideoService.EXTRA_CODEC, codecCode)
-                    .putExtra(VideoService.EXTRA_ZOOM, prefs.getFloat(Prefs.CAM_ZOOM, 0f))
-                    .putExtra(VideoService.EXTRA_TORCH, prefs.getBoolean(Prefs.CAM_TORCH, false))
-                    .putExtra(VideoService.EXTRA_AE_LOCK, prefs.getBoolean(Prefs.CAM_AE_LOCK, false))
-                    .putExtra(VideoService.EXTRA_EV, prefs.getInt(Prefs.CAM_EV, 0))
-                    .putExtra(VideoService.EXTRA_WB, prefs.getString(Prefs.CAM_WB, "auto"))
-                    .putExtra(VideoService.EXTRA_STAB, prefs.getBoolean(Prefs.CAM_STAB, true))
-                    .putExtra(VideoService.EXTRA_BITRATE_PROFILE, prefs.getString(Prefs.CAM_BITRATE_PROFILE, "balanced"))
-                    .putExtra(VideoService.EXTRA_FOCUS_MODE, prefs.getString(Prefs.CAM_FOCUS_MODE, "auto"))
-                    .putExtra(VideoService.EXTRA_FOCUS_DIST, prefs.getFloat(Prefs.CAM_FOCUS_DIST, 0f))
-                    .putExtra(VideoService.EXTRA_ANTIBANDING, prefs.getString(Prefs.CAM_ANTIBANDING, "auto"))
-                    .putExtra(VideoService.EXTRA_NR_MODE, prefs.getString(Prefs.CAM_NR_MODE, "auto"))
-                    .putExtra(VideoService.EXTRA_ISO, prefs.getInt(Prefs.CAM_ISO, 0))
-                    .putExtra(VideoService.EXTRA_SHUTTER_US, prefs.getLong(Prefs.CAM_SHUTTER_US, 0))
-                    .putExtra(VideoService.EXTRA_AWB_LOCK, prefs.getBoolean(Prefs.CAM_AWB_LOCK, false))
-                    .putExtra(VideoService.EXTRA_WB_K, prefs.getInt(Prefs.CAM_WB_K, 5000))
-                    .putExtra(VideoService.EXTRA_WB_TINT, prefs.getInt(Prefs.CAM_WB_TINT, 0))
-                launch(intent, running, "la cámara")
-            }
-            "mic" -> {
-                if (action == "stop") return stop(StreamService::class.java, StreamService.ACTION_STOP, "el micrófono")
-                val edit = prefs.edit()
-                if (cmd.has("mode")) edit.putString(Prefs.AUDIO_MODE, cmd.getString("mode"))
-                if (cmd.has("mic")) edit.putString(Prefs.MIC_KEY, cmd.getString("mic"))
-                edit.apply()
-                val running = StreamService.state.value.phase != Phase.IDLE
-                if (action == "set" && !running) return result(true, "Ajustes guardados")
-                val intent = Intent(this, StreamService::class.java)
-                    .setAction(StreamService.ACTION_START)
-                    .putExtra(StreamService.EXTRA_HOST, host)
-                    .putExtra(StreamService.EXTRA_PORT, Prefs.port(prefs.getString(Prefs.MIC_PORT, null), 5005))
-                    .putExtra(StreamService.EXTRA_MIC, prefs.getString(Prefs.MIC_KEY, "") ?: "")
-                    .putExtra(
-                        StreamService.EXTRA_MODE,
-                        when (prefs.getString(Prefs.AUDIO_MODE, "pcm")) {
-                            "opus" -> StreamService.MODE_OPUS_TCP
-                            "udp" -> StreamService.MODE_OPUS_UDP
-                            else -> StreamService.MODE_PCM_TCP
-                        },
-                    )
-                launch(intent, running, "el micrófono")
-            }
-            "speaker" -> {
-                if (action == "stop") return stop(SpeakerService::class.java, SpeakerService.ACTION_STOP, "el parlante")
-                val running = SpeakerService.state.value.phase != Phase.IDLE
-                val intent = Intent(this, SpeakerService::class.java)
-                    .setAction(SpeakerService.ACTION_START)
-                    .putExtra(SpeakerService.EXTRA_HOST, host)
-                    .putExtra(SpeakerService.EXTRA_PORT, Prefs.port(prefs.getString(Prefs.SPK_PORT, null), 5008))
-                launch(intent, running, "el parlante")
-            }
+            "camera" -> camera(cmd, prefs, action)
+            "mic" -> microphone(cmd, prefs, action)
+            "speaker" -> speaker(prefs, action)
             else -> result(false, "Orden desconocida")
         }
+    }
+
+    /** Lo que obliga a volver a abrir la cámara cuando cambia. */
+    private data class CameraSetup(
+        val id: String, val aspect: String, val front: Boolean, val height: Int, val fps: Int, val codec: String, val quality: String,
+    )
+
+    private fun cameraSetup(prefs: SharedPreferences) = CameraSetup(
+        id = prefs.getString(Prefs.CAMERA_ID, "") ?: "",
+        aspect = prefs.getString(Prefs.ASPECT, "16:9") ?: "16:9",
+        front = prefs.getBoolean(Prefs.FRONT, false),
+        height = prefs.getInt(Prefs.HEIGHT, 720),
+        fps = prefs.getInt(Prefs.FPS, 30),
+        codec = prefs.getString(Prefs.CODEC, "h264") ?: "h264",
+        quality = savedQuality(prefs),
+    )
+
+    private fun camera(cmd: JSONObject, prefs: SharedPreferences, action: String): JSONObject {
+        if (action == "stop") return stop(VideoService::class.java, VideoService.ACTION_STOP, "la cámara")
+        val running = VideoService.state.value.phase != Phase.IDLE
+        if (action == "refocus") {
+            if (running) startService(Intent(this, VideoService::class.java).setAction(VideoService.ACTION_REFOCUS))
+            return result(true, "Reenfocando cámara")
+        }
+        val before = cameraSetup(prefs)
+        val edit = prefs.edit()
+        saveCameraSetup(cmd, before, edit)
+        saveCameraControls(cmd, edit)
+        edit.apply()
+        val now = cameraSetup(prefs)
+        if (action == "set" && !running) return result(true, "Ajustes guardados")
+        if (action == "set" && now == before) {
+            adjustCamera(cmd, prefs)
+            return result(true, "Controles aplicados")
+        }
+        return launch(cameraStart(now, prefs), running, "la cámara")
+    }
+
+    private fun saveCameraSetup(cmd: JSONObject, before: CameraSetup, edit: SharedPreferences.Editor) {
+        if (cmd.has("camera_id")) edit.putString(Prefs.CAMERA_ID, cmd.getString("camera_id"))
+        if (cmd.has("aspect")) edit.putString(Prefs.ASPECT, if (cmd.getString("aspect") == "4:3") "4:3" else "16:9")
+        if (cmd.has("front")) edit.putBoolean(Prefs.FRONT, cmd.getBoolean("front"))
+        if (cmd.has("height")) edit.putInt(Prefs.HEIGHT, cmd.getInt("height"))
+        if (cmd.has("fps")) edit.putInt(Prefs.FPS, cmd.getInt("fps"))
+        if (cmd.has("codec")) edit.putString(Prefs.CODEC, cmd.getString("codec"))
+        // Una PC anterior no conoce «quality»: si cambia algo de esto, quiere manejarlo a mano
+        val byHand = cmd.has("height") && cmd.getInt("height") != before.height ||
+            cmd.has("fps") && cmd.getInt("fps") != before.fps || cmd.has("codec") && cmd.getString("codec") != before.codec
+        edit.putString(
+            Prefs.CAM_QUALITY,
+            if (cmd.has("quality")) cmd.getString("quality") else if (byHand) AutoQuality.MANUAL else before.quality,
+        )
+    }
+
+    /** Los ajustes que se cambian con la cámara andando. */
+    private fun saveCameraControls(cmd: JSONObject, edit: SharedPreferences.Editor) {
+        if (cmd.has("zoom")) edit.putFloat(Prefs.CAM_ZOOM, cmd.getDouble("zoom").toFloat().coerceIn(0f, 1f))
+        if (cmd.has("torch")) edit.putBoolean(Prefs.CAM_TORCH, cmd.getBoolean("torch"))
+        if (cmd.has("ae_lock")) edit.putBoolean(Prefs.CAM_AE_LOCK, cmd.getBoolean("ae_lock"))
+        if (cmd.has("ev")) edit.putInt(Prefs.CAM_EV, cmd.getInt("ev").coerceIn(-60, 60))
+        if (cmd.has("wb")) edit.putString(Prefs.CAM_WB, cmd.getString("wb"))
+        if (cmd.has("stab")) edit.putBoolean(Prefs.CAM_STAB, cmd.getBoolean("stab"))
+        if (cmd.has("bitrate_profile")) edit.putString(Prefs.CAM_BITRATE_PROFILE, cmd.getString("bitrate_profile"))
+        if (cmd.has("focus_mode")) edit.putString(Prefs.CAM_FOCUS_MODE, cmd.getString("focus_mode"))
+        if (cmd.has("focus_dist")) edit.putFloat(Prefs.CAM_FOCUS_DIST, cmd.getDouble("focus_dist").toFloat().coerceIn(0f, 1f))
+        if (cmd.has("antibanding")) edit.putString(Prefs.CAM_ANTIBANDING, cmd.getString("antibanding"))
+        if (cmd.has("nr_mode")) edit.putString(Prefs.CAM_NR_MODE, cmd.getString("nr_mode"))
+        if (cmd.has("iso")) edit.putInt(Prefs.CAM_ISO, cmd.getInt("iso").coerceIn(0, 102_400))
+        if (cmd.has("shutter_us")) edit.putLong(Prefs.CAM_SHUTTER_US, cmd.getLong("shutter_us"))
+        if (cmd.has("awb_lock")) edit.putBoolean(Prefs.CAM_AWB_LOCK, cmd.getBoolean("awb_lock"))
+        if (cmd.has("wb_k")) edit.putInt(Prefs.CAM_WB_K, cmd.getInt("wb_k"))
+        if (cmd.has("wb_tint")) edit.putInt(Prefs.CAM_WB_TINT, cmd.getInt("wb_tint").coerceIn(-100, 100))
+    }
+
+    private fun adjustCamera(cmd: JSONObject, prefs: SharedPreferences) {
+        val intent = Intent(this, VideoService::class.java).setAction(VideoService.ACTION_ADJUST).withControls(prefs)
+        if (cmd.has("zoom_ratio")) {
+            intent.putExtra(VideoService.EXTRA_ZOOM_RATIO, cmd.getDouble("zoom_ratio").toFloat())
+        } else if (cmd.has("zoom")) {
+            intent.putExtra(VideoService.EXTRA_ZOOM, prefs.getFloat(Prefs.CAM_ZOOM, 0f))
+        }
+        startService(intent)
+    }
+
+    private fun cameraStart(setup: CameraSetup, prefs: SharedPreferences) = Intent(this, VideoService::class.java)
+        .setAction(VideoService.ACTION_START)
+        .putExtra(VideoService.EXTRA_HOST, host)
+        .putExtra(VideoService.EXTRA_PORT, Prefs.port(prefs.getString(Prefs.CAM_PORT, null), 5006))
+        .putExtra(VideoService.EXTRA_CAMERA_ID, setup.id)
+        .putExtra(VideoService.EXTRA_ASPECT, setup.aspect)
+        .putExtra(VideoService.EXTRA_FRONT, setup.front)
+        .putExtra(VideoService.EXTRA_QUALITY, setup.quality)
+        .putExtra(VideoService.EXTRA_HEIGHT, setup.height)
+        .putExtra(VideoService.EXTRA_FPS, setup.fps)
+        .putExtra(
+            VideoService.EXTRA_CODEC,
+            when (setup.codec) {
+                "jpeg" -> VideoService.CODEC_JPEG
+                "hevc" -> VideoService.CODEC_HEVC
+                else -> VideoService.CODEC_H264
+            },
+        )
+        .putExtra(VideoService.EXTRA_ZOOM, prefs.getFloat(Prefs.CAM_ZOOM, 0f))
+        .withControls(prefs)
+
+    private fun Intent.withControls(prefs: SharedPreferences) = this
+        .putExtra(VideoService.EXTRA_TORCH, prefs.getBoolean(Prefs.CAM_TORCH, false))
+        .putExtra(VideoService.EXTRA_AE_LOCK, prefs.getBoolean(Prefs.CAM_AE_LOCK, false))
+        .putExtra(VideoService.EXTRA_EV, prefs.getInt(Prefs.CAM_EV, 0))
+        .putExtra(VideoService.EXTRA_WB, prefs.getString(Prefs.CAM_WB, "auto"))
+        .putExtra(VideoService.EXTRA_STAB, prefs.getBoolean(Prefs.CAM_STAB, true))
+        .putExtra(VideoService.EXTRA_BITRATE_PROFILE, prefs.getString(Prefs.CAM_BITRATE_PROFILE, "balanced"))
+        .putExtra(VideoService.EXTRA_FOCUS_MODE, prefs.getString(Prefs.CAM_FOCUS_MODE, "auto"))
+        .putExtra(VideoService.EXTRA_FOCUS_DIST, prefs.getFloat(Prefs.CAM_FOCUS_DIST, 0f))
+        .putExtra(VideoService.EXTRA_ANTIBANDING, prefs.getString(Prefs.CAM_ANTIBANDING, "auto"))
+        .putExtra(VideoService.EXTRA_NR_MODE, prefs.getString(Prefs.CAM_NR_MODE, "auto"))
+        .putExtra(VideoService.EXTRA_ISO, prefs.getInt(Prefs.CAM_ISO, 0))
+        .putExtra(VideoService.EXTRA_SHUTTER_US, prefs.getLong(Prefs.CAM_SHUTTER_US, 0))
+        .putExtra(VideoService.EXTRA_AWB_LOCK, prefs.getBoolean(Prefs.CAM_AWB_LOCK, false))
+        .putExtra(VideoService.EXTRA_WB_K, prefs.getInt(Prefs.CAM_WB_K, 5000))
+        .putExtra(VideoService.EXTRA_WB_TINT, prefs.getInt(Prefs.CAM_WB_TINT, 0))
+
+    private fun microphone(cmd: JSONObject, prefs: SharedPreferences, action: String): JSONObject {
+        if (action == "stop") return stop(StreamService::class.java, StreamService.ACTION_STOP, "el micrófono")
+        val edit = prefs.edit()
+        if (cmd.has("mode")) edit.putString(Prefs.AUDIO_MODE, cmd.getString("mode"))
+        if (cmd.has("mic")) edit.putString(Prefs.MIC_KEY, cmd.getString("mic"))
+        edit.apply()
+        val running = StreamService.state.value.phase != Phase.IDLE
+        if (action == "set" && !running) return result(true, "Ajustes guardados")
+        val intent = Intent(this, StreamService::class.java)
+            .setAction(StreamService.ACTION_START)
+            .putExtra(StreamService.EXTRA_HOST, host)
+            .putExtra(StreamService.EXTRA_PORT, Prefs.port(prefs.getString(Prefs.MIC_PORT, null), 5005))
+            .putExtra(StreamService.EXTRA_MIC, prefs.getString(Prefs.MIC_KEY, "") ?: "")
+            .putExtra(
+                StreamService.EXTRA_MODE,
+                when (prefs.getString(Prefs.AUDIO_MODE, "pcm")) {
+                    "opus" -> StreamService.MODE_OPUS_TCP
+                    "udp" -> StreamService.MODE_OPUS_UDP
+                    else -> StreamService.MODE_PCM_TCP
+                },
+            )
+        return launch(intent, running, "el micrófono")
+    }
+
+    private fun speaker(prefs: SharedPreferences, action: String): JSONObject {
+        if (action == "stop") return stop(SpeakerService::class.java, SpeakerService.ACTION_STOP, "el parlante")
+        val running = SpeakerService.state.value.phase != Phase.IDLE
+        val intent = Intent(this, SpeakerService::class.java)
+            .setAction(SpeakerService.ACTION_START)
+            .putExtra(SpeakerService.EXTRA_HOST, host)
+            .putExtra(SpeakerService.EXTRA_PORT, Prefs.port(prefs.getString(Prefs.SPK_PORT, null), 5008))
+        return launch(intent, running, "el parlante")
     }
 
     private fun stop(service: Class<*>, action: String, what: String): JSONObject {
