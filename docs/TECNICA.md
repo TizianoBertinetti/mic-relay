@@ -98,7 +98,7 @@ En modo UDP la sesión TCP queda abierta y aporta la clave. Los paquetes perdido
 1. `VideoService.kt` abre la cámara con CameraX. Para H.264 y H.265 conecta la imagen directo a la superficie de `MediaCodec`; para JPEG comprime cuadro por cuadro.
 2. Cada paquete lleva largo, rotación y marcas (frontal, cuadro clave, configuración). El formato está en `VideoPackets.kt` y `video.rs`.
 3. `read_loop` (`video.rs`) decodifica **todos** los paquetes con `mf_decoder.rs`, porque un cuadro H.264 depende de los anteriores. Tras un error espera un cuadro clave.
-4. El cuadro decodificado va a `LatestSlot`, que guarda solo el último. El hilo `cam-worker` lo toma y `scaler.rs` aplica recorte, zoom, rotación, espejo y la matriz de color que declara el video; la nitidez (`sharpen.rs`) actúa sobre la luma ya escalada, antes de pasar a RGB, y después va el color. Si nadie mira (vista previa, cámara virtual ni enlace), prepara solo dos por segundo.
+4. El cuadro decodificado va a `LatestSlot`, que guarda solo el último. Un hilo de la sesión lo toma y `scaler.rs` aplica recorte, zoom, rotación, espejo y la matriz de color que declara el video; la nitidez (`sharpen.rs`) actúa sobre la luma ya escalada, antes de pasar a RGB, y después va el color. Las filas se reparten entre hasta cuatro hilos: en 4K uno solo no llega a 30 fps. Si nadie mira (vista previa, cámara virtual ni enlace), prepara solo dos por segundo.
 5. La salida es 16:9, de 720p a 2160p. En automático es siempre 1080p, porque los programas negocian el tamaño al abrir la webcam y no conviene que cambie, y sube de 30 a 60 fps si el teléfono los manda (nunca baja sola). `wait_frame` despierta a la cámara virtual y al MJPEG apenas hay un cuadro nuevo; `FrameClock` limita los fps solo si la fuente viene más rápido. La cámara virtual sale en BT.709 limitado, como la de OBS.
 
 El teléfono codifica y manda en hilos separados, con `SendQueue` en el medio (`VideoFlow.kt`). Si lo más viejo pasa de 400 ms, tira la cola y pide un cuadro clave. `BitrateControl` baja si un cuadro tarda más de 100 ms en salir y sube cada 3 s buenos (más espera si una suba falló). Si falla el codificador o la PC rechaza el códec (`REJECT_CODEC`, 1), pasa de H.265 a H.264 y de ahí a JPEG.
@@ -191,7 +191,7 @@ Si cambiás un formato, hay que tocar los dos lados. `auth.rs` y `AuthTest.kt` c
 
 ### PC
 
-Usa hilos del sistema, sin runtime asíncrono. Los hilos llevan nombre: `accept-{canal}`, `auth-{canal}`, `mic-session`, `mic-udp`, `mic-playback`, `cam-worker`, `ctl-writer`, `ui-tick`, `hotkeys-overlay`.
+Usa hilos del sistema, sin runtime asíncrono. Los hilos llevan nombre: `accept-{canal}`, `auth-{canal}`, `mic-session`, `mic-udp`, `mic-playback`, `ctl-writer`, `ui-tick`, `hotkeys-overlay`.
 
 - **La interfaz vive en un solo hilo.** Los motores emiten `EngineEvent` (`net_common.rs`) y la bandeja, los atajos y el reloj mandan `UiMsg` por un canal. Nadie más modifica `UiState`.
 - **Lo lento va aparte.** adb, PowerShell y la consulta a GitHub corren con `spawn_background`.
