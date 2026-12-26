@@ -10,18 +10,18 @@ use std::f32::consts::PI;
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use audiopus::coder::Decoder as OpusLibDecoder;
 use audiopus::{Channels as OpusChannels, SampleRate as OpusSampleRate};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, StreamConfig};
+use cpal::traits::{DeviceTrait, HostTrait};
 
 use crate::audio_recovery::{self, StreamEvent, StreamSignal};
 use crate::auth::{self, ReplayWindow, SecureSocket};
 use crate::net_common::{Emit, EngineEvent, TcpChannelServer, AUTH_FAIL, DEAD_PEER_TIMEOUT};
+use crate::output::{self, Resampler};
 use crate::voice_fx::VoiceChain;
 
 pub const MAGIC_V1: &[u8; 4] = b"MIC1";
@@ -132,235 +132,37 @@ fn find_cpal_output_device(target: &OutputDevice) -> Option<cpal::Device> {
 
 /// Tono suave de 440 Hz durante `seconds` por la salida elegida (bloqueante).
 pub fn play_test_tone(device: &OutputDevice, seconds: f32) -> Result<(), String> {
-    let cpal_dev =
-        find_cpal_output_device(device).ok_or_else(|| format!("No se encontró {}", device.name))?;
-    let default_cfg = cpal_dev
-        .default_output_config()
-        .map_err(|e| format!("Error de configuración: {e}"))?;
-    let rate = default_cfg.sample_rate().0;
-    let channels = default_cfg.channels() as usize;
-    let sample_format = default_cfg.sample_format();
-    let config: StreamConfig = default_cfg.into();
-
-    let total_frames = (rate as f32 * seconds) as usize;
-    let mut pos = 0usize;
-    let done = Arc::new((Mutex::new(false), Condvar::new()));
-    let done_c = done.clone();
-
-    let next_sample = move |idx: usize| -> f32 {
-        if idx >= total_frames {
-            return 0.0;
-        }
-        let t = idx as f32 / rate as f32;
-        let env = (t * 20.0).min((seconds - t) * 20.0).clamp(0.0, 1.0);
-        0.25 * (2.0 * PI * 440.0 * t).sin() * env
-    };
-
-    let stream = match sample_format {
-        SampleFormat::F32 => cpal_dev.build_output_stream(
-            &config,
-            move |data: &mut [f32], _| {
-                for frame in data.chunks_mut(channels) {
-                    let s = next_sample(pos);
-                    pos += 1;
-                    for ch in frame {
-                        *ch = s;
-                    }
-                }
-                if pos >= total_frames {
-                    let (lock, cv) = &*done_c;
-                    if let Ok(mut g) = lock.lock() {
-                        *g = true;
-                        cv.notify_all();
-                    }
-                }
-            },
-            |_| {},
-            None,
-        ),
-        SampleFormat::I16 => cpal_dev.build_output_stream(
-            &config,
-            move |data: &mut [i16], _| {
-                for frame in data.chunks_mut(channels) {
-                    let s = (next_sample(pos) * 32767.0) as i16;
-                    pos += 1;
-                    for ch in frame {
-                        *ch = s;
-                    }
-                }
-                if pos >= total_frames {
-                    let (lock, cv) = &*done_c;
-                    if let Ok(mut g) = lock.lock() {
-                        *g = true;
-                        cv.notify_all();
-                    }
-                }
-            },
-            |_| {},
-            None,
-        ),
-        SampleFormat::U16 => cpal_dev.build_output_stream(
-            &config,
-            move |data: &mut [u16], _| {
-                for frame in data.chunks_mut(channels) {
-                    let s = ((next_sample(pos) * 0.5 + 0.5) * 65535.0) as u16;
-                    pos += 1;
-                    for ch in frame {
-                        *ch = s;
-                    }
-                }
-                if pos >= total_frames {
-                    let (lock, cv) = &*done_c;
-                    if let Ok(mut g) = lock.lock() {
-                        *g = true;
-                        cv.notify_all();
-                    }
-                }
-            },
-            |_| {},
-            None,
-        ),
-        _ => return Err("Formato de muestra no soportado".to_string()),
-    }
-    .map_err(|e| format!("Error al abrir salida: {e}"))?;
-
-    stream.play().map_err(|e| format!("Error al reproducir: {e}"))?;
-    let (lock, cv) = &*done;
-    let g = lock.lock().unwrap();
-    let timeout = Duration::from_secs_f32(seconds + 0.5);
-    let _unused = cv.wait_timeout_while(g, timeout, |finished| !*finished);
-    drop(stream);
-    Ok(())
+    let dev = find_cpal_output_device(device).ok_or_else(|| format!("No se encontró {}", device.name))?;
+    let cfg = output::default_config(&dev)?;
+    let rate = cfg.sample_rate().0 as f32;
+    let mut tone = (0..(rate * seconds) as usize).map(move |i| {
+        let t = i as f32 / rate;
+        let envelope = (t * 20.0).min((seconds - t) * 20.0).clamp(0.0, 1.0);
+        0.25 * (2.0 * PI * 440.0 * t).sin() * envelope
+    });
+    output::play(&dev, cfg, Duration::from_secs_f32(seconds + 0.5), move || tone.next())
 }
 
 /// Reproduce una grabación mono `i16` por la salida predeterminada de Windows.
 pub fn play_pcm_default(samples: Arc<Vec<i16>>, in_rate: u32, stop_flag: Arc<AtomicBool>) -> Result<(), String> {
-    let host = cpal::default_host();
-    let dev = host
+    let dev = cpal::default_host()
         .default_output_device()
         .ok_or_else(|| "No hay dispositivo de salida predeterminado".to_string())?;
-    let default_cfg = dev
-        .default_output_config()
-        .map_err(|e| format!("Error de configuración: {e}"))?;
-    let out_rate = default_cfg.sample_rate().0;
-    let channels = default_cfg.channels() as usize;
-    let fmt = default_cfg.sample_format();
-    let config: StreamConfig = default_cfg.into();
-
-    let total = samples.len();
-    let mut phase = 0.0f64;
-    let step = in_rate as f64 / out_rate as f64;
-    let done = Arc::new((Mutex::new(false), Condvar::new()));
-    let done_c = done.clone();
-    let stop_c = stop_flag.clone();
-
-    let sample_at = move |p: f64| -> f32 {
-        let idx = p as usize;
-        if idx >= samples.len() {
-            return 0.0;
+    let cfg = output::default_config(&dev)?;
+    let step = f64::from(in_rate) / f64::from(cfg.sample_rate().0);
+    let limit = Duration::from_secs_f64(samples.len() as f64 / f64::from(in_rate.max(1)) + 1.0);
+    let mut at = 0.0f64;
+    output::play(&dev, cfg, limit, move || {
+        if stop_flag.load(Ordering::Relaxed) {
+            return None;
         }
-        let s0 = samples[idx] as f32 / 32768.0;
-        let s1 = samples.get(idx + 1).copied().unwrap_or(samples[idx]) as f32 / 32768.0;
-        let frac = (p - idx as f64) as f32;
-        s0 + (s1 - s0) * frac
-    };
-
-    let stream = match fmt {
-        SampleFormat::F32 => {
-            let s_fn = sample_at.clone();
-            dev.build_output_stream(
-                &config,
-                move |data: &mut [f32], _| {
-                    for frame in data.chunks_mut(channels) {
-                        let v = if stop_c.load(Ordering::Relaxed) || (phase as usize) >= total {
-                            0.0
-                        } else {
-                            let val = s_fn(phase);
-                            phase += step;
-                            val
-                        };
-                        for ch in frame {
-                            *ch = v;
-                        }
-                    }
-                    if stop_c.load(Ordering::Relaxed) || (phase as usize) >= total {
-                        let (l, cv) = &*done_c;
-                        if let Ok(mut g) = l.lock() {
-                            *g = true;
-                            cv.notify_all();
-                        }
-                    }
-                },
-                |_| {},
-                None,
-            )
-        }
-        SampleFormat::I16 => {
-            let s_fn = sample_at.clone();
-            dev.build_output_stream(
-                &config,
-                move |data: &mut [i16], _| {
-                    for frame in data.chunks_mut(channels) {
-                        let v = if stop_c.load(Ordering::Relaxed) || (phase as usize) >= total {
-                            0
-                        } else {
-                            let val = (s_fn(phase) * 32767.0) as i16;
-                            phase += step;
-                            val
-                        };
-                        for ch in frame {
-                            *ch = v;
-                        }
-                    }
-                    if stop_c.load(Ordering::Relaxed) || (phase as usize) >= total {
-                        let (l, cv) = &*done_c;
-                        if let Ok(mut g) = l.lock() {
-                            *g = true;
-                            cv.notify_all();
-                        }
-                    }
-                },
-                |_| {},
-                None,
-            )
-        }
-        SampleFormat::U16 => dev.build_output_stream(
-            &config,
-            move |data: &mut [u16], _| {
-                for frame in data.chunks_mut(channels) {
-                    let v = if stop_c.load(Ordering::Relaxed) || (phase as usize) >= total {
-                        32768
-                    } else {
-                        let val = ((sample_at(phase) * 0.5 + 0.5) * 65535.0) as u16;
-                        phase += step;
-                        val
-                    };
-                    for ch in frame {
-                        *ch = v;
-                    }
-                }
-                if stop_c.load(Ordering::Relaxed) || (phase as usize) >= total {
-                    let (l, cv) = &*done_c;
-                    if let Ok(mut g) = l.lock() {
-                        *g = true;
-                        cv.notify_all();
-                    }
-                }
-            },
-            |_| {},
-            None,
-        ),
-        _ => return Err("Formato no soportado".to_string()),
-    }
-    .map_err(|e| format!("Error de reproducción: {e}"))?;
-
-    stream.play().map_err(|e| format!("Error al reproducir: {e}"))?;
-    let (l, cv) = &*done;
-    let g = l.lock().unwrap();
-    let max_dur = Duration::from_secs_f64((total as f64 / in_rate.max(1) as f64) + 1.0);
-    let _unused = cv.wait_timeout_while(g, max_dur, |f| !*f && !stop_flag.load(Ordering::Relaxed));
-    drop(stream);
-    Ok(())
+        let i = at as usize;
+        let a = f32::from(*samples.get(i)?);
+        let b = samples.get(i + 1).map_or(a, |&s| f32::from(s));
+        let sample = a + (b - a) * (at - i as f64) as f32;
+        at += step;
+        Some(sample / 32768.0)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -648,143 +450,26 @@ impl CpalPlayback {
         signal: &Arc<StreamSignal>,
         is_monitor: bool,
     ) -> Result<cpal::Stream, String> {
-        let buf = buf.clone();
-        let engine = engine.clone();
-        let on_error = || {
-            let signal = signal.clone();
-            move |e: cpal::StreamError| signal.fail(e.to_string())
-        };
-
-        let default_cfg = match cpal_dev.default_output_config() {
-            Ok(c) => c,
-            Err(e) => return Err(format!("Configuración de audio inválida: {e}")),
-        };
-
-        let out_rate = default_cfg.sample_rate().0;
-        let out_ch = default_cfg.channels() as usize;
-        let fmt = default_cfg.sample_format();
-        let stream_cfg: StreamConfig = default_cfg.into();
-
-        // Resampler state compartido exclusivamente con el callback
-        let step = in_rate as f64 / out_rate as f64;
-        let mut phase = 0.0f64;
-        let mut scratch_in: Vec<i16> = Vec::with_capacity(2048);
-        let mut cached_in: Vec<i16> = Vec::with_capacity(4096);
-        let mut last_sample: i16 = 0;
-
-        let mut next_mono = move |out_frames: usize, out_vec: &mut Vec<f32>| {
-            out_vec.clear();
-            let mut max_peak = 0.0f32;
+        let cfg = output::default_config(cpal_dev)?;
+        let mut resampler = Resampler::new(in_rate, cfg.sample_rate().0);
+        let (buf, engine, signal) = (buf.clone(), engine.clone(), signal.clone());
+        let fill = move |out: &mut [f32]| {
+            resampler.fill(out, |n, pending| match buf.lock() {
+                Ok(mut jitter) => jitter.pull_into(n, pending),
+                Err(_) => pending.resize(pending.len() + n, 0),
+            });
             let muted = engine.muted.load(Ordering::Relaxed);
-            let gain = f32::from_bits(engine.gain_bits.load(Ordering::Relaxed));
-
-            if (step - 1.0).abs() < 1e-6 {
-                scratch_in.clear();
-                if let Ok(mut jb) = buf.lock() {
-                    jb.pull_into(out_frames, &mut scratch_in);
-                } else {
-                    scratch_in.resize(out_frames, 0);
-                }
-                for &s in &scratch_in {
-                    let v = if muted {
-                        0.0
-                    } else {
-                        ((s as f32) * gain).clamp(-32768.0, 32767.0)
-                    };
-                    max_peak = max_peak.max(v.abs() / 32768.0);
-                    out_vec.push(v / 32768.0);
-                }
-            } else {
-                let needed_end = phase + out_frames as f64 * step;
-                let needed_in = (needed_end.ceil() as usize + 2).saturating_sub(cached_in.len());
-                if needed_in > 0 {
-                    if let Ok(mut jb) = buf.lock() {
-                        jb.pull_into(needed_in, &mut cached_in);
-                    } else {
-                        cached_in.resize(cached_in.len() + needed_in, 0);
-                    }
-                }
-                for _ in 0..out_frames {
-                    let idx = phase as usize;
-                    let frac = (phase - idx as f64) as f32;
-                    let s0 = *cached_in.get(idx).unwrap_or(&last_sample) as f32;
-                    let s1 = *cached_in.get(idx + 1).unwrap_or(&last_sample) as f32;
-                    let raw = s0 + (s1 - s0) * frac;
-                    let v = if muted {
-                        0.0
-                    } else {
-                        (raw * gain).clamp(-32768.0, 32767.0)
-                    };
-                    max_peak = max_peak.max(v.abs() / 32768.0);
-                    out_vec.push(v / 32768.0);
-                    phase += step;
-                }
-                let consumed = (phase as usize).min(cached_in.len());
-                if consumed > 0 {
-                    last_sample = cached_in[consumed - 1];
-                    cached_in.drain(..consumed);
-                    phase -= consumed as f64;
-                }
+            let gain = if muted { 0.0 } else { f32::from_bits(engine.gain_bits.load(Ordering::Relaxed)) / 32768.0 };
+            let mut peak = 0.0f32;
+            for sample in out {
+                *sample = (*sample * gain).clamp(-1.0, 1.0);
+                peak = peak.max(sample.abs());
             }
             if !is_monitor {
-                engine.note_peak(max_peak);
+                engine.note_peak(peak);
             }
         };
-
-        let mut mono_buf = Vec::with_capacity(2048);
-        let stream_res = match fmt {
-            SampleFormat::F32 => cpal_dev.build_output_stream(
-                &stream_cfg,
-                move |data: &mut [f32], _| {
-                    let frames = data.len() / out_ch.max(1);
-                    next_mono(frames, &mut mono_buf);
-                    for (frame, &s) in data.chunks_mut(out_ch).zip(mono_buf.iter()) {
-                        for ch in frame {
-                            *ch = s;
-                        }
-                    }
-                },
-                on_error(),
-                None,
-            ),
-            SampleFormat::I16 => cpal_dev.build_output_stream(
-                &stream_cfg,
-                move |data: &mut [i16], _| {
-                    let frames = data.len() / out_ch.max(1);
-                    next_mono(frames, &mut mono_buf);
-                    for (frame, &s) in data.chunks_mut(out_ch).zip(mono_buf.iter()) {
-                        let sample = (s * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                        for ch in frame {
-                            *ch = sample;
-                        }
-                    }
-                },
-                on_error(),
-                None,
-            ),
-            SampleFormat::U16 => cpal_dev.build_output_stream(
-                &stream_cfg,
-                move |data: &mut [u16], _| {
-                    let frames = data.len() / out_ch.max(1);
-                    next_mono(frames, &mut mono_buf);
-                    for (frame, &s) in data.chunks_mut(out_ch).zip(mono_buf.iter()) {
-                        let sample = ((s * 0.5 + 0.5).clamp(0.0, 1.0) * 65535.0) as u16;
-                        for ch in frame {
-                            *ch = sample;
-                        }
-                    }
-                },
-                on_error(),
-                None,
-            ),
-            _ => return Err("Formato de muestra no soportado".to_string()),
-        };
-
-        let stream = stream_res.map_err(|e| format!("Error al abrir stream de audio: {e}"))?;
-        stream
-            .play()
-            .map_err(|e| format!("Error al iniciar reproducción: {e}"))?;
-        Ok(stream)
+        output::open_mono(cpal_dev, cfg, fill, move |e| signal.fail(e.to_string()))
     }
 }
 
@@ -1319,108 +1004,61 @@ impl MicEngine {
             .spawn(move || Self::session_loop(inner_c, conn, addr, device));
     }
 
-    fn session_loop(
-        inner: Arc<MicEngineInner>,
-        conn: Arc<SecureSocket>,
-        addr: SocketAddr,
-        device: OutputDevice,
-    ) {
+    fn session_loop(inner: Arc<MicEngineInner>, conn: Arc<SecureSocket>, addr: SocketAddr, device: OutputDevice) {
         let peer = addr.ip().to_string();
         let mut connected = false;
-        let mut session_pb: Option<Arc<dyn PlaybackBackend>> = None;
-
-        let result = (|| -> Result<(), String> {
-            let _ = conn.set_nodelay(true);
-            let _ = conn.set_read_timeout(Some(DEAD_PEER_TIMEOUT));
-
-            let mut head = [0u8; 10];
-            conn.read_exact(&mut head).map_err(|e| e.to_string())?;
-            let magic = &head[0..4];
-            let rate = u32::from_be_bytes(head[4..8].try_into().unwrap());
-            let channels = head[8];
-            let bits = head[9];
-
-            let codec = if magic == MAGIC_V2 {
-                let mut c = [0u8; 1];
-                conn.read_exact(&mut c).map_err(|e| e.to_string())?;
-                c[0]
-            } else if magic == MAGIC_V1 {
-                CODEC_PCM
-            } else {
-                inner.log("warn", format!("{peer}: cabecera no válida, descartado"));
-                return Ok(());
-            };
-
-            if !VALID_RATES.contains(&rate)
-                || channels != 1
-                || bits != 16
-                || !matches!(codec, CODEC_PCM | CODEC_OPUS | CODEC_OPUS_UDP)
-            {
-                inner.log(
-                    "warn",
-                    format!("{peer}: formato de audio no soportado, descartado"),
-                );
-                return Ok(());
-            }
-
-            if codec == CODEC_OPUS_UDP {
+        let result = Self::read_format(&inner, &conn, &peer).and_then(|format| match format {
+            None => Ok(()),
+            Some((_, CODEC_OPUS_UDP)) => {
                 connected = true;
                 Self::hold_udp(&inner, &conn, addr);
-                return Ok(());
+                Ok(())
             }
-
-            let pb = (inner.playback_factory)(inner.clone(), &device, rate)?;
-            *inner.playback.lock().unwrap() = Some(pb.clone());
-            session_pb = Some(pb.clone());
-            connected = true;
-
-            let mode = if codec == CODEC_OPUS {
-                "Opus · TCP"
-            } else {
-                "PCM · TCP"
-            };
-            *inner.mode_name.lock().unwrap() = mode.to_string();
-            inner.set_state("connected", &peer);
-            inner.log("ok", format!("{peer} conectado ({rate} Hz, {mode})"));
-
-            if codec == CODEC_OPUS {
-                Self::stream_opus(&inner, &conn, &pb)
-            } else {
-                Self::stream_pcm(&inner, &conn, &pb)
+            Some((rate, codec)) => {
+                let live = LivePlayback::open(&inner, &device, rate)?;
+                connected = true;
+                let mode = if codec == CODEC_OPUS { "Opus · TCP" } else { "PCM · TCP" };
+                *inner.mode_name.lock().unwrap() = mode.to_string();
+                inner.set_state("connected", &peer);
+                inner.log("ok", format!("{peer} conectado ({rate} Hz, {mode})"));
+                if codec == CODEC_OPUS {
+                    Self::stream_opus(&inner, &conn, &live.playback)
+                } else {
+                    Self::stream_pcm(&inner, &conn, &live.playback)
+                }
             }
-        })();
-
-        if let Err(err) = result {
-            if !inner.stop.load(Ordering::SeqCst) {
-                inner.log("warn", format!("{peer} desconectado ({err})"));
-            }
+        });
+        let stopping = inner.stop.load(Ordering::SeqCst);
+        if let (Err(err), false) = (result, stopping) {
+            inner.log("warn", format!("{peer} desconectado ({err})"));
         }
-
         conn.shutdown();
-        if let Some(pb) = session_pb {
-            pb.close();
-            let mut pb_guard = inner.playback.lock().unwrap();
-            if pb_guard
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, &pb))
-            {
-                *pb_guard = None;
-            }
-        }
-
-        let is_current = {
-            let mut cur = inner.current_session.lock().unwrap();
-            if cur.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn)) {
-                *cur = None;
-                true
-            } else {
-                false
-            }
-        };
-
-        if connected && is_current && !inner.stop.load(Ordering::SeqCst) {
+        let was_current = inner.current_session.lock().unwrap().take_if(|c| Arc::ptr_eq(c, &conn)).is_some();
+        if connected && was_current && !stopping {
             inner.set_state("listening", "");
         }
+    }
+
+    /// Frecuencia y códec de la cabecera. `None` si no es audio que se pueda reproducir.
+    fn read_format(inner: &MicEngineInner, conn: &SecureSocket, peer: &str) -> Result<Option<(u32, u8)>, String> {
+        let _ = conn.set_nodelay(true);
+        let _ = conn.set_read_timeout(Some(DEAD_PEER_TIMEOUT));
+        let mut head = [0u8; 10];
+        conn.read_exact(&mut head).map_err(|e| e.to_string())?;
+        let mut codec = [CODEC_PCM];
+        if head.starts_with(MAGIC_V2) {
+            conn.read_exact(&mut codec).map_err(|e| e.to_string())?;
+        } else if !head.starts_with(MAGIC_V1) {
+            inner.log("warn", format!("{peer}: cabecera no válida, descartado"));
+            return Ok(None);
+        }
+        let rate = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+        let known = matches!(codec[0], CODEC_PCM | CODEC_OPUS | CODEC_OPUS_UDP);
+        if known && VALID_RATES.contains(&rate) && head[8..] == [1, 16] {
+            return Ok(Some((rate, codec[0])));
+        }
+        inner.log("warn", format!("{peer}: formato de audio no soportado, descartado"));
+        Ok(None)
     }
 
     fn hold_udp(inner: &Arc<MicEngineInner>, conn: &Arc<SecureSocket>, addr: SocketAddr) {
@@ -1530,45 +1168,15 @@ impl MicEngine {
     }
 
     fn udp_loop(inner: Arc<MicEngineInner>, sock: UdpSocket, device: OutputDevice) {
-        let mut playback: Option<Arc<dyn PlaybackBackend>> = None;
-        let mut decoder: Option<OpusDecoder> = None;
-        let mut owner: Option<Arc<UdpBinding>> = None;
-        let mut last_seq: Option<u16> = None;
+        let mut session: Option<UdpSession> = None;
         let mut buf = [0u8; 4096];
-
-        let close_stream = |pb: &mut Option<Arc<dyn PlaybackBackend>>,
-                            dec: &mut Option<OpusDecoder>,
-                            own: &mut Option<Arc<UdpBinding>>,
-                            lseq: &mut Option<u16>| {
-            if let Some(p) = pb.take() {
-                p.close();
-                let mut cur = inner.playback.lock().unwrap();
-                if cur.as_ref().is_some_and(|c| Arc::ptr_eq(c, &p)) {
-                    *cur = None;
-                }
-            }
-            *dec = None;
-            *own = None;
-            *lseq = None;
-        };
-
         while !inner.stop.load(Ordering::SeqCst) {
             let (n, addr) = match sock.recv_from(&mut buf) {
-                Ok(r) => r,
-                Err(e)
-                    if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
-                {
+                Ok(received) => received,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     let bind = inner.udp_bind.lock().unwrap().clone();
-                    let should_close = match (&playback, &owner, &bind) {
-                        (Some(_), Some(own), Some(b)) => {
-                            !Arc::ptr_eq(own, b)
-                                || own.last_rx.lock().unwrap().elapsed() > UDP_IDLE_TIMEOUT
-                        }
-                        (Some(_), _, None) => true,
-                        _ => false,
-                    };
-                    if should_close {
-                        close_stream(&mut playback, &mut decoder, &mut owner, &mut last_seq);
+                    if session.as_ref().is_some_and(|s| !s.is_alive(bind.as_ref())) {
+                        session = None;
                     }
                     continue;
                 }
@@ -1579,75 +1187,101 @@ impl MicEngine {
                     continue;
                 }
             };
-
-            let Some(bind) = inner.udp_bind.lock().unwrap().clone() else {
+            let Some(bind) = inner.udp_bind.lock().unwrap().clone().filter(|b| b.ip == addr.ip()) else {
                 continue;
             };
-            if addr.ip() != bind.ip {
-                continue;
-            }
-            let Some((counter, plain)) = auth::udp_open(&buf[..n], &bind.key) else {
+            let Some(plain) = bind.open(&buf[..n]) else {
                 continue;
             };
-            if !bind.window.lock().unwrap().accept(counter) {
-                continue;
-            }
-            if plain.len() < 5 || &plain[..2] != UDP_MAGIC {
-                continue;
-            }
-
             // Llegan datos aunque la salida no abra: si no, a los 10 s se cortaba el control y el celular reconectaba sin fin
             *bind.last_rx.lock().unwrap() = Instant::now();
-            let same_owner = owner.as_ref().is_some_and(|o| Arc::ptr_eq(o, &bind));
-            if !same_owner {
-                close_stream(&mut playback, &mut decoder, &mut owner, &mut last_seq);
-                match (
-                    (inner.playback_factory)(inner.clone(), &device, OPUS_RATE),
-                    OpusDecoder::new(),
-                ) {
-                    (Ok(pb), Ok(dec)) => {
-                        *inner.playback.lock().unwrap() = Some(pb.clone());
-                        playback = Some(pb);
-                        decoder = Some(dec);
-                        owner = Some(bind.clone());
-                    }
-                    (Err(e), _) | (_, Err(e)) => {
+            if !session.as_ref().is_some_and(|s| Arc::ptr_eq(&s.bind, &bind)) {
+                // La anterior suelta la salida antes de abrir la nueva
+                session = None;
+                match UdpSession::open(&inner, &device, bind) {
+                    Ok(opened) => session = Some(opened),
+                    Err(e) => {
                         inner.log("error", format!("Error de audio: {e}"));
                         thread::sleep(Duration::from_secs(1));
-                        continue;
                     }
                 }
             }
-
-            inner.bytes_rx.fetch_add(plain.len() as u64, Ordering::Relaxed);
-            let seq = u16::from_be_bytes([plain[2], plain[3]]);
-            let dec = decoder.as_mut().unwrap();
-            let mut pcm_samples = Vec::new();
-            if let Some(prev) = last_seq {
-                let gap = seq.wrapping_sub(prev).wrapping_sub(1);
-                if gap >= 0x8000 {
-                    continue;
-                }
-                if gap > 0 {
-                    inner.lost.fetch_add(gap as u64, Ordering::Relaxed);
-                    pcm_samples.extend(dec.conceal(gap as usize));
-                }
-            }
-            last_seq = Some(seq);
-            let Ok(decoded) = dec.decode(&plain[4..]) else {
-                continue;
-            };
-            pcm_samples.extend(decoded);
-            if let Some(pb) = playback.as_ref() {
-                let mut pcm_bytes = Vec::with_capacity(pcm_samples.len() * 2);
-                for s in pcm_samples {
-                    pcm_bytes.extend_from_slice(&s.to_le_bytes());
-                }
-                pb.push_pcm_bytes(&pcm_bytes);
+            if let Some(session) = &mut session {
+                inner.bytes_rx.fetch_add(plain.len() as u64, Ordering::Relaxed);
+                session.play(&plain);
             }
         }
+    }
+}
 
-        close_stream(&mut playback, &mut decoder, &mut owner, &mut last_seq);
+impl UdpBinding {
+    /// El contenido de un datagrama del teléfono, si es auténtico, nuevo y de audio.
+    fn open(&self, datagram: &[u8]) -> Option<Vec<u8>> {
+        let (counter, plain) = auth::udp_open(datagram, &self.key)?;
+        let fresh = self.window.lock().unwrap().accept(counter);
+        (fresh && plain.len() >= 5 && plain.starts_with(UDP_MAGIC)).then_some(plain)
+    }
+}
+
+/// La salida que está sonando. Al soltarla se cierra.
+struct LivePlayback {
+    inner: Arc<MicEngineInner>,
+    playback: Arc<dyn PlaybackBackend>,
+}
+
+impl LivePlayback {
+    fn open(inner: &Arc<MicEngineInner>, device: &OutputDevice, rate: u32) -> Result<Self, String> {
+        let playback = (inner.playback_factory)(inner.clone(), device, rate)?;
+        *inner.playback.lock().unwrap() = Some(playback.clone());
+        Ok(Self { inner: inner.clone(), playback })
+    }
+}
+
+impl Drop for LivePlayback {
+    fn drop(&mut self) {
+        self.playback.close();
+        self.inner.playback.lock().unwrap().take_if(|p| Arc::ptr_eq(p, &self.playback));
+    }
+}
+
+/// El audio por UDP de una conexión, con su salida abierta.
+struct UdpSession {
+    bind: Arc<UdpBinding>,
+    live: LivePlayback,
+    decoder: OpusDecoder,
+    last_seq: Option<u16>,
+}
+
+impl UdpSession {
+    fn open(inner: &Arc<MicEngineInner>, device: &OutputDevice, bind: Arc<UdpBinding>) -> Result<Self, String> {
+        let decoder = OpusDecoder::new()?;
+        let live = LivePlayback::open(inner, device, OPUS_RATE)?;
+        Ok(Self { bind, live, decoder, last_seq: None })
+    }
+
+    fn is_alive(&self, current: Option<&Arc<UdpBinding>>) -> bool {
+        current.is_some_and(|b| Arc::ptr_eq(b, &self.bind))
+            && self.bind.last_rx.lock().unwrap().elapsed() <= UDP_IDLE_TIMEOUT
+    }
+
+    /// Descarta los que llegan tarde y disimula los que faltan.
+    fn play(&mut self, plain: &[u8]) {
+        let seq = u16::from_be_bytes([plain[2], plain[3]]);
+        let gap = self.last_seq.map_or(0, |last| seq.wrapping_sub(last).wrapping_sub(1));
+        if gap >= 0x8000 {
+            return;
+        }
+        self.last_seq = Some(seq);
+        let mut samples = Vec::new();
+        if gap > 0 {
+            self.live.inner.lost.fetch_add(u64::from(gap), Ordering::Relaxed);
+            samples.extend(self.decoder.conceal(usize::from(gap)));
+        }
+        if let Ok(decoded) = self.decoder.decode(&plain[4..]) {
+            samples.extend(decoded);
+        }
+        let bytes: Vec<u8> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
+        self.live.playback.push_pcm_bytes(&bytes);
     }
 }
 

@@ -142,6 +142,25 @@ fn sample_noise(top: &[u8], mid: &[u8], bottom: &[u8], samples: &mut [u32]) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn el_ruido_se_mide_contra_los_ocho_vecinos() {
+        let row = |seed: u32| -> Vec<u8> {
+            (0..64u32).scan(seed, |s, _| { *s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345); Some((*s >> 16) as u8) }).collect()
+        };
+        let (mut got, mut expected) = (vec![0u32; 256], vec![0u32; 256]);
+        for seed in 0..40 {
+            let rows = [row(seed * 3), row(seed * 3 + 1), row(seed * 3 + 2)];
+            sample_noise(&rows[0], &rows[1], &rows[2], &mut got);
+            for x in (1..63).step_by(4).filter(|&x| (20..=232).contains(&rows[1][x])) {
+                let weights = [[1, 2, 1], [2, 0, 2], [1, 2, 1]];
+                let around: i32 = (0..9).map(|i| weights[i / 3][i % 3] * i32::from(rows[i / 3][x + i % 3 - 1])).sum();
+                let away = f64::from(12 * i32::from(rows[1][x]) - around) / 4.0;
+                expected[away.floor().abs().min(255.0) as usize] += 1;
+            }
+        }
+        assert_eq!(got, expected);
+    }
+
     fn run(img: &[u8], w: usize, amount: i32, times: usize) -> Vec<u8> {
         let (h, mut s, mut out) = (img.len() / w, Sharpener::default(), Vec::new());
         // Varias pasadas: el ruido se mide en un cuadro y se usa en el siguiente

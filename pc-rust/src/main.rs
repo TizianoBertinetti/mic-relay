@@ -18,6 +18,7 @@ mod hotkeys;
 mod mf_decoder;
 mod mic;
 mod net_common;
+mod output;
 mod overlay;
 mod phone_app;
 mod background;

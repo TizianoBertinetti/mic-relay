@@ -1030,122 +1030,100 @@ impl VideoEngine {
     fn session_loop(inner: Arc<Inner>, conn: Arc<SecureSocket>, addr: SocketAddr) {
         let peer = addr.ip().to_string();
         let mut connected = false;
-        let slot = Arc::new(LatestSlot::new());
-        let session_done = Arc::new(AtomicBool::new(false));
-        let mut worker_handle: Option<JoinHandle<()>> = None;
-
-        let res = (|| -> Result<(), SessionEnd> {
-            let _ = conn.set_nodelay(true);
-            let _ = conn.set_read_timeout(Some(DEAD_PEER_TIMEOUT));
-
-            let mut magic = [0u8; 4];
-            conn.read_exact(&mut magic).map_err(|e| e.to_string())?;
-            let codec = if &magic == MAGIC_V1 {
-                CODEC_JPEG
-            } else if &magic == MAGIC_V2 {
-                let mut c = [0u8; 1];
-                conn.read_exact(&mut c).map_err(|e| e.to_string())?;
-                c[0]
-            } else {
-                inner.log("warn", format!("{peer}: cabecera de cámara no válida, descartado"));
-                return Ok(());
-            };
-
-            let cname = match codec {
-                CODEC_JPEG => "JPEG",
-                CODEC_H264 => "H.264",
-                CODEC_HEVC => "H.265",
-                _ => {
-                    inner.log("warn", format!("{peer}: códec de video desconocido ({codec})"));
-                    return Ok(());
-                }
-            };
-
-            // Antes de anunciarla: si falta el decodificador no hay sesión que mostrar
-            let decoder = match codec {
-                CODEC_H264 => Some(open_decoder(MfCodec::H264)?),
-                CODEC_HEVC => Some(open_decoder(MfCodec::Hevc)?),
-                _ => None,
-            };
-
+        let result = Self::open_session(&inner, &conn, &peer).and_then(|opened| {
+            let Some((codec, decoder)) = opened else { return Ok(()) };
             connected = true;
-            *inner.codec_name.lock().unwrap() = cname.to_string();
-            inner.set_state("connected", &peer);
-            inner.log("ok", format!("{peer} conectado (cámara, {cname})"));
-
-            let inner_w = inner.clone();
-            let slot_w = slot.clone();
-            let done_w = session_done.clone();
-            worker_handle = thread::Builder::new()
-                .name("cam-worker".to_string())
-                .spawn(move || {
-                    while !done_w.load(Ordering::Relaxed) && !inner_w.stop.load(Ordering::Relaxed) {
-                        let Some(item) = slot_w.take(Duration::from_millis(200)) else {
-                            continue;
-                        };
-                        inner_w.count_frame();
-                        if !inner_w.should_render() {
-                            if let RawSlotItem::Yuv(yf) = item {
-                                slot_w.recycle_yuv(yf);
-                            }
-                            continue;
-                        }
-                        match item {
-                            RawSlotItem::Jpeg { bytes, rotation } => {
-                                if let Ok(img) =
-                                    image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg)
-                                {
-                                    let rgb = img.to_rgb8();
-                                    let (w, h) = rgb.dimensions();
-                                    inner_w.render_rgb(
-                                        rgb.as_raw(),
-                                        w as usize,
-                                        h as usize,
-                                        rotation,
-                                    );
-                                }
-                            }
-                            RawSlotItem::Yuv(yf) => {
-                                inner_w.render_yuv(&yf);
-                                slot_w.recycle_yuv(yf);
-                            }
-                        }
-                    }
-                })
-                .ok();
-
-            Self::read_loop(&inner, &conn, codec, decoder, &slot)
-        })();
-
-        session_done.store(true, Ordering::SeqCst);
-        if let Some(wh) = worker_handle {
-            let _ = wh.join();
-        }
-        match res {
-            _ if inner.stop.load(Ordering::SeqCst) => {}
-            Ok(()) => {}
-            Err(SessionEnd::Lost(err)) => {
+            let slot = LatestSlot::new();
+            let done = AtomicBool::new(false);
+            thread::scope(|scope| {
+                scope.spawn(|| Self::render_loop(&inner, &slot, &done));
+                let end = Self::read_loop(&inner, &conn, codec, decoder, &slot);
+                done.store(true, Ordering::SeqCst);
+                end
+            })
+        });
+        let stopping = inner.stop.load(Ordering::SeqCst);
+        match result {
+            Err(SessionEnd::Lost(err)) if !stopping => {
                 inner.log("warn", format!("{peer} desconectado de la cámara ({err})"));
             }
-            Err(SessionEnd::Codec(why)) => {
+            Err(SessionEnd::Codec(why)) if !stopping => {
                 inner.log("warn", format!("Cámara: {why}"));
                 (inner.emit)(EngineEvent::CamCodecRejected { reason: why });
                 reject_codec(&conn);
             }
+            _ => {}
         }
         conn.shutdown();
-        let is_cur = {
-            let mut cur = inner.current_session.lock().unwrap();
-            if cur.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn)) {
-                *cur = None;
-                true
-            } else {
-                false
-            }
-        };
-        if connected && is_cur && !inner.stop.load(Ordering::SeqCst) {
+        let was_current = inner.current_session.lock().unwrap().take_if(|c| Arc::ptr_eq(c, &conn)).is_some();
+        if connected && was_current && !inner.stop.load(Ordering::SeqCst) {
             inner.clear_frame();
             inner.set_state("listening", "");
+        }
+    }
+
+    /// Lee la cabecera y prepara el decodificador. `None` si lo que llega no es una cámara nuestra.
+    fn open_session(inner: &Inner, conn: &SecureSocket, peer: &str) -> Result<Option<(u8, Option<MfVideoDecoder>)>, SessionEnd> {
+        let _ = conn.set_nodelay(true);
+        let _ = conn.set_read_timeout(Some(DEAD_PEER_TIMEOUT));
+        let mut magic = [0u8; 4];
+        conn.read_exact(&mut magic).map_err(|e| e.to_string())?;
+        let mut codec = [CODEC_JPEG];
+        if &magic == MAGIC_V2 {
+            conn.read_exact(&mut codec).map_err(|e| e.to_string())?;
+        } else if &magic != MAGIC_V1 {
+            inner.log("warn", format!("{peer}: cabecera de cámara no válida, descartado"));
+            return Ok(None);
+        }
+        // Antes de anunciarla: si falta el decodificador no hay sesión que mostrar
+        let (name, decoder) = match codec[0] {
+            CODEC_JPEG => ("JPEG", None),
+            CODEC_H264 => ("H.264", Some(open_decoder(MfCodec::H264)?)),
+            CODEC_HEVC => ("H.265", Some(open_decoder(MfCodec::Hevc)?)),
+            other => {
+                inner.log("warn", format!("{peer}: códec de video desconocido ({other})"));
+                return Ok(None);
+            }
+        };
+        *inner.codec_name.lock().unwrap() = name.to_string();
+        inner.set_state("connected", peer);
+        inner.log("ok", format!("{peer} conectado (cámara, {name})"));
+        Ok(Some((codec[0], decoder)))
+    }
+
+    /// Procesa el último cuadro que haya llegado; los que no alcanza a mostrar se saltean.
+    fn render_loop(inner: &Inner, slot: &LatestSlot, done: &AtomicBool) {
+        while !done.load(Ordering::Relaxed) && !inner.stop.load(Ordering::Relaxed) {
+            let Some(item) = slot.take(Duration::from_millis(200)) else {
+                continue;
+            };
+            inner.count_frame();
+            if !inner.should_render() {
+                if let RawSlotItem::Yuv(yf) = item {
+                    slot.recycle_yuv(yf);
+                }
+                continue;
+            }
+            match item {
+                RawSlotItem::Jpeg { bytes, rotation } => {
+                    if let Ok(img) =
+                        image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg)
+                    {
+                        let rgb = img.to_rgb8();
+                        let (w, h) = rgb.dimensions();
+                        inner.render_rgb(
+                            rgb.as_raw(),
+                            w as usize,
+                            h as usize,
+                            rotation,
+                        );
+                    }
+                }
+                RawSlotItem::Yuv(yf) => {
+                    inner.render_yuv(&yf);
+                    slot.recycle_yuv(yf);
+                }
+            }
         }
     }
 
@@ -1154,7 +1132,7 @@ impl VideoEngine {
         conn: &Arc<SecureSocket>,
         codec: u8,
         mut nal_dec: Option<MfVideoDecoder>,
-        slot: &Arc<LatestSlot>,
+        slot: &LatestSlot,
     ) -> Result<(), SessionEnd> {
         // Solo los decodificadores de Windows: no se distribuye ningún códec de video propio
         let base = if codec == CODEC_HEVC { "H.265" } else { "H.264" };

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::color::{from_old_scale, Look};
 use crate::voice_fx::{custom_default, Voice};
@@ -372,39 +372,43 @@ fn get_str(obj: &serde_json::Map<String, Value>, key: &str, default: String) -> 
         .unwrap_or(default)
 }
 
+/// `None` si no existe o no se puede leer. Un antivirus o una copia de seguridad lo pueden tener tomado un momento.
+fn read_patiently(path: &Path) -> Option<String> {
+    for attempt in 0.. {
+        match fs::read_to_string(path) {
+            Ok(text) => return Some(text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(e) if e.kind() != io::ErrorKind::InvalidData && attempt < 10 => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(_) => break,
+        }
+    }
+    set_aside(path);
+    None
+}
+
+/// Guarda aparte el archivo ilegible, para no pisarlo.
+fn set_aside(path: &Path) {
+    let _ = fs::rename(path, path.with_extension("json.corrupto"));
+}
+
 impl Settings {
     pub fn load() -> Self {
         Self::load_from(&config_file())
     }
 
     pub fn load_from(path: &Path) -> Self {
-        // Un antivirus o una copia de seguridad lo pueden tener tomado un momento
-        let mut read = fs::read_to_string(path);
-        for _ in 0..10 {
-            match &read {
-                Err(e) if !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    read = fs::read_to_string(path);
-                }
-                _ => break,
-            }
-        }
-        let text = match read {
-            Ok(t) => t,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Self::default(),
-            Err(_) => {
-                let _ = fs::rename(path, path.with_extension("json.corrupto"));
-                return Self::default();
-            }
-        };
+        let Some(text) = read_patiently(path) else { return Self::default() };
         let Ok(val) = serde_json::from_str::<Value>(&text) else {
-            let _ = fs::rename(path, path.with_extension("json.corrupto"));
+            set_aside(path);
             return Self::default();
         };
-        let Some(obj) = val.as_object() else {
-            return Self::default();
-        };
+        val.as_object().map(Self::from_json).unwrap_or_default()
+    }
 
+    /// Lo que falta o no se entiende queda como viene de fábrica.
+    fn from_json(obj: &Map<String, Value>) -> Self {
         let def = Self::default();
         let mut s = Self {
             port: get_port(obj, "port", def.port),
@@ -490,20 +494,24 @@ impl Settings {
                 })
                 .unwrap_or(def.voice_custom),
         };
-        s.pair_key = unprotect_secret(&s.pair_key);
+        s.migrate();
+        s
+    }
+
+    fn migrate(&mut self) {
+        self.pair_key = unprotect_secret(&self.pair_key);
         // Antes "bloquear" era por IP y el teléfono conservaba la clave: revocar ahora es cambiarla
-        if s.paired_devices.iter().any(|d| !d.allowed) {
-            s.pair_key = String::new();
-            s.paired_devices.clear();
-            s.has_paired = false;
-            s.revoked_on_load = true;
+        if self.paired_devices.iter().any(|d| !d.allowed) {
+            self.pair_key = String::new();
+            self.paired_devices.clear();
+            self.has_paired = false;
+            self.revoked_on_load = true;
         }
         // Configuraciones anteriores a la marca
-        s.has_paired |= !s.paired_devices.is_empty();
-        if s.theme != "light" && s.theme != "dark" {
-            s.theme = "light".to_string();
+        self.has_paired |= !self.paired_devices.is_empty();
+        if self.theme != "light" && self.theme != "dark" {
+            self.theme = "light".to_string();
         }
-        s
     }
 
     /// Borra nombre, IP y última conexión de los teléfonos y guarda. La clave no cambia: siguen

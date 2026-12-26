@@ -9,7 +9,7 @@ use creamui::core::{BoxedWidget, Point, Rect, StateStyle, Styled, TextAlign};
 use creamui::image::{Image, ImageData, ImageFit};
 use creamui::theme::Color;
 use creamui::widgets::layout::{Align, Flex, Justify, Wrap};
-use creamui::widgets::raw::{RawButton, RawCanvas, RawText, RawView};
+use creamui::widgets::raw::{CanvasPaint, RawButton, RawCanvas, RawText, RawView};
 use creamui::widgets::{Button, ButtonSize, ButtonState, ButtonVariant, Checkbox};
 use qrcode::{Color as QrModule, QrCode};
 
@@ -598,6 +598,114 @@ fn eq_at(point: Point, width: f32, height: f32, band: Option<usize>) -> (usize, 
     (band, (db.clamp(-GAIN_LIMIT, GAIN_LIMIT) * 10.0).round() / 10.0)
 }
 
+/// Dónde va el gráfico dentro del recuadro: de Hz y dB a píxeles.
+struct EqArea {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+impl EqArea {
+    fn new(width: f32, height: f32) -> Self {
+        let [left, top, margin_right, margin_bottom] = EQ_MARGIN;
+        Self { left, top, right: (width - margin_right).max(left + 20.0), bottom: (height - margin_bottom).max(top + 20.0) }
+    }
+
+    fn x(&self, hz: f64) -> f32 {
+        let place = (hz / EQ_F_MIN).log10() / (EQ_F_MAX / EQ_F_MIN).log10();
+        self.left + place as f32 * (self.right - self.left)
+    }
+
+    fn y(&self, db: f64) -> f32 {
+        let half = (self.bottom - self.top) * 0.5;
+        self.top + half - (db.clamp(-EQ_DB_RANGE, EQ_DB_RANGE) / EQ_DB_RANGE) as f32 * half
+    }
+
+    fn at(&self, (hz, db): (f64, f64)) -> Point {
+        Point { x: self.x(hz), y: self.y(db) }
+    }
+}
+
+struct EqPlot {
+    /// Curva y puntos, en Hz y dB.
+    curve: Vec<(f64, f64)>,
+    bands: Vec<(f64, f64)>,
+    background: Color,
+    line: Color,
+    line_strong: Color,
+    ink: Color,
+    accent: Color,
+    node: Color,
+}
+
+impl EqPlot {
+    fn new(voice: &Voice, active: bool, t: &UpliftoTokens) -> Self {
+        const POINTS: i32 = 120;
+        let hz: Vec<f64> =
+            (0..POINTS).map(|i| EQ_F_MIN * (EQ_F_MAX / EQ_F_MIN).powf(f64::from(i) / f64::from(POINTS - 1))).collect();
+        let db = if active { voice_fx::response_db(voice, &hz) } else { vec![0.0; hz.len()] };
+        let gain = |g: f32| if active { f64::from(g) } else { 0.0 };
+        Self {
+            curve: hz.into_iter().zip(db).collect(),
+            bands: BAND_FREQS.iter().zip(&voice.gains).map(|(&f, &g)| (f64::from(f), gain(g))).collect(),
+            background: t.field,
+            line: t.line,
+            line_strong: t.line_strong,
+            ink: t.ink_3,
+            accent: if active { t.shu } else { t.ink_3 },
+            node: t.panel,
+        }
+    }
+
+    fn paint(&self, c: &mut CanvasPaint) {
+        let (w, h) = (c.width, c.height);
+        c.fill_rect(Rect { x: 0.0, y: 0.0, width: w, height: h }, self.background, 2.0);
+        let corners = [(0.5, 0.5), (w - 0.5, 0.5), (w - 0.5, h - 0.5), (0.5, h - 0.5), (0.5, 0.5)];
+        for side in corners.windows(2) {
+            let [from, to] = [side[0], side[1]].map(|(x, y)| Point { x, y });
+            c.stroke_line(from, to, self.line_strong, 1.0);
+        }
+        let area = EqArea::new(w, h);
+        self.paint_grid(c, &area);
+        for part in self.curve.windows(2) {
+            c.stroke_line(area.at(part[0]), area.at(part[1]), self.accent, 2.0);
+        }
+        for &band in &self.bands {
+            let Point { x, y } = area.at(band);
+            for (r, color) in [(8.0, self.accent), (5.0, self.node)] {
+                c.fill_rect(Rect { x: x - r, y: y - r, width: r * 2.0, height: r * 2.0 }, color, r);
+            }
+        }
+    }
+
+    fn paint_grid(&self, c: &mut CanvasPaint, area: &EqArea) {
+        for (hz, lbl) in [(100.0, "100"), (1000.0, "1k"), (10_000.0, "10k")] {
+            let x = area.x(hz);
+            c.stroke_line(Point { x, y: area.top }, Point { x, y: area.bottom }, self.line, 1.0);
+            c.fill_text(
+                Rect { x: x - 20.0, y: area.bottom + 3.0, width: 40.0, height: 14.0 },
+                lbl,
+                self.ink,
+                10.0,
+                TextAlign::Center,
+            );
+        }
+        for (db, lbl) in [(-12.0, "-12"), (0.0, "0"), (12.0, "+12")] {
+            let y = area.y(db);
+            let lc = if db == 0.0 { self.line_strong } else { self.line };
+            c.stroke_line(Point { x: area.left, y }, Point { x: area.right, y }, lc, 1.0);
+            c.fill_text(
+                Rect { x: 2.0, y: y - 7.0, width: 28.0, height: 14.0 },
+                lbl,
+                self.ink,
+                10.0,
+                TextAlign::End,
+            );
+        }
+    }
+}
+
 /// Ecualizador: la curva de respuesta (30 Hz..16 kHz, ±15 dB) y cinco puntos que se arrastran.
 pub fn eq_curve(
     voice: &Voice,
@@ -606,53 +714,7 @@ pub fn eq_curve(
     on_change: impl Fn(usize, f32) + 'static,
     t: &UpliftoTokens,
 ) -> BoxedWidget {
-    const F_MIN: f64 = EQ_F_MIN;
-    const F_MAX: f64 = EQ_F_MAX;
-    const DB_RANGE: f64 = EQ_DB_RANGE;
-    const N_PTS: usize = 120;
-
-    let log_min = F_MIN.log10();
-    let log_span = F_MAX.log10() - log_min;
-    let freqs: Vec<f64> = (0..N_PTS)
-        .map(|i| F_MIN * (F_MAX / F_MIN).powf(i as f64 / (N_PTS - 1) as f64))
-        .collect();
-    let resp = if active {
-        voice_fx::response_db(voice, &freqs)
-    } else {
-        vec![0.0; N_PTS]
-    };
-
-    let pts_norm: Vec<(f32, f32)> = freqs
-        .iter()
-        .zip(resp.iter())
-        .map(|(&f, &db)| {
-            let nx = ((f.log10() - log_min) / log_span) as f32;
-            let ny = (db.clamp(-DB_RANGE, DB_RANGE) / DB_RANGE) as f32;
-            (nx, ny)
-        })
-        .collect();
-    let band_pts: Vec<(f32, f32)> = BAND_FREQS
-        .iter()
-        .zip(voice.gains.iter())
-        .map(|(&f0, &g)| {
-            let nx = (((f0 as f64).log10() - log_min) / log_span) as f32;
-            let g_val = if active { g as f64 } else { 0.0 };
-            let ny = (g_val.clamp(-DB_RANGE, DB_RANGE) / DB_RANGE) as f32;
-            (nx, ny)
-        })
-        .collect();
-    let grid_x: Vec<(f32, &'static str)> = [(100.0_f64, "100"), (1000.0_f64, "1k"), (10_000.0_f64, "10k")]
-        .into_iter()
-        .map(|(f, lbl)| (((f.log10() - log_min) / log_span) as f32, lbl))
-        .collect();
-
-    let bg = t.field;
-    let line_c = t.line;
-    let line_strong = t.line_strong;
-    let ink_3 = t.ink_3;
-    let curve_col = if active { t.shu } else { t.ink_3 };
-    let node_fill = t.panel;
-
+    let plot = EqPlot::new(voice, active, t);
     let style = Style {
         size: creamui::core::layout::Size {
             width: Dimension::Percent(1.0),
@@ -668,92 +730,20 @@ pub fn eq_curve(
     let on_change: Rc<dyn Fn(usize, f32)> = Rc::new(on_change);
     let (on_start, on_move) = (on_change.clone(), on_change);
     let (start, moving, end) = (dragging.clone(), dragging.clone(), dragging);
-    let canvas = RawCanvas::new(style, move |c| {
-        let w = c.width;
-        let h = c.height;
-        c.fill_rect(Rect { x: 0.0, y: 0.0, width: w, height: h }, bg, 2.0);
-        c.stroke_line(Point { x: 0.0, y: 0.5 }, Point { x: w, y: 0.5 }, line_strong, 1.0);
-        c.stroke_line(Point { x: 0.0, y: h - 0.5 }, Point { x: w, y: h - 0.5 }, line_strong, 1.0);
-        c.stroke_line(Point { x: 0.5, y: 0.0 }, Point { x: 0.5, y: h }, line_strong, 1.0);
-        c.stroke_line(Point { x: w - 0.5, y: 0.0 }, Point { x: w - 0.5, y: h }, line_strong, 1.0);
-
-        let [left, top, margin_right, margin_bottom] = EQ_MARGIN;
-        let right = (w - margin_right).max(left + 20.0);
-        let bottom = (h - margin_bottom).max(top + 20.0);
-        let pw = right - left;
-        let ph = bottom - top;
-        let mid_y = top + ph * 0.5;
-        let half_ph = ph * 0.5;
-
-        // Rejilla de frecuencias
-        for &(nx, lbl) in &grid_x {
-            let x = left + nx * pw;
-            c.stroke_line(Point { x, y: top }, Point { x, y: bottom }, line_c, 1.0);
-            c.fill_text(
-                Rect { x: x - 20.0, y: bottom + 3.0, width: 40.0, height: 14.0 },
-                lbl,
-                ink_3,
-                10.0,
-                TextAlign::Center,
-            );
-        }
-        // Rejilla de dB
-        for (db_norm, lbl) in [(-12.0 / 15.0, "-12"), (0.0, "0"), (12.0 / 15.0, "+12")] {
-            let y = mid_y - db_norm * half_ph;
-            let lc = if db_norm == 0.0 { line_strong } else { line_c };
-            c.stroke_line(Point { x: left, y }, Point { x: right, y }, lc, 1.0);
-            c.fill_text(
-                Rect { x: 2.0, y: y - 7.0, width: 28.0, height: 14.0 },
-                lbl,
-                ink_3,
-                10.0,
-                TextAlign::End,
-            );
-        }
-
-        // Curva de respuesta logarítmica precalculada
-        let mut prev: Option<Point> = None;
-        for &(nx, ny) in &pts_norm {
-            let pt = Point {
-                x: left + nx * pw,
-                y: mid_y - ny * half_ph,
-            };
-            if let Some(p0) = prev {
-                c.stroke_line(p0, pt, curve_col, 2.0);
+    let canvas = RawCanvas::new(style, move |c| plot.paint(c))
+        .on_drag_start(move |p, rect| {
+            let (band, db) = eq_at(p, rect.width, rect.height, None);
+            start.set(Some(band));
+            on_start(band, db);
+        })
+        .on_drag(move |p, rect| {
+            if let Some(band) = moving.get() {
+                on_move(band, eq_at(p, rect.width, rect.height, Some(band)).1);
             }
-            prev = Some(pt);
-        }
-
-        // Nodos de las 5 bandas
-        for &(nx, ny) in &band_pts {
-            let cx = left + nx * pw;
-            let cy = mid_y - ny * half_ph;
-            c.fill_rect(
-                Rect { x: cx - 8.0, y: cy - 8.0, width: 16.0, height: 16.0 },
-                curve_col,
-                8.0,
-            );
-            c.fill_rect(
-                Rect { x: cx - 5.0, y: cy - 5.0, width: 10.0, height: 10.0 },
-                node_fill,
-                5.0,
-            );
-        }
-    })
-    .on_drag_start(move |p, rect| {
-        let (band, db) = eq_at(p, rect.width, rect.height, None);
-        start.set(Some(band));
-        on_start(band, db);
-    })
-    .on_drag(move |p, rect| {
-        if let Some(band) = moving.get() {
-            on_move(band, eq_at(p, rect.width, rect.height, Some(band)).1);
-        }
-    })
-    .on_drag_end(move || end.set(None));
+        })
+        .on_drag_end(move || end.set(None));
     Box::new(canvas)
 }
-
 
 /// Código QR renderizado con módulos nítidos negro sobre blanco (sin depender del tema).
 pub fn qr_canvas(uri: &str, size: f32) -> BoxedWidget {
@@ -933,6 +923,21 @@ pub fn labeled_checkbox(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn el_punto_del_ecualizador_cae_donde_se_lo_suelta() {
+        for (w, h) in [(300.0, EQ_HEIGHT), (900.0, EQ_HEIGHT)] {
+            let area = EqArea::new(w, h);
+            for (band, &hz) in BAND_FREQS.iter().enumerate() {
+                for db in [-GAIN_LIMIT, -3.5, 0.0, 7.0, GAIN_LIMIT] {
+                    let at = area.at((f64::from(hz), f64::from(db)));
+                    let (got, value) = eq_at(at, w, h, None);
+                    assert_eq!(got, band);
+                    assert!((value - db).abs() < 0.11, "{hz} Hz: {value} y {db}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn el_ecualizador_toma_la_banda_mas_cercana_y_respeta_el_tope() {

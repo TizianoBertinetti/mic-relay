@@ -558,7 +558,24 @@ fn build_editor(st: &Rc<UiState>, voice: &Voice, t: &UpliftoTokens, content_w: f
     )];
     rows.push(widgets::hrule(t));
 
-    // Botones de guardar / eliminar / restablecer
+    rows.push(preset_buttons(st, voice));
+    if st.save_preset_open.get() {
+        rows.push(save_form(st, t));
+    }
+    if st.confirm_delete_preset.get() && voice.group == "user" {
+        rows.push(delete_form(st, voice, t));
+    }
+
+    rows.push(widgets::note_text(
+        "Al mover un control de un preajuste incluido, se copia a «Custom» y se edita ahí. Los tuyos se cambian directamente. Con «Guardar como preajuste» lo conservás con tu nombre.",
+        t,
+    ));
+
+    widgets::panel("Ajustes", vec![], rows, t)
+}
+
+/// Guardar, eliminar y restablecer.
+fn preset_buttons(st: &Rc<UiState>, voice: &Voice) -> BoxedWidget {
     let st_save_open = st.clone();
     let active_name = voice.name.clone();
     let can_save = !voice.is_flat() || voice.id == CUSTOM_ID;
@@ -604,7 +621,7 @@ fn build_editor(st: &Rc<UiState>, voice: &Voice, t: &UpliftoTokens, content_w: f
         },
     );
 
-    rows.push(Box::new(
+    Box::new(
         Flex::row()
             .full_width()
             .min_width(0.0)
@@ -613,90 +630,82 @@ fn build_editor(st: &Rc<UiState>, voice: &Voice, t: &UpliftoTokens, content_w: f
             .child(Box::new(btn_save))
             .child(Box::new(btn_delete))
             .child(Box::new(btn_reset)),
-    ));
+    )
+}
 
-    // Diálogo inline para guardar nombre del preajuste
-    if st.save_preset_open.get() {
-        let st_ok = st.clone();
-        let st_cancel = st.clone();
-        rows.push(Box::new(
-            Flex::row()
-                .full_width()
-                .min_width(0.0)
-                .gap(8.0)
-                .padding_xy(10.0, 8.0)
-                .background(t.panel_head)
-                .border(t.line_strong, 1.0)
-                .corner_radius(3.0)
-                .align(Align::Center)
-                .child(Box::new(RawText::new("Nombre:", t.ink, 12.5).flex_shrink(0.0)))
-                .child(Box::new(
-                    TextInput::controlled(&st.voice_save_name)
-                        .placeholder("Mi preajuste")
-                        .width("100%")
-                        .min_width(0.0)
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0),
-                ))
-                .child(Box::new(Button::styled(
-                    ButtonVariant::Primary,
-                    ButtonSize::Sm,
-                    "Guardar",
-                    ButtonState::Normal,
-                    move || save_user_preset(&st_ok),
-                )))
-                .child(Box::new(Button::styled(
-                    ButtonVariant::Secondary,
-                    ButtonSize::Sm,
-                    "Cancelar",
-                    ButtonState::Normal,
-                    move || st_cancel.save_preset_open.set(false),
-                ))),
-        ));
-    }
+/// Pide el nombre del preajuste.
+fn save_form(st: &Rc<UiState>, t: &UpliftoTokens) -> BoxedWidget {
+    let st_ok = st.clone();
+    let st_cancel = st.clone();
+    Box::new(
+        Flex::row()
+            .full_width()
+            .min_width(0.0)
+            .gap(8.0)
+            .padding_xy(10.0, 8.0)
+            .background(t.panel_head)
+            .border(t.line_strong, 1.0)
+            .corner_radius(3.0)
+            .align(Align::Center)
+            .child(Box::new(RawText::new("Nombre:", t.ink, 12.5).flex_shrink(0.0)))
+            .child(Box::new(
+                TextInput::controlled(&st.voice_save_name)
+                    .placeholder("Mi preajuste")
+                    .width("100%")
+                    .min_width(0.0)
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0),
+            ))
+            .child(Box::new(Button::styled(
+                ButtonVariant::Primary,
+                ButtonSize::Sm,
+                "Guardar",
+                ButtonState::Normal,
+                move || save_user_preset(&st_ok),
+            )))
+            .child(Box::new(Button::styled(
+                ButtonVariant::Secondary,
+                ButtonSize::Sm,
+                "Cancelar",
+                ButtonState::Normal,
+                move || st_cancel.save_preset_open.set(false),
+            ))),
+    )
+}
 
-    // Confirmación inline para eliminar preajuste
-    if st.confirm_delete_preset.get() && is_user {
-        let st_yes = st.clone();
-        let st_no = st.clone();
-        rows.push(Box::new(
-            Flex::row()
-                .full_width()
-                .gap(10.0)
-                .padding_xy(10.0, 8.0)
-                .background(t.err_bg)
-                .border(t.err_dot, 1.0)
-                .corner_radius(3.0)
-                .align(Align::Center)
-                .child(Box::new(
-                    RawText::new(format!("¿Querés eliminar el preajuste «{}»?", voice.name), t.err_ink, 12.5)
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .min_width(0.0),
-                ))
-                .child(Box::new(Button::styled(
-                    ButtonVariant::Destructive,
-                    ButtonSize::Sm,
-                    "Eliminar",
-                    ButtonState::Normal,
-                    move || delete_active_preset(&st_yes),
-                )))
-                .child(Box::new(Button::styled(
-                    ButtonVariant::Secondary,
-                    ButtonSize::Sm,
-                    "Cancelar",
-                    ButtonState::Normal,
-                    move || st_no.confirm_delete_preset.set(false),
-                ))),
-        ));
-    }
-
-    rows.push(widgets::note_text(
-        "Al mover un control de un preajuste incluido, se copia a «Custom» y se edita ahí. Los tuyos se cambian directamente. Con «Guardar como preajuste» lo conservás con tu nombre.",
-        t,
-    ));
-
-    widgets::panel("Ajustes", vec![], rows, t)
+fn delete_form(st: &Rc<UiState>, voice: &Voice, t: &UpliftoTokens) -> BoxedWidget {
+    let st_yes = st.clone();
+    let st_no = st.clone();
+    Box::new(
+        Flex::row()
+            .full_width()
+            .gap(10.0)
+            .padding_xy(10.0, 8.0)
+            .background(t.err_bg)
+            .border(t.err_dot, 1.0)
+            .corner_radius(3.0)
+            .align(Align::Center)
+            .child(Box::new(
+                RawText::new(format!("¿Querés eliminar el preajuste «{}»?", voice.name), t.err_ink, 12.5)
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .min_width(0.0),
+            ))
+            .child(Box::new(Button::styled(
+                ButtonVariant::Destructive,
+                ButtonSize::Sm,
+                "Eliminar",
+                ButtonState::Normal,
+                move || delete_active_preset(&st_yes),
+            )))
+            .child(Box::new(Button::styled(
+                ButtonVariant::Secondary,
+                ButtonSize::Sm,
+                "Cancelar",
+                ButtonState::Normal,
+                move || st_no.confirm_delete_preset.set(false),
+            ))),
+    )
 }
 
 fn save_user_preset(st: &Rc<UiState>) {

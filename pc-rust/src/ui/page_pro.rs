@@ -103,16 +103,18 @@ pub fn build(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
     out
 }
 
+type Range = (f64, f64);
+
+fn cap_range(caps: &Value, key: &str) -> Option<Range> {
+    let r = caps.get(key)?.as_array()?;
+    Some((r.first()?.as_f64()?, r.get(1)?.as_f64()?))
+}
+
 fn on_phone(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
     let caps = phone::active_camera_caps(st);
     let number = |key: &str| caps.get(key).and_then(Value::as_f64);
-    let range = |key: &str| {
-        let r = caps.get(key)?.as_array()?;
-        Some((r.first()?.as_f64()?, r.get(1)?.as_f64()?)).filter(|(a, b)| *a > 0.0 && b > a)
-    };
+    let positive = |key: &str| cap_range(&caps, key).filter(|(a, b)| *a > 0.0 && b > a);
     let now = live(st);
-    let (iso, shutter) = (st.ctl_iso.get(), st.ctl_shutter_us.get());
-    let by_hand = iso > 0 || shutter > 0;
     let mut rows = Vec::new();
 
     if let Some(l) = now {
@@ -123,10 +125,11 @@ fn on_phone(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
         rows.push(widgets::line(txt, t.ink, 12.5));
     }
 
-    let isos = range("iso_range").unwrap_or((100.0, 3200.0));
+    let isos = positive("iso_range").unwrap_or((100.0, 3200.0));
     // La exposición no puede durar más que un cuadro
-    let fps = f64::from(st.video.fps()).max(24.0);
-    let shutters = range("shutter_range_us").map(|(a, b)| (a, b.min(1e6 / fps.min(60.0))));
+    let fps = f64::from(st.video.fps()).clamp(24.0, 60.0);
+    let shutters = positive("shutter_range_us").map(|(a, b)| (a, b.min(1e6 / fps)));
+    let by_hand = st.ctl_iso.get() > 0 || st.ctl_shutter_us.get() > 0;
     let st_mode = st.clone();
     let mode = SegmentedControl::new(usize::from(by_hand), move |idx| {
         let (iso, us) = match (idx, now) {
@@ -145,117 +148,100 @@ fn on_phone(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
     rows.push(widgets::form_row("Exposición", Box::new(mode), None, t));
 
     if by_hand {
-        let shown = if iso > 0 { iso } else { now.map_or(0, |l| l.iso) };
-        let st_iso = st.clone();
-        rows.push(slider_row(
-            "ISO",
-            log_place(f64::from(shown), isos),
-            if shown > 0 { shown.to_string() } else { "Auto".to_string() },
-            None,
-            Some("Más ISO aclara y suma grano."),
-            move |v| {
-                st_iso.ctl_iso.set((log_value(v, isos) / 10.0).round() as i32 * 10);
-                phone::send_cam_adv(&st_iso);
-                st_iso.bump();
-            },
-            t,
-        ));
-        if let Some(range) = shutters {
-            let shown = if shutter > 0 { shutter } else { now.map_or(0, |l| l.shutter_us) };
-            let st_sh = st.clone();
-            rows.push(slider_row(
-                "Velocidad",
-                1.0 - log_place(shown as f64, range),
-                shutter_text(shown),
-                None,
-                Some("Más rápida congela el movimiento y oscurece."),
-                move |v| {
-                    st_sh.ctl_shutter_us.set(log_value(1.0 - v, range).round() as i64);
-                    phone::send_cam_adv(&st_sh);
-                    st_sh.bump();
-                },
-                t,
-            ));
-        }
+        manual_exposure(&mut rows, st, now, isos, shutters, t);
     } else {
         let step = number("ev_step").filter(|s| *s > 0.0).unwrap_or(1.0 / 6.0);
-        let (low, high) = caps
-            .get("ev_range")
-            .and_then(Value::as_array)
-            .and_then(|r| Some((r.first()?.as_i64()? as i32, r.get(1)?.as_i64()? as i32)))
-            .unwrap_or((-12, 12));
-        // Más de 3 EV no sirve para nada y vuelve brusco el recorrido
-        let top = (3.0 / step).round() as i32;
-        let (low, high) = (low.max(-top), high.min(top));
-        if high > low {
-            let ev = st.ctl_ev.get().clamp(low, high);
-            let (st_ev, st_zero) = (st.clone(), st.clone());
-            let set = |st: &Rc<UiState>, v: i32| {
-                st.ctl_ev.set(v);
-                phone::send_cam_adv(st);
-                st.bump();
-            };
-            rows.push(slider_row(
-                "Compensación",
-                (ev - low) as f32 / (high - low) as f32,
-                ev_text(ev, step),
-                (ev != 0).then(|| Box::new(move || set(&st_zero, 0)) as Box<dyn Fn()>),
-                None,
-                move |v| set(&st_ev, low + (v * (high - low) as f32).round() as i32),
-                t,
-            ));
-        }
-        let st_ae = st.clone();
-        rows.push(widgets::labeled_checkbox(
-            "Bloquear exposición",
-            st.ctl_ae_lock.get(),
-            true,
-            move |on| {
-                st_ae.ctl_ae_lock.set(on);
-                phone::send_cam_adv(&st_ae);
-                st_ae.bump();
+        auto_exposure(&mut rows, st, cap_range(&caps, "ev_range").unwrap_or((-12.0, 12.0)), step, t);
+    }
+    white_balance(&mut rows, st, caps.get("wb_manual").and_then(Value::as_bool).unwrap_or(false), t);
+    let r = phone::camera_rows(st, t);
+    rows.extend([r.antibanding, r.noise, r.stabilization]);
+    rows
+}
+
+fn manual_exposure(
+    rows: &mut Vec<BoxedWidget>,
+    st: &Rc<UiState>,
+    now: Option<Live>,
+    isos: Range,
+    shutters: Option<Range>,
+    t: &UpliftoTokens,
+) {
+    let (iso, shutter) = (st.ctl_iso.get(), st.ctl_shutter_us.get());
+    let shown = if iso > 0 { iso } else { now.map_or(0, |l| l.iso) };
+    let st_iso = st.clone();
+    rows.push(slider_row(
+        "ISO",
+        log_place(f64::from(shown), isos),
+        if shown > 0 { shown.to_string() } else { "Auto".to_string() },
+        None,
+        Some("Más ISO aclara y suma grano."),
+        move |v| {
+            st_iso.ctl_iso.set((log_value(v, isos) / 10.0).round() as i32 * 10);
+            phone::send_cam_adv(&st_iso);
+            st_iso.bump();
+        },
+        t,
+    ));
+    if let Some(range) = shutters {
+        let shown = if shutter > 0 { shutter } else { now.map_or(0, |l| l.shutter_us) };
+        let st_sh = st.clone();
+        rows.push(slider_row(
+            "Velocidad",
+            1.0 - log_place(shown as f64, range),
+            shutter_text(shown),
+            None,
+            Some("Más rápida congela el movimiento y oscurece."),
+            move |v| {
+                st_sh.ctl_shutter_us.set(log_value(1.0 - v, range).round() as i64);
+                phone::send_cam_adv(&st_sh);
+                st_sh.bump();
             },
             t,
         ));
     }
+}
 
-    let can_mix = caps.get("wb_manual").and_then(Value::as_bool).unwrap_or(false);
-    rows.push(phone::white_balance_row(st, can_mix, t));
-    if can_mix && *st.ctl_wb.borrow() == "manual" {
-        let (st_k, st_tint, st_tint0) = (st.clone(), st.clone(), st.clone());
-        let (k, tint) = (st.ctl_wb_k.get(), st.ctl_wb_tint.get());
-        const KELVIN: (f64, f64) = (2500.0, 9000.0);
-        // Se percibe por la inversa: así el recorrido es parejo entre cálido y frío
-        let mired = |k: f64| 1.0 / k;
-        let (warm, cold) = (mired(KELVIN.0), mired(KELVIN.1));
-        rows.push(slider_row(
-            "Temperatura",
-            ((warm - mired(f64::from(k))) / (warm - cold)) as f32,
-            format!("{k} K"),
-            None,
-            Some("La de la luz del lugar: 2700 lámpara, 5500 sol."),
-            move |v| {
-                let k = 1.0 / (warm - f64::from(v) * (warm - cold));
-                st_k.ctl_wb_k.set((k / 50.0).round() as i32 * 50);
-                phone::send_cam_adv(&st_k);
-                st_k.bump();
-            },
-            t,
-        ));
+fn auto_exposure(rows: &mut Vec<BoxedWidget>, st: &Rc<UiState>, (low, high): Range, step: f64, t: &UpliftoTokens) {
+    // Más de 3 EV no sirve para nada y vuelve brusco el recorrido
+    let top = (3.0 / step).round() as i32;
+    let (low, high) = ((low as i32).max(-top), (high as i32).min(top));
+    if high > low {
+        let ev = st.ctl_ev.get().clamp(low, high);
+        let (st_ev, st_zero) = (st.clone(), st.clone());
         let set = |st: &Rc<UiState>, v: i32| {
-            st.ctl_wb_tint.set(v);
+            st.ctl_ev.set(v);
             phone::send_cam_adv(st);
             st.bump();
         };
         rows.push(slider_row(
-            "Tinte",
-            (tint + 100) as f32 / 200.0,
-            signed(tint),
-            (tint != 0).then(|| Box::new(move || set(&st_tint0, 0)) as Box<dyn Fn()>),
+            "Compensación",
+            (ev - low) as f32 / (high - low) as f32,
+            ev_text(ev, step),
+            (ev != 0).then(|| Box::new(move || set(&st_zero, 0)) as Box<dyn Fn()>),
             None,
-            move |v| set(&st_tint, (v * 200.0 - 100.0).round() as i32),
+            move |v| set(&st_ev, low + (v * (high - low) as f32).round() as i32),
             t,
         ));
+    }
+    let st_ae = st.clone();
+    rows.push(widgets::labeled_checkbox(
+        "Bloquear exposición",
+        st.ctl_ae_lock.get(),
+        true,
+        move |on| {
+            st_ae.ctl_ae_lock.set(on);
+            phone::send_cam_adv(&st_ae);
+            st_ae.bump();
+        },
+        t,
+    ));
+}
+
+fn white_balance(rows: &mut Vec<BoxedWidget>, st: &Rc<UiState>, can_mix: bool, t: &UpliftoTokens) {
+    rows.push(phone::white_balance_row(st, can_mix, t));
+    if can_mix && *st.ctl_wb.borrow() == "manual" {
+        mixed_white(rows, st, t);
     } else if st.ctl_cfg.borrow().get("awb_lock").is_some() {
         let st_awb = st.clone();
         rows.push(widgets::labeled_checkbox(
@@ -270,9 +256,44 @@ fn on_phone(st: &Rc<UiState>, t: &UpliftoTokens) -> Vec<BoxedWidget> {
             t,
         ));
     }
-    let r = phone::camera_rows(st, t);
-    rows.extend([r.antibanding, r.noise, r.stabilization]);
-    rows
+}
+
+/// Temperatura y tinte elegidos a mano.
+fn mixed_white(rows: &mut Vec<BoxedWidget>, st: &Rc<UiState>, t: &UpliftoTokens) {
+    let (st_k, st_tint, st_tint0) = (st.clone(), st.clone(), st.clone());
+    let (k, tint) = (st.ctl_wb_k.get(), st.ctl_wb_tint.get());
+    const KELVIN: (f64, f64) = (2500.0, 9000.0);
+    // Se percibe por la inversa: así el recorrido es parejo entre cálido y frío
+    let mired = |k: f64| 1.0 / k;
+    let (warm, cold) = (mired(KELVIN.0), mired(KELVIN.1));
+    rows.push(slider_row(
+        "Temperatura",
+        ((warm - mired(f64::from(k))) / (warm - cold)) as f32,
+        format!("{k} K"),
+        None,
+        Some("La de la luz del lugar: 2700 lámpara, 5500 sol."),
+        move |v| {
+            let k = 1.0 / (warm - f64::from(v) * (warm - cold));
+            st_k.ctl_wb_k.set((k / 50.0).round() as i32 * 50);
+            phone::send_cam_adv(&st_k);
+            st_k.bump();
+        },
+        t,
+    ));
+    let set = |st: &Rc<UiState>, v: i32| {
+        st.ctl_wb_tint.set(v);
+        phone::send_cam_adv(st);
+        st.bump();
+    };
+    rows.push(slider_row(
+        "Tinte",
+        (tint + 100) as f32 / 200.0,
+        signed(tint),
+        (tint != 0).then(|| Box::new(move || set(&st_tint0, 0)) as Box<dyn Fn()>),
+        None,
+        move |v| set(&st_tint, (v * 200.0 - 100.0).round() as i32),
+        t,
+    ));
 }
 
 /// Un control del color en la PC: nombre, dónde se guarda y su tope.
