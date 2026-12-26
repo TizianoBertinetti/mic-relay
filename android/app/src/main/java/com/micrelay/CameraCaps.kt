@@ -9,6 +9,7 @@ import android.media.MediaCodec
 import android.os.Build
 import android.util.Range
 import android.util.Size
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -135,39 +136,41 @@ object CameraCaps {
         )
     }
 
-    fun manual(context: Context, cameraId: String, front: Boolean): ManualCaps = try {
-        (characteristicsById(context, cameraId) ?: characteristics(context, front))?.let(::manualCaps) ?: ManualCaps()
-    } catch (e: Exception) {
-        ManualCaps()
-    }
+    // Lo que una cámara puede hacer no cambia, y preguntarlo cruza a otro proceso: se pregunta una vez.
+    private val known = ConcurrentHashMap<String, CameraCharacteristics>()
+    @Volatile private var cameras = emptyList<CameraDesc>()
 
-    private fun characteristicsById(context: Context, cameraId: String): CameraCharacteristics? = try {
-        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        if (cameraId.isNotBlank() && cameraId in manager.cameraIdList) {
-            manager.getCameraCharacteristics(cameraId)
-        } else {
-            null
-        }
-    } catch (e: Exception) {
-        null
-    }
+    private fun manager(context: Context) = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
 
-    private fun characteristics(context: Context, front: Boolean): CameraCharacteristics? {
-        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private fun CameraManager.read(id: String) = known[id] ?: getCameraCharacteristics(id).also { known[id] = it }
+
+    /** La cámara pedida o, si ya no está, la primera de ese lado. */
+    private fun characteristics(context: Context, cameraId: String, front: Boolean): CameraCharacteristics? {
+        val manager = manager(context)
+        val ids = manager.cameraIdList
+        if (cameraId in ids) runCatching { return manager.read(cameraId) }
         val facing = if (front) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
-        return manager.cameraIdList.asSequence()
-            .map { manager.getCameraCharacteristics(it) }
-            .firstOrNull { it.get(CameraCharacteristics.LENS_FACING) == facing }
+        return ids.asSequence().map { manager.read(it) }.firstOrNull { it.get(CameraCharacteristics.LENS_FACING) == facing }
     }
+
+    /** Un dato de la cámara, o [fallback] si no se pudo leer. */
+    private fun <T> ask(context: Context, cameraId: String, front: Boolean, fallback: T, read: (CameraCharacteristics) -> T?): T =
+        runCatching { characteristics(context, cameraId, front)?.let(read) }.getOrNull() ?: fallback
+
+    fun manual(context: Context, cameraId: String, front: Boolean): ManualCaps =
+        ask(context, cameraId, front, ManualCaps(), ::manualCaps)
 
     /** Lista todas las cámaras compatibles con video (trasera principal, ultra gran angular, teleobjetivo, macro, frontal...). */
-    fun listCameras(context: Context): List<CameraDesc> = try {
-        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    fun listCameras(context: Context): List<CameraDesc> =
+        cameras.ifEmpty { describeCameras(context).also { cameras = it } }
+
+    private fun describeCameras(context: Context): List<CameraDesc> = try {
+        val manager = manager(context)
         val raw = mutableListOf<CameraDesc>()
         val usedLabels = mutableMapOf<String, Int>()
 
         for (id in manager.cameraIdList) {
-            val chars = runCatching { manager.getCameraCharacteristics(id) }.getOrNull() ?: continue
+            val chars = runCatching { manager.read(id) }.getOrNull() ?: continue
             val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
             if (CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE !in caps) continue
             val facing = chars.get(CameraCharacteristics.LENS_FACING) ?: continue
@@ -200,12 +203,7 @@ object CameraCaps {
             val label = if (count == 1) baseLabel else "$baseLabel #$count"
 
             val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-            val (minZ, maxZ) = if (Build.VERSION.SDK_INT >= 30) {
-                val r = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
-                if (r != null) r.lower to r.upper else 1f to 4f
-            } else {
-                1f to (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4f).coerceAtLeast(1f)
-            }
+            val (minZ, maxZ) = zoomRange(chars)
             val evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
             val evMin = evRange?.lower ?: -12
             val evMax = evRange?.upper ?: 12
@@ -244,67 +242,41 @@ object CameraCaps {
         emptyList()
     }
 
-    fun query(context: Context, front: Boolean): LensCaps = try {
-        val chars = characteristics(context, front)
-        if (chars == null) FALLBACK else extractLensCaps(chars)
-    } catch (e: Exception) {
-        FALLBACK
-    }
+    fun query(context: Context, front: Boolean): LensCaps = queryById(context, "", front)
 
-    fun queryById(context: Context, cameraId: String, front: Boolean): LensCaps = try {
-        val chars = characteristicsById(context, cameraId) ?: characteristics(context, front)
-        if (chars == null) FALLBACK else extractLensCaps(chars)
-    } catch (e: Exception) {
-        FALLBACK
-    }
+    fun queryById(context: Context, cameraId: String, front: Boolean): LensCaps =
+        ask(context, cameraId, front, FALLBACK, ::extractLensCaps)
 
-    fun minFocusDistance(context: Context, cameraId: String, front: Boolean): Float = try {
-        val chars = characteristicsById(context, cameraId) ?: characteristics(context, front)
-        chars?.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-    } catch (e: Exception) {
-        0f
-    }
+    fun minFocusDistance(context: Context, cameraId: String, front: Boolean): Float =
+        ask(context, cameraId, front, 0f) { it.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) }
 
     /** Rango de zoom óptico/digital soportado (API 30+: incluye 0.5x ultra gran angular si existe). */
-    fun zoomRange(context: Context, front: Boolean): Pair<Float, Float> = try {
-        val chars = characteristics(context, front)
-        if (Build.VERSION.SDK_INT >= 30 && chars != null) {
-            val r = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
-            if (r != null) r.lower to r.upper else 1f to 4f
-        } else {
-            val max = chars?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4f
-            1f to max.coerceAtLeast(1f)
-        }
-    } catch (e: Exception) {
-        1f to 4f
+    fun zoomRange(context: Context, front: Boolean): Pair<Float, Float> = ask(context, "", front, 1f to 4f, ::zoomRange)
+
+    private fun zoomRange(chars: CameraCharacteristics): Pair<Float, Float> = if (Build.VERSION.SDK_INT >= 30) {
+        chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let { it.lower to it.upper } ?: (1f to 4f)
+    } else {
+        1f to (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4f).coerceAtLeast(1f)
     }
 
     /** Rango de AE para pedir `fps` (ver [CameraTiming.pickRange]). */
-    fun fpsRange(context: Context, front: Boolean, fps: Int, cameraId: String = ""): Range<Int>? = try {
-        val ranges = (characteristicsById(context, cameraId) ?: characteristics(context, front))
-            ?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
-        CameraTiming.pickRange(ranges.map { it.lower..it.upper }, fps)?.let { Range(it.first, it.last) }
-    } catch (e: Exception) {
-        null
-    }
+    fun fpsRange(context: Context, front: Boolean, fps: Int, cameraId: String = ""): Range<Int>? =
+        ask(context, cameraId, front, null) { chars ->
+            val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
+            CameraTiming.pickRange(ranges.map { it.lower..it.upper }, fps)?.let { Range(it.first, it.last) }
+        }
 
     /** Si la lente ofrece el realce de bordes y la reducción de ruido de más calidad. */
-    fun hasFineModes(context: Context, cameraId: String, front: Boolean): Boolean = try {
-        val chars = characteristicsById(context, cameraId) ?: characteristics(context, front)
-        val edge = chars?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
-        val noise = chars?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+    fun hasFineModes(context: Context, cameraId: String, front: Boolean): Boolean = ask(context, cameraId, front, false) { chars ->
+        val edge = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+        val noise = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
         edge != null && noise != null && CameraCharacteristics.EDGE_MODE_HIGH_QUALITY in edge &&
             CameraCharacteristics.NOISE_REDUCTION_MODE_HIGH_QUALITY in noise
-    } catch (e: Exception) {
-        false
     }
 
     /** Si la cámara estabiliza moviendo la lente (OIS). */
-    fun hasOis(context: Context, cameraId: String, front: Boolean): Boolean = try {
-        val chars = characteristicsById(context, cameraId) ?: characteristics(context, front)
-        val modes = chars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
-        modes != null && CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_ON in modes
-    } catch (e: Exception) {
-        false
+    fun hasOis(context: Context, cameraId: String, front: Boolean): Boolean = ask(context, cameraId, front, false) { chars ->
+        chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+            ?.contains(CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_ON)
     }
 }
