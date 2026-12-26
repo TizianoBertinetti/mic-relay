@@ -95,8 +95,7 @@ fn patch(nal: &[u8]) -> Option<Vec<u8>> {
     b.golomb()?;
     match b.golomb()? {
         0 => drop(b.golomb()?),
-        2 => return None, // este modo ya implica que no hay desorden
-        _ => return None,
+        _ => return None, // el 2 ya implica que no hay desorden; el 1 no lo usa ningún teléfono
     }
     let ref_frames = b.golomb()?;
     b.bit()?;

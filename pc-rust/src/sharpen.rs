@@ -167,6 +167,40 @@ mod tests {
         (0..12).map(|_| one()).sum::<f32>() - 6.0
     }
 
+    /// La cuenta escrita de la forma más directa, con los nueve vecinos en una lista.
+    #[test]
+    fn cada_pixel_sale_de_sus_nueve_vecinos() {
+        let (w, h, mut seed) = (23usize, 17usize, 3);
+        let img: Vec<u8> = (0..w * h).map(|i| ((i * 37 % 256) as f32 * 0.6 + 40.0 + 9.0 * noise(&mut seed)).clamp(0.0, 255.0) as u8).collect();
+        for amount in [1, 40, 100] {
+            // Sin medir todavía, el ruido supuesto es 2
+            let gain = f64::from((24 * amount + 50) / 100).max(1.0);
+            let (threshold, margin) = (4, (24 * amount + 50) / 100 / 2);
+            let out = run(&img, w, amount, 1);
+            for y in 0..h {
+                for x in 0..w {
+                    let here = i32::from(img[y * w + x]);
+                    if x == 0 || x == w - 1 {
+                        assert_eq!(i32::from(out[y * w + x]), here, "el borde queda igual");
+                        continue;
+                    }
+                    let near: Vec<(i32, i32)> = (0..9usize)
+                        .map(|i| {
+                            let row = (y + i / 3).saturating_sub(1).min(h - 1);
+                            (i32::from(img[row * w + x + i % 3 - 1]), [1, 2, 1, 2, 0, 2, 1, 2, 1][i])
+                        })
+                        .collect();
+                    let d = (12 * here - near.iter().map(|(v, weight)| v * weight).sum::<i32>()).div_euclid(4);
+                    let kept = d.signum() * (d.abs() - threshold).max(0);
+                    let v = here + ((f64::from(kept) * gain + 16.0) / 32.0).floor() as i32;
+                    let (low, high) = (near.iter().map(|n| n.0).min().unwrap(), near.iter().map(|n| n.0).max().unwrap());
+                    let expected = v.max(low - margin).min(high + margin).clamp(0, 255);
+                    assert_eq!(i32::from(out[y * w + x]), expected, "fuerza {amount} en {x},{y}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn afila_igual_a_lo_ancho_y_a_lo_alto() {
         let n = 48;

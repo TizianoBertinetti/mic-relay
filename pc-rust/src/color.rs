@@ -287,11 +287,41 @@ mod tests {
         assert_eq!(from_old_scale(0, 0, 0, 0), Look::default());
     }
 
+    /// Píxel por píxel y con cuentas dobles: lento, pero se ve que está bien.
+    #[test]
+    fn la_pasada_rapida_da_lo_mismo_que_la_simple() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(5);
+        // 363 filas van en tres hilos y cada tramo empieza en otra fila del tramado
+        for (width, height) in [(7usize, 5usize), (9, 363)] {
+            for saturation in [0, -100, -40, 35, 100] {
+                let look = Look { saturation, contrast: 20, temp: -30, exposure: 4, ..Look::default() };
+                let before: Vec<u8> = (0..width * height * 3).map(|_| rng.gen()).collect();
+                let mut after = before.clone();
+                Grader::default().apply(&mut after, width, look);
+                let lut = table(look);
+                let k = f64::from(saturation) / 100.0;
+                for (i, (old, new)) in before.chunks(3).zip(after.chunks(3)).enumerate() {
+                    let (x, y) = (i % width, i / width);
+                    let v = [0, 1, 2].map(|c| f64::from(lut[old[c] as usize][c]) / 16.0);
+                    let luma = 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+                    let vivid = v.iter().cloned().fold(0.0, f64::max) - v.iter().cloned().fold(255.0, f64::min);
+                    let f = 1.0 + k - k.max(0.0) * vivid / 256.0;
+                    for c in 0..3 {
+                        let exact = luma + (v[c] - luma) * f + f64::from(DITHER[y % 4][x % 4]) / 16.0;
+                        let near = [exact - 1e-3, exact + 1e-3].map(|e| e.floor().clamp(0.0, 255.0) as u8);
+                        assert!(near.contains(&new[c]), "{look:?} en {x},{y}: {old:?} dio {new:?}, canal {c} era {exact}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn avisa_cuanto_se_quemo() {
         let mut img = vec![200u8; 61 * 100 * 3];
         assert_eq!(clipped_pct(&img), 0);
-        img[..61 * 25 * 3].fill(255);
+        img[..61 * 25 * 3].fill(253);
         assert_eq!(clipped_pct(&img), 25);
         assert_eq!(clipped_pct(&[]), 0);
     }

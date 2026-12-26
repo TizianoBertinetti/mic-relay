@@ -189,7 +189,6 @@ impl ReplayWindow {
                 } else {
                     self.shift_left(shift as usize);
                     self.words[0] |= 1;
-                    self.mask_to_size();
                 }
                 self.top = Some(counter);
                 true
@@ -229,15 +228,6 @@ impl ReplayWindow {
                 val |= self.words[i - word_shift - 1] >> (64 - bit_shift);
             }
             self.words[i] = val;
-        }
-    }
-
-    fn mask_to_size(&mut self) {
-        let rem = self.size % 64;
-        if rem != 0 {
-            if let Some(last) = self.words.last_mut() {
-                *last &= (1u64 << rem) - 1;
-            }
         }
     }
 }
@@ -363,16 +353,8 @@ impl SecureSocket {
                 return Ok(0);
             }
         }
-        let n = buf.len().min(st.plain.len());
-        let (s1, s2) = st.plain.as_slices();
-        let first = n.min(s1.len());
-        buf[..first].copy_from_slice(&s1[..first]);
-        if first < n {
-            let rem = n - first;
-            buf[first..n].copy_from_slice(&s2[..rem]);
-        }
-        st.plain.drain(..n);
-        Ok(n)
+        // Puede dar menos de lo pedido, igual que un socket
+        st.plain.read(buf)
     }
 
     pub fn read_exact(&self, mut buf: &mut [u8]) -> io::Result<()> {

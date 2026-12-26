@@ -106,24 +106,118 @@ pub struct SpeakerEngine {
     listener: Mutex<Option<TcpChannelServer>>,
 }
 
-fn push_loopback_sample(
-    sample: i16,
-    acc: &mut Vec<u8>,
+/// Lo que suena en una salida de Windows, en tramos de [`CHUNK_MS`] de PCM de 16 bits.
+struct Capture {
+    /// Mientras viva, sigue capturando.
+    _stream: cpal::Stream,
+    device: String,
+    rate: u32,
+    channels: usize,
     chunk_bytes: usize,
-    queue: &Arc<(Mutex<VecDeque<Vec<u8>>>, Condvar)>,
-) {
-    acc.extend_from_slice(&sample.to_le_bytes());
-    if acc.len() >= chunk_bytes {
-        let pkt: Vec<u8> = acc.drain(..chunk_bytes).collect();
-        let (lk, cv) = &**queue;
-        if let Ok(mut g) = lk.lock() {
-            if g.len() >= 25 {
-                g.pop_front();
+    shared: Arc<Captured>,
+}
+
+#[derive(Default)]
+struct Captured {
+    chunks: Mutex<VecDeque<Vec<u8>>>,
+    arrived: Condvar,
+    /// Por qué se cortó, por ejemplo al desconectar esa salida.
+    lost: Mutex<Option<String>>,
+}
+
+/// Medio segundo: más atrás no sirve, el teléfono lo oiría tarde.
+const MAX_CHUNKS: usize = 25;
+
+impl Captured {
+    fn push(&self, chunk: Vec<u8>) {
+        if let Ok(mut chunks) = self.chunks.lock() {
+            if chunks.len() >= MAX_CHUNKS {
+                chunks.pop_front();
             }
-            g.push_back(pkt);
-            cv.notify_one();
+            chunks.push_back(chunk);
+            self.arrived.notify_one();
         }
     }
+
+    /// `None` si en ese tiempo no sonó nada: Windows no manda silencio.
+    fn next(&self, wait: Duration) -> Option<Vec<u8>> {
+        let chunks = self.chunks.lock().unwrap();
+        self.arrived.wait_timeout_while(chunks, wait, |c| c.is_empty()).unwrap().0.pop_front()
+    }
+}
+
+impl Capture {
+    fn start(dev: &cpal::Device, device: String) -> Result<Self, String> {
+        let cfg = dev.default_output_config().map_err(|e| format!("Error al consultar formato loopback: {e}"))?;
+        let (rate, in_ch, format) = (cfg.sample_rate().0, cfg.channels() as usize, cfg.sample_format());
+        let channels = in_ch.min(2);
+        let chunk_bytes = (rate as usize * CHUNK_MS / 1000).max(1) * channels * 2;
+        let shared = Arc::new(Captured::default());
+        let (cfg, layout) = (StreamConfig::from(cfg), Layout { in_ch, channels, chunk_bytes });
+        let stream = match format {
+            SampleFormat::F32 => listen(dev, &cfg, layout, &shared, |s: f32| (s * 32767.0).clamp(-32768.0, 32767.0) as i16),
+            SampleFormat::I16 => listen(dev, &cfg, layout, &shared, |s: i16| s),
+            SampleFormat::U16 => listen(dev, &cfg, layout, &shared, |s: u16| (i32::from(s) - 32768) as i16),
+            _ => return Err("Formato de captura loopback no soportado".to_string()),
+        }
+        .map_err(|e| format!("No se pudo abrir loopback: {e}"))?;
+        stream.play().map_err(|e| format!("No se pudo iniciar loopback: {e}"))?;
+        Ok(Self { _stream: stream, device, rate, channels, chunk_bytes, shared })
+    }
+
+    fn header(&self) -> Vec<u8> {
+        [&MAGIC[..], &self.rate.to_be_bytes(), &[self.channels as u8, 16]].concat()
+    }
+
+    fn describe(&self) -> String {
+        format!("{} kHz · {}", self.rate / 1000, if self.channels == 2 { "estéreo" } else { "mono" })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Layout {
+    in_ch: usize,
+    channels: usize,
+    chunk_bytes: usize,
+}
+
+fn listen<T: cpal::SizedSample>(
+    dev: &cpal::Device,
+    cfg: &StreamConfig,
+    layout: Layout,
+    shared: &Arc<Captured>,
+    to_i16: impl Fn(T) -> i16 + Send + 'static,
+) -> Result<cpal::Stream, cpal::BuildStreamError> {
+    let (heard, failed) = (shared.clone(), shared.clone());
+    let mut pending = Vec::with_capacity(layout.chunk_bytes * 2);
+    dev.build_input_stream(
+        cfg,
+        move |data: &[T], _| cut_chunks(data, layout, &to_i16, &mut pending, |chunk| heard.push(chunk)),
+        move |e| {
+            if let Ok(mut lost) = failed.lost.lock() {
+                *lost = Some(e.to_string());
+            }
+        },
+        None,
+    )
+}
+
+/// Se queda con los primeros canales de cada muestra y corta en tramos parejos; lo que sobra espera al próximo aviso.
+fn cut_chunks<T: Copy>(data: &[T], l: Layout, to_i16: impl Fn(T) -> i16, pending: &mut Vec<u8>, mut push: impl FnMut(Vec<u8>)) {
+    for frame in data.chunks_exact(l.in_ch) {
+        for &sample in &frame[..l.channels] {
+            pending.extend_from_slice(&to_i16(sample).to_le_bytes());
+        }
+        if pending.len() >= l.chunk_bytes {
+            push(std::mem::replace(pending, Vec::with_capacity(l.chunk_bytes)));
+        }
+    }
+}
+
+/// El pico de un tramo de PCM de 16 bits, de 0 a 1.
+fn peak(pcm: &[u8]) -> f32 {
+    let top = pcm.chunks_exact(2).map(|p| i16::from_le_bytes([p[0], p[1]]).unsigned_abs()).max();
+    f32::from(top.unwrap_or(0)) / 32768.0
 }
 
 impl SpeakerEngine {
@@ -270,215 +364,103 @@ impl SpeakerEngine {
     fn session_loop(inner: Arc<Inner>, conn: Arc<SecureSocket>, addr: SocketAddr) {
         let peer = addr.ip().to_string();
         let mut connected = false;
-        let session_done = Arc::new(AtomicBool::new(false));
-
-        let res = (|| -> Result<(), String> {
-            let _ = conn.set_nodelay(true);
-            let _ = conn.set_write_timeout(Some(Duration::from_secs(5)));
-
-            let wanted = inner.source.lock().unwrap().clone();
-            let (dev, dev_name) = Self::find_loopback_device(&wanted)?;
-            if !wanted.is_empty() && dev_name != wanted {
-                inner.log(
-                    "warn",
-                    format!("Parlante: no está la salida «{wanted}»; uso la predeterminada, «{dev_name}»"),
-                );
-            }
-            let cfg = dev
-                .default_output_config()
-                .map_err(|e| format!("Error al consultar formato loopback: {e}"))?;
-            let rate = cfg.sample_rate().0;
-            let in_ch = cfg.channels() as usize;
-            let out_ch = in_ch.min(2);
-            let fmt = cfg.sample_format();
-            let stream_cfg: StreamConfig = cfg.into();
-
-            let frames_per_chunk = (rate as usize * CHUNK_MS / 1000).max(1);
-            let chunk_bytes = frames_per_chunk * out_ch * 2;
-            let queue = Arc::new((Mutex::new(VecDeque::<Vec<u8>>::with_capacity(25)), Condvar::new()));
-
-            let q_f32 = queue.clone();
-            let q_i16 = queue.clone();
-            let q_u16 = queue.clone();
-
-            // Si se desconecta la salida capturada se corta la sesión: el teléfono reconecta y se reabre
-            let lost = Arc::new(Mutex::new(None::<String>));
-            let on_error = || {
-                let lost = lost.clone();
-                move |e: cpal::StreamError| {
-                    if let Ok(mut g) = lost.lock() {
-                        *g = Some(e.to_string());
-                    }
-                }
-            };
-
-            let stream = match fmt {
-                SampleFormat::F32 => {
-                    let mut acc = Vec::<u8>::with_capacity(chunk_bytes * 2);
-                    dev.build_input_stream(
-                        &stream_cfg,
-                        move |data: &[f32], _| {
-                            for frame in data.chunks_exact(in_ch) {
-                                for &s in frame.iter().take(out_ch) {
-                                    let sample = (s * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                                    push_loopback_sample(sample, &mut acc, chunk_bytes, &q_f32);
-                                }
-                            }
-                        },
-                        on_error(),
-                        None,
-                    )
-                }
-                SampleFormat::I16 => {
-                    let mut acc = Vec::<u8>::with_capacity(chunk_bytes * 2);
-                    dev.build_input_stream(
-                        &stream_cfg,
-                        move |data: &[i16], _| {
-                            for frame in data.chunks_exact(in_ch) {
-                                for &s in frame.iter().take(out_ch) {
-                                    push_loopback_sample(s, &mut acc, chunk_bytes, &q_i16);
-                                }
-                            }
-                        },
-                        on_error(),
-                        None,
-                    )
-                }
-                SampleFormat::U16 => {
-                    let mut acc = Vec::<u8>::with_capacity(chunk_bytes * 2);
-                    dev.build_input_stream(
-                        &stream_cfg,
-                        move |data: &[u16], _| {
-                            for frame in data.chunks_exact(in_ch) {
-                                for &s in frame.iter().take(out_ch) {
-                                    let sample = (s as i32 - 32768) as i16;
-                                    push_loopback_sample(sample, &mut acc, chunk_bytes, &q_u16);
-                                }
-                            }
-                        },
-                        on_error(),
-                        None,
-                    )
-                }
-                _ => return Err("Formato de captura loopback no soportado".to_string()),
-            }
-            .map_err(|e| format!("No se pudo abrir loopback: {e}"))?;
-
-            stream
-                .play()
-                .map_err(|e| format!("No se pudo iniciar loopback: {e}"))?;
-
-            let mut header = Vec::with_capacity(10);
-            header.extend_from_slice(MAGIC);
-            header.extend_from_slice(&rate.to_be_bytes());
-            header.push(out_ch as u8);
-            header.push(16u8);
-            conn.send_all(&header).map_err(|e| e.to_string())?;
-
+        let result = Self::open_session(&inner, &conn, &peer).and_then(|(capture, wanted)| {
             connected = true;
-            let fmt_text = format!(
-                "{} kHz · {}",
-                rate / 1000,
-                if out_ch == 2 { "estéreo" } else { "mono" }
-            );
-            *inner.format_text.lock().unwrap() = fmt_text.clone();
-            inner.set_state("connected", &peer);
-            inner.log(
-                "ok",
-                format!("{peer} conectado como parlante · {dev_name} · {fmt_text}"),
-            );
-
-            let silence = vec![0u8; chunk_bytes];
-            let wait_dur = Duration::from_millis((CHUNK_MS as u64) * 2);
-            let mut checked = Instant::now();
-
-            while !inner.stop.load(Ordering::SeqCst) && !session_done.load(Ordering::SeqCst) {
-                // Comprobar si esta sesión sigue siendo la activa
-                if !inner
-                    .current_session
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|c| Arc::ptr_eq(c, &conn))
-                {
-                    break;
-                }
-
-                if let Some(e) = lost.lock().ok().and_then(|mut g| g.take()) {
-                    return Err(format!("se perdió la salida capturada: {e}"));
-                }
-                // La captura queda atada a la salida que había al empezar: si cambió la predeterminada, se reabre
-                if dev_name != wanted && checked.elapsed() >= Duration::from_secs(2) {
-                    checked = Instant::now();
-                    let now = cpal::default_host().default_output_device().and_then(|d| d.name().ok());
-                    if now.is_some_and(|n| n != dev_name) {
-                        return Err("cambió la salida de Windows".to_string());
-                    }
-                }
-
-                let chunk = {
-                    let (lk, cv) = &*queue;
-                    let mut g = lk.lock().unwrap();
-                    if g.is_empty() {
-                        let (g2, _) = cv.wait_timeout(g, wait_dur).unwrap();
-                        g = g2;
-                    }
-                    g.pop_front()
-                };
-
-                let (out, peak) = match chunk {
-                    Some(bytes) => {
-                        let mut max_abs = 0i32;
-                        for pair in bytes.chunks_exact(2) {
-                            let v = (i16::from_le_bytes([pair[0], pair[1]]) as i32).abs();
-                            if v > max_abs {
-                                max_abs = v;
-                            }
-                        }
-                        let pk = max_abs as f32 / 32768.0;
-                        (bytes, pk)
-                    }
-                    None => (silence.clone(), 0.0),
-                };
-
-                conn.send_all(&out).map_err(|e| e.to_string())?;
-                inner.note(peak, out.len());
-            }
-
-            drop(stream);
-            Ok(())
-        })();
-
-        if let Err(err) = res {
-            if !inner.stop.load(Ordering::SeqCst) {
-                let level = if connected { "warn" } else { "error" };
-                let verb = if connected {
-                    "desconectado"
-                } else {
-                    "no se pudo iniciar"
-                };
-                inner.log(level, format!("Parlante: {peer} {verb} ({err})"));
-            }
+            Self::stream(&inner, &conn, &capture, &wanted)
+        });
+        let stopping = inner.stop.load(Ordering::SeqCst);
+        if let (Err(err), false) = (result, stopping) {
+            let (level, verb) = if connected { ("warn", "desconectado") } else { ("error", "no se pudo iniciar") };
+            inner.log(level, format!("Parlante: {peer} {verb} ({err})"));
         }
-
         conn.shutdown();
-        let is_cur = {
-            let mut cur = inner.current_session.lock().unwrap();
-            if cur.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn)) {
-                *cur = None;
-                true
-            } else {
-                false
-            }
-        };
-        if connected && is_cur && !inner.stop.load(Ordering::SeqCst) {
+        let was_current = inner.current_session.lock().unwrap().take_if(|c| Arc::ptr_eq(c, &conn)).is_some();
+        if connected && was_current && !stopping {
             inner.set_state("listening", "");
         }
+    }
+
+    /// Empieza a capturar y le dice al teléfono qué formato le va a llegar. Devuelve también la salida pedida.
+    fn open_session(inner: &Inner, conn: &SecureSocket, peer: &str) -> Result<(Capture, String), String> {
+        let _ = conn.set_nodelay(true);
+        let _ = conn.set_write_timeout(Some(Duration::from_secs(5)));
+        let wanted = inner.source.lock().unwrap().clone();
+        let (dev, name) = Self::find_loopback_device(&wanted)?;
+        if !wanted.is_empty() && name != wanted {
+            inner.log("warn", format!("Parlante: no está la salida «{wanted}»; uso la predeterminada, «{name}»"));
+        }
+        let capture = Capture::start(&dev, name)?;
+        conn.send_all(&capture.header()).map_err(|e| e.to_string())?;
+        let format = capture.describe();
+        inner.log("ok", format!("{peer} conectado como parlante · {} · {format}", capture.device));
+        *inner.format_text.lock().unwrap() = format;
+        inner.set_state("connected", peer);
+        Ok((capture, wanted))
+    }
+
+    /// Manda lo capturado hasta que se detenga o llegue otra sesión. Con error, el teléfono reconecta y se reabre.
+    fn stream(inner: &Inner, conn: &Arc<SecureSocket>, capture: &Capture, wanted: &str) -> Result<(), String> {
+        let silence = vec![0u8; capture.chunk_bytes];
+        let mut checked = Instant::now();
+        let is_current = || inner.current_session.lock().unwrap().as_ref().is_some_and(|c| Arc::ptr_eq(c, conn));
+        while !inner.stop.load(Ordering::SeqCst) && is_current() {
+            if let Some(e) = capture.shared.lost.lock().unwrap().take() {
+                return Err(format!("se perdió la salida capturada: {e}"));
+            }
+            // La captura queda atada a la salida que había al empezar: si cambió la predeterminada, se reabre
+            if capture.device != wanted && checked.elapsed() >= Duration::from_secs(2) {
+                checked = Instant::now();
+                let now = cpal::default_host().default_output_device().and_then(|d| d.name().ok());
+                if now.is_some_and(|n| n != capture.device) {
+                    return Err("cambió la salida de Windows".to_string());
+                }
+            }
+            let chunk = capture.shared.next(Duration::from_millis(CHUNK_MS as u64 * 2));
+            let out = chunk.as_ref().unwrap_or(&silence);
+            conn.send_all(out).map_err(|e| e.to_string())?;
+            inner.note(peak(out), out.len());
+        }
+        Ok(())
     }
 }
 
 impl Drop for SpeakerEngine {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corta_el_sonido_en_tramos_parejos_sin_perder_muestras() {
+        let layout = Layout { in_ch: 6, channels: 2, chunk_bytes: 40 };
+        // Avisos de cualquier largo, como los manda Windows
+        let (mut pending, mut chunks, mut frame) = (Vec::new(), Vec::new(), 0i16);
+        for len in [1, 7, 0, 33, 10, 52] {
+            let data: Vec<i16> = (0..len).flat_map(|_| { frame += 1; [frame, -frame, 9, 9, 9, 9] }).collect();
+            cut_chunks(&data, layout, |s| s, &mut pending, |c| chunks.push(c));
+        }
+        assert!(chunks.iter().all(|c| c.len() == 40) && pending.len() < 40);
+        let all: Vec<u8> = chunks.into_iter().flatten().chain(pending).collect();
+        let expected: Vec<u8> = (1..=103i16).flat_map(|f| [f, -f]).flat_map(i16::to_le_bytes).collect();
+        assert_eq!(all, expected);
+    }
+
+    #[test]
+    fn si_el_telefono_se_atrasa_se_tira_lo_mas_viejo() {
+        let captured = Captured::default();
+        (0..30u8).for_each(|n| captured.push(vec![n]));
+        let got: Vec<u8> = std::iter::from_fn(|| captured.next(Duration::from_millis(1))).flatten().collect();
+        assert_eq!(got, (5..30).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn el_pico_cuenta_los_dos_signos() {
+        assert_eq!(peak(&[]), 0.0);
+        assert_eq!(peak(&[0, 0, 0, 0xC0]), 0.5);
+        assert_eq!(peak(&i16::MIN.to_le_bytes()), 1.0);
     }
 }

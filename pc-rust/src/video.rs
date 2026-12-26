@@ -500,6 +500,8 @@ struct Inner {
     ptz_smooth: Mutex<(f32, f32, f32)>, // (zoom, pan_x, pan_y) interpolados
     look: Mutex<(Look, Grader)>,
     background: Mutex<Background>,
+    /// El fondo recién elegido, hasta que quien tenga `background` lo aplique: así la ventana nunca lo espera.
+    new_backdrop: Mutex<Option<Backdrop>>,
     /// Copia para la ventana: el hilo del video tiene tomado `background` mientras compone cada cuadro.
     background_status: Mutex<Option<background::Status>>,
     /// Porcentaje de la imagen sin detalle por exceso de luz.
@@ -679,6 +681,12 @@ impl Inner {
         self.render((yf.width, yf.height), yf.rotation, |scaler, fr, canvas| scaler.yuv(yf, fr, canvas));
     }
 
+    fn take_new_backdrop(&self, background: &mut Background) {
+        if let Some(backdrop) = self.new_backdrop.lock().unwrap().take() {
+            background.set(backdrop);
+        }
+    }
+
     fn render(&self, (sw, sh): (usize, usize), frame_rot: i32, draw: impl FnOnce(&mut Scaler, &Framing, &mut Vec<u8>)) {
         *self.source_size.lock().unwrap() = (sw as u32, sh as u32);
         if self.frozen.load(Ordering::Relaxed) || self.paused.load(Ordering::Relaxed) {
@@ -702,7 +710,10 @@ impl Inner {
             let (look, grader) = &mut *self.look.lock().unwrap();
             grader.apply(&mut canvas, ow as usize, *look);
         }
-        self.background.lock().unwrap().apply(&mut canvas, (ow as usize, oh as usize));
+        let mut background = self.background.lock().unwrap();
+        self.take_new_backdrop(&mut background);
+        background.apply(&mut canvas, (ow as usize, oh as usize));
+        drop(background);
         self.publish_canvas(ow, oh, canvas);
     }
 }
@@ -730,6 +741,7 @@ impl VideoEngine {
                 ptz_smooth: Mutex::new((100.0, 0.0, 0.0)),
                 look: Mutex::new(Default::default()),
                 background: Mutex::new(Background::default()),
+                new_backdrop: Mutex::new(None),
                 background_status: Mutex::new(None),
                 clipped_pct: AtomicU32::new(0),
                 sharpness: AtomicI32::new(0),
@@ -805,13 +817,17 @@ impl VideoEngine {
     }
 
     pub fn set_background(&self, backdrop: Backdrop) {
-        self.inner.background.lock().unwrap().set(backdrop);
+        *self.inner.new_backdrop.lock().unwrap() = Some(backdrop);
+        if let Ok(mut background) = self.inner.background.try_lock() {
+            self.inner.take_new_backdrop(&mut background);
+        }
     }
 
     /// None con el fondo original.
     pub fn background_status(&self) -> Option<background::Status> {
         let mut last = self.inner.background_status.lock().unwrap();
-        if let Ok(background) = self.inner.background.try_lock() {
+        if let Ok(mut background) = self.inner.background.try_lock() {
+            self.inner.take_new_backdrop(&mut background);
             *last = background.status();
         }
         last.clone()
@@ -1569,6 +1585,21 @@ mod tests {
         VideoEngine::vcam_run(&engine.inner, &stop, (1280, 720), 30, Err("en uso".to_string()));
         assert_eq!(events.lock().unwrap().last().map(String::as_str), Some("en uso"));
         assert!(!engine.vcam_running());
+    }
+
+    #[test]
+    fn cambiar_el_fondo_no_espera_al_cuadro_en_curso() {
+        let engine = VideoEngine::new(crate::net_common::noop_emit());
+        let pending = || engine.inner.new_backdrop.lock().unwrap().is_some();
+        let in_use = engine.inner.background.lock().unwrap();
+        // Con la espera de antes, esto no volvía nunca
+        engine.set_background(Backdrop::Original);
+        assert!(pending());
+        drop(in_use);
+        engine.background_status();
+        assert!(!pending(), "se aplica aunque no lleguen más cuadros");
+        engine.set_background(Backdrop::Original);
+        assert!(!pending());
     }
 
     /// Lo que ve OBS sin señal: un JPEG del tamaño de la salida, también justo después de cambiarlo.
