@@ -320,7 +320,7 @@ cargo build --release
 
 **Del código**
 
-- `ui/mod.rs`, `mic.rs` y `video.rs` superan las 1.600 líneas cada uno.
+- `video.rs` y `mic.rs` son los archivos más largos (unas 2.000 y 1.600 líneas, con sus pruebas).
 - Los callbacks de audio usan mutex y reservan memoria, lo que puede causar cortes con mucha carga.
 - Algunos comentarios todavía citan archivos de la versión en Python.
 
