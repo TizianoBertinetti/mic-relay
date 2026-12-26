@@ -3,7 +3,9 @@
 //! Escala con interpolación bilineal y, para achicar a la mitad o menos, promedia de a 2x2 antes: así no
 //! aparecen dientes ni puntos que titilan. Cada plano se escala por separado y recién después se pasa a RGB.
 
-use crate::sharpen::Sharpener;
+use std::thread;
+
+use crate::sharpen::{Sharpener, Strip, Tuning};
 use crate::video::YuvFrame;
 
 /// Matriz y rango con que el teléfono codificó el color (viene marcado en el video).
@@ -37,6 +39,9 @@ impl Framing {
 pub struct Scaler {
     planes: [PlaneScaler; 3],
     rgb_split: [Vec<u8>; 3],
+    bands: Vec<Band>,
+    #[cfg(test)]
+    single: bool,
     sharpener: Sharpener,
 }
 
@@ -88,7 +93,7 @@ impl Scaler {
         sharp: usize,
         fr: &Framing,
         canvas: &mut Vec<u8>,
-        convert: impl Fn(&mut [u8], &[u8], &[u8], &[u8]),
+        convert: impl Fn(&mut [u8], &[u8], &[u8], &[u8]) + Sync,
     ) {
         let (ow, oh) = fr.out;
         if ow == 0 || oh == 0 || src.iter().any(|(p, _)| !p.is_valid()) {
@@ -106,30 +111,76 @@ impl Scaler {
         let across = Axis { span: if turned { y } else { x }, out: tw, flip: matches!(angle, 90 | 180) != fr.mirror };
         let down = Axis { span: if turned { x } else { y }, out: th, flip: matches!(angle, 180 | 270) };
 
-        let [a, b, c] = &mut self.planes;
-        let (mut a, mut b, mut c) = (
-            a.prepare(src[0], turned, across, down),
-            b.prepare(src[1], turned, across, down),
-            c.prepare(src[2], turned, across, down),
-        );
+        let [a, b, c] = self.planes.each_mut().map(|plane| &mut *plane);
+        let planes = [a.prepare(src[0], turned, across, down), b.prepare(src[1], turned, across, down), c.prepare(src[2], turned, across, down)];
+        let tuning = self.sharpener.begin(fr.sharpness, self.bands.iter_mut().map(|band| &mut band.strip));
+
         let (x0, y0) = ((ow - tw) / 2, (oh - th) / 2);
-        let lines = canvas.chunks_exact_mut(ow * 3).skip(y0).take(th).map(|line| &mut line[x0 * 3..(x0 + tw) * 3]);
-        if !self.sharpener.begin(fr.sharpness) {
-            for (dy, line) in lines.enumerate() {
-                convert(line, a.row(dy), b.row(dy), c.row(dy));
+        let used = &mut canvas[y0 * ow * 3..][..th * ow * 3];
+        let count = if th < SMALL { 1 } else { thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, MAX_BANDS)) };
+        #[cfg(test)]
+        let count = if self.single { 1 } else { count };
+        self.bands.resize_with(count.max(self.bands.len()), Band::default);
+        let each = th.div_ceil(count);
+        let work = |i: usize, band: &mut Band, lines: &mut [u8]| {
+            let lines = lines.chunks_exact_mut(ow * 3).map(|line| &mut line[x0 * 3..(x0 + tw) * 3]);
+            band.draw(&planes, tuning, sharp, (i * each, th), lines, &convert);
+        };
+        thread::scope(|scope| {
+            let mut parts = self.bands.iter_mut().zip(used.chunks_mut(each * ow * 3)).enumerate();
+            let mine = parts.next();
+            for (i, (band, lines)) in parts {
+                let work = &work;
+                scope.spawn(move || work(i, band, lines));
             }
-            return;
-        }
-        for (dy, line) in lines.enumerate() {
-            for (i, plane) in [&mut a, &mut b, &mut c].into_iter().enumerate().take(sharp) {
-                self.sharpener.feed(i, dy, th, |y, to| {
+            if let Some((i, (band, lines))) = mine {
+                work(i, band, lines);
+            }
+        });
+    }
+}
+
+/// Hasta esta altura no vale la pena repartir.
+const SMALL: usize = 360;
+const MAX_BANDS: usize = 4;
+
+/// Un tramo de filas de la salida, que dibuja un solo hilo.
+#[derive(Default)]
+struct Band {
+    rows: [RowBuffer; 3],
+    strip: Strip,
+}
+
+impl Band {
+    /// `first` es la fila de salida donde empieza el tramo y `height` cuántas tiene la imagen entera.
+    fn draw<'a>(
+        &mut self,
+        planes: &[Prepared; 3],
+        tuning: Option<Tuning>,
+        sharp: usize,
+        (first, height): (usize, usize),
+        lines: impl Iterator<Item = &'a mut [u8]>,
+        convert: &impl Fn(&mut [u8], &[u8], &[u8], &[u8]),
+    ) {
+        let Self { rows: [a, b, c], strip } = self;
+        let [pa, pb, pc] = planes;
+        a.start(pa);
+        b.start(pb);
+        c.start(pc);
+        for (dy, line) in (first..).zip(lines) {
+            let Some(tuning) = tuning else {
+                convert(line, a.row(pa, dy), b.row(pb, dy), c.row(pc, dy));
+                continue;
+            };
+            for (i, (rows, plane)) in [(&mut *a, pa), (&mut *b, pb), (&mut *c, pc)].into_iter().enumerate().take(sharp) {
+                strip.feed(tuning, i, (first, dy, height), |y, to| {
                     to.clear();
-                    to.extend_from_slice(plane.row(y));
+                    to.extend_from_slice(rows.row(plane, y));
                 });
             }
-            let [sa, sb, sc] = self.sharpener.rows();
+            let [sa, sb, sc] = strip.rows();
             if sharp == 1 {
-                convert(line, sa, b.row(dy), c.row(dy));
+                convert(line, sa, b.row(pb, dy), c.row(pc, dy));
             } else {
                 convert(line, sa, sb, sc);
             }
@@ -235,8 +286,6 @@ struct PlaneScaler {
     work: [Vec<u8>; 2],
     across: Vec<(u32, u32)>,
     down: Vec<(u32, u32)>,
-    rows: [Vec<u8>; 2],
-    mixed: Vec<u8>,
 }
 
 impl PlaneScaler {
@@ -246,7 +295,7 @@ impl PlaneScaler {
         turned: bool,
         across: Axis,
         down: Axis,
-    ) -> RowSource<'a> {
+    ) -> Prepared<'a> {
         let (ax, ay) = if turned { (down, across) } else { (across, down) };
         let [front, back] = &mut self.work;
         let (mut front, mut back) = (front, back);
@@ -270,9 +319,6 @@ impl PlaneScaler {
         }
         across.table(mx, src.w, &mut self.across);
         down.table(my, src.h, &mut self.down);
-        for row in self.rows.iter_mut().chain([&mut self.mixed]) {
-            row.resize(across.out, 0);
-        }
         // Sin cambio de tamaño las filas salen tal cual, sin pasar por la tabla
         let plain = (src.w - 2) as u32;
         let as_is = across.out == src.w
@@ -280,67 +326,72 @@ impl PlaneScaler {
                 let d = d as u32;
                 (i, f) == if d > plain { (plain, 256) } else { (d, 0) }
             });
-        RowSource {
-            src,
-            across: &self.across,
-            down: &self.down,
-            rows: &mut self.rows,
-            mixed: &mut self.mixed,
-            ready: [usize::MAX; 2],
-            as_is,
-        }
+        Prepared { src, across: &self.across, down: &self.down, as_is }
     }
 }
 
-struct RowSource<'a> {
+/// Un plano ya girado y achicado, con la cuenta de qué vecinos forman cada píxel de salida.
+struct Prepared<'a> {
     src: Plane<'a>,
     across: &'a [(u32, u32)],
     down: &'a [(u32, u32)],
-    rows: &'a mut [Vec<u8>; 2],
-    mixed: &'a mut Vec<u8>,
-    /// Qué fila del plano tiene cada una de `rows`.
-    ready: [usize; 2],
     as_is: bool,
 }
 
-impl RowSource<'_> {
-    fn row(&mut self, dy: usize) -> &[u8] {
-        let (first, weight) = (self.down[dy].0 as usize, self.down[dy].1);
-        if self.as_is {
+/// Las filas a medio escalar de un plano.
+#[derive(Default)]
+struct RowBuffer {
+    rows: [Vec<u8>; 2],
+    mixed: Vec<u8>,
+    /// Qué fila del plano tiene cada una de `rows`.
+    ready: [usize; 2],
+}
+
+impl RowBuffer {
+    fn start(&mut self, plane: &Prepared) {
+        for row in self.rows.iter_mut().chain([&mut self.mixed]) {
+            row.resize(plane.across.len(), 0);
+        }
+        self.ready = [usize::MAX; 2];
+    }
+
+    fn row<'a>(&'a mut self, plane: &Prepared<'a>, dy: usize) -> &'a [u8] {
+        let (first, weight) = (plane.down[dy].0 as usize, plane.down[dy].1);
+        if plane.as_is {
             return match weight {
-                0 => self.src.row(first),
-                256 => self.src.row(first + 1),
+                0 => plane.src.row(first),
+                256 => plane.src.row(first + 1),
                 _ => {
-                    mix(self.src.row(first), self.src.row(first + 1), weight, self.mixed);
-                    self.mixed
+                    mix(plane.src.row(first), plane.src.row(first + 1), weight, &mut self.mixed);
+                    &self.mixed
                 }
             };
         }
         match weight {
             0 => {
-                let slot = self.widen(first, first + 1);
+                let slot = self.widen(plane, first, first + 1);
                 &self.rows[slot]
             }
             256 => {
-                let slot = self.widen(first + 1, first);
+                let slot = self.widen(plane, first + 1, first);
                 &self.rows[slot]
             }
             _ => {
-                let (a, b) = (self.widen(first, first + 1), self.widen(first + 1, first));
-                mix(&self.rows[a], &self.rows[b], weight, self.mixed);
-                self.mixed
+                let (a, b) = (self.widen(plane, first, first + 1), self.widen(plane, first + 1, first));
+                mix(&self.rows[a], &self.rows[b], weight, &mut self.mixed);
+                &self.mixed
             }
         }
     }
 
     /// Deja la fila `y` escalada a lo ancho en uno de los dos lugares, sin pisar la fila `keep`.
-    fn widen(&mut self, y: usize, keep: usize) -> usize {
+    fn widen(&mut self, plane: &Prepared, y: usize, keep: usize) -> usize {
         if let Some(slot) = self.ready.iter().position(|&r| r == y) {
             return slot;
         }
         let slot = usize::from(self.ready[0] == keep);
-        let src = self.src.row(y);
-        for (out, &(i, f)) in self.rows[slot].iter_mut().zip(self.across) {
+        let src = plane.src.row(y);
+        for (out, &(i, f)) in self.rows[slot].iter_mut().zip(plane.across) {
             let pair = &src[i as usize..i as usize + 2];
             *out = ((u32::from(pair[0]) * (256 - f) + u32::from(pair[1]) * f + 128) >> 8) as u8;
         }
@@ -580,6 +631,32 @@ mod tests {
         for (px, &y) in canvas.chunks_exact(3).zip(&f.y) {
             let want = ((298 * (i32::from(y) - 16) + 128) >> 8).clamp(0, 255) as u8;
             assert_eq!(px, [want; 3]);
+        }
+    }
+
+    /// La misma imagen, partida en tramos y dibujada fila por fila por un solo hilo.
+    #[test]
+    fn repartir_entre_hilos_no_cambia_ningun_pixel() {
+        let mut seed = 5u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 27) as u8
+        };
+        let mut yf = frame(640, 480, |x, y| ((x * 3 + y * 5) % 200) as u8 + 16, (100, 150));
+        yf.y.iter_mut().for_each(|p| *p = p.saturating_add(noise()));
+        for (angle_deg, mirror, zoom_pct, sharpness, out) in
+            [(0, false, 100.0, 0, (640, 480)), (90, true, 130.0, 60, (960, 720)), (180, false, 100.0, -1, (1280, 960)), (270, false, 200.0, 100, (500, 374))]
+        {
+            let fr = Framing { angle_deg, mirror, zoom_pct, pan_x: 20.0, pan_y: -30.0, out, sharpness };
+            let (mut many, mut one) = (Scaler::default(), Scaler { single: true, ..Scaler::default() });
+            // Más de uno: el ruido medido en un cuadro cambia el siguiente
+            for turn in 0..3 {
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                many.yuv(&yf, &fr, &mut a);
+                one.yuv(&yf, &fr, &mut b);
+                assert!(a == b, "vuelta {turn} girado {angle_deg}");
+            }
+            assert!(one.bands.len() == 1);
         }
     }
 

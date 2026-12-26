@@ -10,80 +10,94 @@ pub const AUTO: i32 = -1;
 const TOP_GAIN: i32 = 24;
 const AUTO_GAIN: f32 = 11.0;
 
+/// Cómo afilar el cuadro en curso.
 #[derive(Clone, Copy)]
-struct Tuning {
+pub struct Tuning {
     gain: i16,
     threshold: i16,
     /// Cuánto puede salirse del mínimo y el máximo de sus vecinos.
     margin: i16,
+    /// Si en este cuadro también se mide el ruido.
+    measure: bool,
 }
 
 #[derive(Default)]
 pub struct Sharpener {
-    /// Últimas tres filas de cada plano: la de arriba, la actual y la de abajo.
-    rows: [[Vec<u8>; 3]; 3],
-    out: [Vec<u8>; 3],
     noise: Option<f32>,
-    samples: Vec<u32>,
     frame: u32,
-    tuning: Option<Tuning>,
 }
 
 impl Sharpener {
-    /// Prepara un cuadro nuevo. Devuelve si hay algo que hacer.
-    pub fn begin(&mut self, amount: i32) -> bool {
+    /// Prepara un cuadro nuevo con el ruido que `strips` midió en el anterior. `None` si no hay nada que hacer.
+    pub fn begin<'a>(&mut self, amount: i32, strips: impl Iterator<Item = &'a mut Strip>) -> Option<Tuning> {
         if amount == 0 {
-            self.tuning = None;
-            return false;
+            return None;
         }
-        self.settle();
+        self.settle(strips);
         let noise = self.noise.unwrap_or(2.0);
         let gain = match amount {
             // Con mucho ruido afila menos
             AUTO => (AUTO_GAIN * (1.2 - noise / 10.0).clamp(0.0, 1.0)).round() as i32,
             n => (TOP_GAIN * n.clamp(1, 100) + 50) / 100,
         };
-        self.tuning = Some(Tuning {
+        self.frame = self.frame.wrapping_add(1);
+        Some(Tuning {
             gain: gain.max(1) as i16,
             threshold: (noise * 2.4).clamp(2.0, 60.0) as i16,
             margin: (gain / 2) as i16,
-        });
-        self.frame = self.frame.wrapping_add(1);
-        true
+            // Alcanza con una muestra cada tanto
+            measure: self.frame % 16 == 1,
+        })
     }
 
     /// Pasa la muestra del cuadro anterior a una medida de ruido, suavizada para que no se note.
-    fn settle(&mut self) {
-        let total: u32 = self.samples.iter().sum();
+    fn settle<'a>(&mut self, strips: impl Iterator<Item = &'a mut Strip>) {
+        let mut samples = [0u32; 256];
+        for strip in strips {
+            strip.samples.drain(..).zip(&mut samples).for_each(|(n, sum)| *sum += n);
+        }
+        let total: u32 = samples.iter().sum();
         if total > 0 {
             let mut seen = 0;
-            let median = self.samples.iter().position(|n| {
+            let median = samples.iter().position(|n| {
                 seen += n;
                 seen * 2 >= total
             });
             let now = median.unwrap_or(0) as f32;
             self.noise = Some(self.noise.map_or(now, |old| old + (now - old) * 0.25));
-            self.samples.fill(0);
         }
     }
+}
 
-    /// Afila la fila `y` de un plano, que queda en [`Self::rows`]; `row` da las originales y se le piden en orden.
-    pub fn feed(&mut self, plane: usize, y: usize, height: usize, mut row: impl FnMut(usize, &mut Vec<u8>)) {
-        let Some(tuning) = self.tuning else { return };
+/// Lo que necesita cada hilo para afilar su tramo de la imagen.
+#[derive(Default)]
+pub struct Strip {
+    /// Últimas tres filas de cada plano: la de arriba, la actual y la de abajo.
+    rows: [[Vec<u8>; 3]; 3],
+    out: [Vec<u8>; 3],
+    samples: Vec<u32>,
+}
+
+impl Strip {
+    /// Afila la fila `y` de un plano, que queda en [`Self::rows`]. Las filas van en orden desde `first`, la primera
+    /// del tramo; `row` da las originales, también en orden.
+    pub fn feed(
+        &mut self,
+        tuning: Tuning,
+        plane: usize,
+        (first, y, height): (usize, usize, usize),
+        mut row: impl FnMut(usize, &mut Vec<u8>),
+    ) {
         let rows = &mut self.rows[plane];
-        if y == 0 {
-            row(0, &mut rows[0]);
-        }
-        if y + 1 < height {
-            row(y + 1, &mut rows[(y + 1) % 3]);
-        }
         let (up, down) = (y.saturating_sub(1), (y + 1).min(height - 1));
+        for near in if y == first { up..down + 1 } else { y + 1..down + 1 } {
+            row(near, &mut rows[near % 3]);
+        }
         let (top, mid, bottom) = (&rows[up % 3], &rows[y % 3], &rows[down % 3]);
         let out = &mut self.out[plane];
         out.resize(mid.len(), 0);
         sharpen_row(top, mid, bottom, tuning, out);
-        // Alcanza con una muestra cada tanto
-        if plane == 0 && self.frame % 16 == 1 && y % 8 == 4 {
+        if tuning.measure && plane == 0 && y % 8 == 4 {
             self.samples.resize(256, 0);
             sample_noise(top, mid, bottom, &mut self.samples);
         }
@@ -162,17 +176,17 @@ mod tests {
     }
 
     fn run(img: &[u8], w: usize, amount: i32, times: usize) -> Vec<u8> {
-        let (h, mut s, mut out) = (img.len() / w, Sharpener::default(), Vec::new());
+        let (h, mut s, mut strip, mut out) = (img.len() / w, Sharpener::default(), Strip::default(), Vec::new());
         // Varias pasadas: el ruido se mide en un cuadro y se usa en el siguiente
         for _ in 0..times {
-            assert!(s.begin(amount));
+            let tuning = s.begin(amount, [&mut strip].into_iter()).unwrap();
             out.clear();
             for y in 0..h {
-                s.feed(0, y, h, |y, to| {
+                strip.feed(tuning, 0, (0, y, h), |y, to| {
                     to.clear();
                     to.extend_from_slice(&img[y * w..][..w]);
                 });
-                out.extend_from_slice(s.rows()[0]);
+                out.extend_from_slice(strip.rows()[0]);
             }
         }
         out
@@ -251,7 +265,7 @@ mod tests {
 
     #[test]
     fn apagada_no_hace_nada_y_los_bordes_no_rompen() {
-        assert!(!Sharpener::default().begin(0));
+        assert!(Sharpener::default().begin(0, [].into_iter()).is_none());
         assert_eq!(run(&[10, 200], 2, 100, 1), [10, 200]);
         assert_eq!(run(&[10, 200, 10], 3, 100, 1).len(), 3);
         assert_eq!(run(&[90; 64], 8, 100, 3), [90; 64]);

@@ -1858,6 +1858,30 @@ mod tests {
         f
     }
 
+    /// Cada etapa con los ajustes puestos: `cargo test --release -- --ignored mide_etapas --nocapture`
+    #[test]
+    #[ignore]
+    fn mide_etapas() {
+        let engine = VideoEngine::new(Arc::new(|_| {}));
+        let mut yf = chart(2560, 1440);
+        yf.rotation = 90;
+        engine.set_out_height(2160);
+        for (name, sharpness, exposure, saturation) in
+            [("sola", 0, 0, 0), ("nitidez", -1, 0, 0), ("color", 0, -4, 0), ("color vivo", 0, -4, 20), ("todo", -1, -4, 20)]
+        {
+            engine.set_look(Look { exposure, saturation, ..Look::default() }, sharpness);
+            let mut ms: Vec<f64> = (0..60)
+                .map(|_| {
+                    let t = Instant::now();
+                    engine.inner.render_yuv(&yf);
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            println!("1440 girado -> 4K, {name}: mediana {:.1} ms, p95 {:.1} ms", ms[30], ms[57]);
+        }
+    }
+
     /// `cargo test --release -- --ignored mide_transformacion --nocapture`
     #[test]
     #[ignore]
@@ -1872,6 +1896,8 @@ mod tests {
             ("1080 girado 90 -> 1080", (1920, 1080), 1080, 90, 100),
             ("4K girado 90 -> 1080", (3840, 2160), 1080, 90, 100),
             ("1080 zoom 150 -> 1080", (1920, 1080), 1080, 0, 150),
+            ("1440 -> 1440", (2560, 1440), 1440, 0, 100),
+            ("1440 girado 90 -> 1440", (2560, 1440), 1440, 90, 100),
         ] {
             let mut yf = chart(w, h);
             yf.rotation = rot;
